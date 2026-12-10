@@ -1,0 +1,6 @@
+{
+  "name": "@kirastream/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "KiraStream Electron + React 19 Desktop Client (scaffolded in Phase 1)"
+}

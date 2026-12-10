@@ -1,0 +1,39 @@
+.PHONY: help infra-up infra-down test-go bench-go vet-go test-ts typecheck compliance-scan test-quick pre-merge
+
+help: ## 显示所有可用的工程与门禁命令
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
+
+infra-up: ## 启动本地 PostgreSQL (pgvector) 与 Redis 容器
+	docker compose -f deploy/docker-compose.yml up -d
+
+infra-down: ## 停止本地基础设施容器
+	docker compose -f deploy/docker-compose.yml down
+
+vet-go: ## 运行 Go 静态检查
+	cd services/api && go vet ./...
+
+ifeq ($(shell uname -s),Darwin)
+GO_RACE_FLAGS := -race -ldflags="-linkmode=external"
+else
+GO_RACE_FLAGS := -race
+endif
+
+test-go: ## 运行 Go 单元测试（开启竞态检测 -race）
+	cd services/api && go test $(GO_RACE_FLAGS) -count=1 ./...
+
+bench-go: ## 运行 Go 核心模块基准压测
+	cd services/api && go test -bench=. -benchmem ./...
+
+typecheck: ## 运行前端与 Electron 主进程 TypeScript 类型检查
+	npm run typecheck
+
+test-ts: ## 运行前端与客户端单元测试
+	npm run test
+
+compliance-scan: ## 扫描生产路径临时测试残留、禁用注解与安全红线
+	bash .agents/skills/kirastream-test-guard/scripts/compliance_scan.sh
+
+test-quick: vet-go test-go typecheck ## 快速增量自检（日常提交前）
+
+pre-merge: compliance-scan vet-go test-go typecheck test-ts ## PRE_MERGE 全量合入门禁
+	@echo "✅ All PRE_MERGE verification gates passed."

@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+vendor/
+
+# Build outputs
+dist/
+dist-electron/
+release/
+build/
+out/
+bin/
+*.exe
+*.out
+
+# Go test & coverage artifacts
+coverage.out
+coverage.html
+*.test
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+
+# Logs & temporary data
+*.log
+tmp/
+.tmp/

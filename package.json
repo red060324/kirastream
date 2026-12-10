@@ -1,0 +1,19 @@
+{
+  "name": "kirastream",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Next-generation full-stack anime desktop client (Go + Electron + React 19 + WebGL Anime4K)",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present",
+    "build": "npm run build --workspaces --if-present"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

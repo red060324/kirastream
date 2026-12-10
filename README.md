@@ -1,0 +1,41 @@
+# KiraStream
+
+> Next-generation full-stack anime desktop client powered by **Go**, **Electron**, **React 19**, **WebGL2 Anime4K**, and a self-hosted real-time Danmaku engine.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
+## Architecture Overview
+
+KiraStream separates **cloud intelligence** from **local media playback**:
+
+- **Cloud Backend (`services/api` — Go 1.22 + PostgreSQL `pgvector` + Redis)**
+  - Public anime metadata & airing schedule sync (Bangumi Open API + `bangumi-data`)
+  - Self-built sharded Danmaku engine (time-bucket storage, Redis hot cache, WebSocket episode rooms, AC-automaton filtering, high-energy heatmap)
+  - Multi-device playback progress handoff with optimistic locking
+  - AI semantic anime discovery (`pgvector` RAG) & spoiler-shield danmaku tagging
+- **Desktop Client (`apps/desktop` — Electron + React 19 + TypeScript)**
+  - Strict multi-process isolation (`contextIsolation: true`, `nodeIntegration: false`, typed `ContextBridge` IPC)
+  - Main-process `HTTP 206 Range` loopback streaming proxy with backpressure control & CORS headers (local files, WebDAV/Alist, extensible clean plugin interface)
+  - WebGL2 `Anime4K` real-time upscaling shader pipeline with split-screen comparison
+  - `OffscreenCanvas` + `Web Worker` 60fps high-density Danmaku renderer & Wasm ASS subtitle engine
+
+> **Compliance Notice**: KiraStream's cloud backend never stores, scrapes, or proxies third-party copyrighted video streams. The repository contains zero built-in unauthorized streaming sources.
+
+## Quick Start
+
+```bash
+# 1. Start local PostgreSQL (pgvector) & Redis
+make infra-up
+
+# 2. Run PRE_MERGE verification gate (compliance scan, Go vet/race tests, TS checks)
+make pre-merge
+```
+
+## Engineering & SDD Workflow
+
+This repository follows a Spec-Driven Development (SDD) workflow governed by [AGENTS.md](./AGENTS.md), [ARCHITECTURE.md](./ARCHITECTURE.md), and workspace-native skills under `.agents/skills/`:
+
+- `kirastream-spec-flow`: Adaptive Fast / Lite / Full Spec lifecycle & approval gates
+- `kirastream-contract-bridge`: Cross-language contract sync (SQL / OpenAPI / Shared TS / Electron IPC)
+- `kirastream-test-guard`: Open-source test & compliance gate (`go test -race`, `Vitest`, compliance scan)
+- `kirastream-media-bench`: `HTTP 206 Range` proxy probe, Go concurrency benchmarks & GPU resource checks

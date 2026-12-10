@@ -1,0 +1,40 @@
+openapi: 3.0.3
+info:
+  title: KiraStream Cloud Service API
+  version: 0.1.0
+  description: >-
+    REST & WebSocket contract between KiraStream Desktop Client and Go Backend.
+    Contains zero copyrighted video hosting endpoints by architectural design.
+servers:
+  - url: http://localhost:8080
+    description: Local development Go server
+paths:
+  /healthz:
+    get:
+      summary: Service liveness and metadata check
+      operationId: getHealth
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+components:
+  schemas:
+    HealthResponse:
+      type: object
+      required:
+        - status
+        - service
+        - version
+      properties:
+        status:
+          type: string
+          example: ok
+        service:
+          type: string
+          example: kirastream-api
+        version:
+          type: string
+          example: 0.1.0

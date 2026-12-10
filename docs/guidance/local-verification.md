@@ -1,0 +1,46 @@
+# 本地验证与门禁手册（Local Verification Guidance）
+
+所有代码变更在提交或进入 SDD Delivery Gate 前，遵循 **“最窄靶点快速反馈 $\rightarrow$ 全量 `PRE_MERGE` 门禁兜底”** 的执行顺序。
+
+## 1. 窄目标快速验证（开发迭代期）
+
+- **仅修改单个 Go 包**：
+  ```bash
+  cd services/api && go test -race -v ./internal/<package>/...
+  ```
+- **仅修改共享类型或前端模块**：
+  ```bash
+  npm run typecheck
+  ```
+- **一键快速自检**：
+  ```bash
+  make test-quick
+  ```
+
+## 2. 合入前刚性门禁（`PRE_MERGE` Gate）
+
+任何 `Lite Spec` 或 `Full Spec` 在收尾交工前，必须在仓库根目录执行并通过：
+
+```bash
+make pre-merge
+```
+
+该命令按序串联 5 项检查：
+1. `compliance-scan`：扫描生产代码中的临时测试夹具（`test-only`、`temporary-mock`）、违规抑制注释（`//nolint`、`@ts-ignore`）及 Electron 安全配置红线。
+2. `vet-go`：`go vet ./...` 静态缺陷分析。
+3. `test-go`：`go test -race -count=1 ./...` 并发竞态与单元测试。
+4. `typecheck`：全 Workspace TypeScript 严格类型检查（`tsc --noEmit`）。
+5. `test-ts`：前端与客户端核心逻辑单元测试。
+
+## 3. 专项性能与流媒体基准验证
+
+触及弹幕引擎、AC 自动机或本地流媒体代理时，额外运行 `.agents/skills/kirastream-media-bench/SKILL.md` 中的基准命令：
+
+```bash
+make bench-go
+```
+
+## 4. 证据记录规则
+
+- 退出码为 `0` 但输出为 `no test files` 不算已覆盖行为验证，必须在报告中如实标注或补充对应测试。
+- 若因本地未启动 Docker 容器导致依赖真实 PG/Redis 的集成测试跳过，必须显式记录 `SKIPPED (reason: local docker daemon inactive)`，不得伪造通过记录。

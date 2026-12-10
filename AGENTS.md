@@ -1,0 +1,50 @@
+# AGENTS.md — KiraStream 全局项目宪法
+
+本文件是 `kirastream` 仓库（Go 高并发后端 + Electron 桌面端 + React 19 / WebGL 播放器）的最高工程准则。任何人类开发者或 AI Agent 在修改代码前必须遵守以下边界与门禁。
+
+## 1. 核心产品与合规红线（不可逾越）
+
+1. **云端与端侧权责分离**：
+   - `services/api`（Go 云端服务）**严禁存储、抓取、反向代理或分发任何第三方盗版视频流与采集规则**。仅负责公开元数据（Bangumi / `bangumi-data`）、完全自研的弹幕引擎、多端播放进度同步与 AI 语义检索。
+   - `apps/desktop`（Electron 客户端）出厂**保持 100% 纯净**（仅内置开源 CC 授权测试流、本地文件与 WebDAV 协议支持；自定义源扩展仅提供本地通用沙箱接口，主仓严禁内置违规站点 URL）。
+2. **Electron 安全基线**：
+   - 渲染进程强制 `nodeIntegration: false`、`contextIsolation: true`、`sandbox: true`（或最小必要权限）。
+   - 严禁将整个 `ipcRenderer` 直接暴露给 `window`；所有跨进程调用必须在 `packages/shared-types` 定义强类型契约并经 `preload.ts` 白名单桥接。
+3. **外部开放 API 礼仪**：
+   - 调用 Bangumi Open API (`https://api.bgm.tv/v0/...`) 必须携带合规 `User-Agent: kirastream/kirastream-desktop/<version> (https://github.com/red060324/kirastream)`，严禁使用 HTTP 库默认 UA 或无节制并发刷接口。
+
+## 2. 研发工作流（SDD 三档分流）
+
+所有功能开发与重构默认由 `.agents/skills/kirastream-spec-flow/SKILL.md` 驱动：
+
+- **Fast Path**：纯样式微调、文案修正、无公共契约与行为变更的局部修复 -> 明确范围后直接修改并跑最小验证。
+- **Lite Spec**：单端内部功能迭代 -> 先产出 `specs/YYYYMMDD-<name>/{spec,tasks,test-plan}.md`，经用户批准后再写生产代码。
+- **Full Spec**：跨三端特性、新增表/Redis Key、变更 OpenAPI/WS/IPC 契约或渲染管线 -> 必须额外产出 `plan.md`（含资源生命周期与契约对齐审查），完工时产出含 5 项门禁证据表的 `report.md`。
+
+> **铁律**：当实现过程中发现需求范围、表结构或跨端接口需调整时，**必须先更新活跃 Spec，再修改生产代码**。严禁在生产路径遗留 `test-only`、硬编码 Mock 或 `//nolint` / `@ts-ignore`。
+
+## 3. 三端分层与资源生命周期底线
+
+1. **Go 后端 (`services/api/internal/`)**：
+   - 严格单向依赖：`transport (HTTP/WS)` -> `service (领域编排)` -> `repository (PG/Redis/外部API)`。
+   - 底层驱动哨兵错误（如 `pgx.ErrNoRows`、`redis.Nil`）必须在 `repository` 边界归一化为领域语义错误，禁止泄漏至 `service` 或 `transport`。
+   - 所有新增 Redis Key 必须明确声明 TTL（严禁用 `0` 表示未决 TTL）；所有后台/WebSocket Goroutine 必须绑定 `context.Context` 优雅退出。
+2. **Electron 主进程 (`apps/desktop/electron/`)**：
+   - 本地 `HTTP 206 Range` 流媒体代理必须监听客户端连接关闭事件（`req.on('close')` / `AbortSignal`），立即销毁底层文件流或网络流，防止文件描述符与内存背压泄漏。
+3. **React + WebGL/Worker 渲染层 (`apps/desktop/src/`)**：
+   - 切集或卸载播放器组件时，必须显式调用 `gl.deleteTexture / deleteFramebuffer / deleteProgram` 并 `worker.terminate()`，严禁 GPU 显存与线程泄漏。
+
+## 4. Git 分支、开源提交与 PR 规范（GitHub Flow）
+
+1. **禁止直接修改主干**：`main` 分支永远保持受保护的可构建状态；所有特性、修复与工程改造必须从 `main` 切出独立分支：
+   - 特性开发：`feat/<phase-or-feature>`（如 `feat/phase1-catalog-and-shell`）
+   - 缺陷修复：`fix/<issue-summary>`
+   - 工程/文档：`chore/<topic>` 或 `docs/<topic>`
+2. **Conventional Commits**：所有提交遵循 `<type>(<scope>): <subject>` 格式（如 `feat(danmaku): add time-bucket sharding`、`test(proxy): verify HTTP 206 range slicing`），保证 GitHub 历史清晰可追溯。
+3. **Pull Request 合入**：推送分支到 GitHub 后，通过 PR 关联对应 `specs/YYYYMMDD-<feature>/`，等待 GitHub Actions CI (`make pre-merge`) 全绿后合入 `main`。
+
+## 5. 标准验证入口
+
+提交或宣布完成任何任务前，参考 `docs/guidance/local-verification.md` 执行：
+- 日常快速自检：`make test-quick`
+- 合入前全量门禁：`make pre-merge`

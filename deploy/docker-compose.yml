@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: kirastream-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kirastream}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kirastream_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-kirastream}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - kirastream_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kirastream} -d ${POSTGRES_DB:-kirastream}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: kirastream-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - kirastream_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  kirastream_pgdata:
+  kirastream_redisdata:
