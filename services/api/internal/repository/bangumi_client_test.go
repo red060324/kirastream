@@ -1,0 +1,96 @@
+package repository_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/red060324/kirastream/services/api/internal/domain"
+	"github.com/red060324/kirastream/services/api/internal/repository"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func jsonResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func TestBangumiClient_FetchCalendarAndUserAgent(t *testing.T) {
+	var capturedUA string
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			capturedUA = r.Header.Get("User-Agent")
+			if r.URL.Path != "/calendar" {
+				return jsonResponse(http.StatusNotFound, `{}`), nil
+			}
+			return jsonResponse(http.StatusOK, `[
+				{
+					"weekday": {"id": 5, "cn": "星期五"},
+					"items": [
+						{"id": 1001, "name": "Frieren", "name_cn": "葬送的芙莉莲", "rating": {"score": 9.1, "total": 50000}, "images": {"large": "https://img/1.jpg"}},
+						{"id": 1002, "name": "Bocchi", "name_cn": "", "rating": {"score": 8.4, "total": 20000}, "images": {"common": "https://img/2.jpg"}}
+					]
+				}
+			]`), nil
+		}),
+	}
+
+	client := repository.NewBangumiClient("https://api.bgm.tv", "", httpClient)
+	days, err := client.FetchCalendar(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(capturedUA, "kirastream") {
+		t.Fatalf("expected compliant kirastream User-Agent, got %q", capturedUA)
+	}
+	if len(days) != 1 || len(days[0].Items) != 2 {
+		t.Fatalf("unexpected days structure: %+v", days)
+	}
+	if days[0].Items[0].TitleCn != "葬送的芙莉莲" || days[0].Items[1].TitleCn != "Bocchi" {
+		t.Fatalf("unexpected title fallback: %+v", days[0].Items)
+	}
+}
+
+func TestBangumiClient_ErrorNormalization(t *testing.T) {
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/v0/subjects/404":
+				return jsonResponse(http.StatusNotFound, `{}`), nil
+			case "/v0/subjects/500":
+				return jsonResponse(http.StatusInternalServerError, `{}`), nil
+			case "/v0/episodes":
+				return jsonResponse(http.StatusOK, `{"data":[{"id":1,"sort":1,"ep":1,"name":"Ep 1","name_cn":"第一话"}]}`), nil
+			default:
+				return jsonResponse(http.StatusOK, `{"id": 42, "name": "Test", "name_cn": "测试番", "summary": "简介", "tags": [{"name": "奇幻", "count": 10}]}`), nil
+			}
+		}),
+	}
+
+	client := repository.NewBangumiClient("https://api.bgm.tv", "", httpClient)
+
+	if _, err := client.FetchAnimeDetail(context.Background(), 404); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected domain.ErrNotFound, got %v", err)
+	}
+	if _, err := client.FetchAnimeDetail(context.Background(), 500); !errors.Is(err, domain.ErrUpstreamUnavailable) {
+		t.Fatalf("expected domain.ErrUpstreamUnavailable, got %v", err)
+	}
+	detail, err := client.FetchAnimeDetail(context.Background(), 42)
+	if err != nil {
+		t.Fatalf("expected detail success, got %v", err)
+	}
+	if detail.Anime.TitleCn != "测试番" || len(detail.Tags) != 1 || detail.Tags[0] != "奇幻" || len(detail.Episodes) != 1 {
+		t.Fatalf("unexpected detail: %+v", detail)
+	}
+}

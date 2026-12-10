@@ -20,14 +20,104 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthResponse"
+
+  /api/v1/catalog/calendar:
+    get:
+      summary: Get current season weekly airing calendar (Monday-Sunday)
+      operationId: getCatalogCalendar
+      responses:
+        "200":
+          description: Weekly anime schedule grouped by weekday
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CalendarResponse"
+        "503":
+          description: Upstream Bangumi unavailable with no cached fallback
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/catalog/animes/{bgmId}:
+    get:
+      summary: Get anime detail, tags, episodes, and demo playback URL
+      operationId: getAnimeDetail
+      parameters:
+        - name: bgmId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        "200":
+          description: Detailed anime metadata and episodes
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnimeDetailResponse"
+        "400":
+          description: Invalid bgmId path parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Anime not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/catalog/search:
+    get:
+      summary: Search anime catalog by keyword
+      operationId: searchCatalog
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 20
+            maximum: 50
+      responses:
+        "200":
+          description: Matching anime summaries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SearchResponse"
+        "400":
+          description: Missing or empty query keyword
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/catalog/sync:
+    post:
+      summary: Trigger an idempotent refresh of the Bangumi weekly calendar
+      operationId: syncCatalog
+      responses:
+        "200":
+          description: Sync completed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncResponse"
+
 components:
   schemas:
     HealthResponse:
       type: object
-      required:
-        - status
-        - service
-        - version
+      required: [status, service, version]
       properties:
         status:
           type: string
@@ -38,3 +128,140 @@ components:
         version:
           type: string
           example: 0.1.0
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          example: NOT_FOUND
+        message:
+          type: string
+
+    AnimeSummary:
+      type: object
+      required: [bgmId, title, titleCn, coverUrl, airWeekday, rating, ratingCount]
+      properties:
+        bgmId:
+          type: integer
+          format: int64
+        title:
+          type: string
+        titleCn:
+          type: string
+        coverUrl:
+          type: string
+        airWeekday:
+          type: integer
+          minimum: 0
+          maximum: 7
+        airDate:
+          type: string
+        rating:
+          type: number
+          format: double
+        ratingCount:
+          type: integer
+
+    CalendarDay:
+      type: object
+      required: [weekday, weekdayCn, items]
+      properties:
+        weekday:
+          type: integer
+          minimum: 1
+          maximum: 7
+        weekdayCn:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AnimeSummary"
+
+    CalendarResponse:
+      type: object
+      required: [days, source, cached]
+      properties:
+        days:
+          type: array
+          items:
+            $ref: "#/components/schemas/CalendarDay"
+        source:
+          type: string
+          example: bangumi
+        cached:
+          type: boolean
+
+    EpisodeItem:
+      type: object
+      required: [bgmEpId, epNumber, title, titleCn]
+      properties:
+        bgmEpId:
+          type: integer
+          format: int64
+        epNumber:
+          type: number
+        title:
+          type: string
+        titleCn:
+          type: string
+        airDate:
+          type: string
+        duration:
+          type: string
+
+    OfficialSiteLink:
+      type: object
+      required: [site, url]
+      properties:
+        site:
+          type: string
+        url:
+          type: string
+
+    AnimeDetailResponse:
+      type: object
+      required: [anime, summary, tags, episodes, officialSites, demoStreamUrl]
+      properties:
+        anime:
+          $ref: "#/components/schemas/AnimeSummary"
+        summary:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        episodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/EpisodeItem"
+        officialSites:
+          type: array
+          items:
+            $ref: "#/components/schemas/OfficialSiteLink"
+        demoStreamUrl:
+          type: string
+
+    SearchResponse:
+      type: object
+      required: [query, items, total]
+      properties:
+        query:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AnimeSummary"
+        total:
+          type: integer
+
+    SyncResponse:
+      type: object
+      required: [syncedCount, syncedAt]
+      properties:
+        syncedCount:
+          type: integer
+        syncedAt:
+          type: string
+          format: date-time
