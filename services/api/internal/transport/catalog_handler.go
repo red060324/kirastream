@@ -1,0 +1,154 @@
+package transport
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/red060324/kirastream/services/api/internal/domain"
+)
+
+type CatalogUsecase interface {
+	GetCalendar(ctx context.Context) ([]domain.CalendarDay, bool, error)
+	SyncCalendar(ctx context.Context) (int, time.Time, error)
+	GetAnimeDetail(ctx context.Context, bgmID int64) (*domain.AnimeDetail, error)
+	SearchAnimes(ctx context.Context, rawQuery string, limit int) ([]domain.AnimeSummary, error)
+}
+
+type ErrorResponse struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type CalendarResponse struct {
+	Days   []domain.CalendarDay `json:"days"`
+	Source string               `json:"source"`
+	Cached bool                 `json:"cached"`
+}
+
+type SearchResponse struct {
+	Query string                `json:"query"`
+	Items []domain.AnimeSummary `json:"items"`
+	Total int                   `json:"total"`
+}
+
+type SyncResponse struct {
+	SyncedCount int    `json:"syncedCount"`
+	SyncedAt    string `json:"syncedAt"`
+}
+
+type CatalogHandler struct {
+	uc CatalogUsecase
+}
+
+func NewCatalogHandler(uc CatalogUsecase) *CatalogHandler {
+	return &CatalogHandler{uc: uc}
+}
+
+func (h *CatalogHandler) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/catalog/calendar", h.handleCalendar)
+	mux.HandleFunc("GET /api/v1/catalog/animes/{bgmId}", h.handleAnimeDetail)
+	mux.HandleFunc("GET /api/v1/catalog/search", h.handleSearch)
+	mux.HandleFunc("POST /api/v1/catalog/sync", h.handleSync)
+}
+
+func (h *CatalogHandler) handleCalendar(w http.ResponseWriter, r *http.Request) {
+	days, cached, err := h.uc.GetCalendar(r.Context())
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, CalendarResponse{
+		Days:   days,
+		Source: "bangumi",
+		Cached: cached,
+	})
+}
+
+func (h *CatalogHandler) handleAnimeDetail(w http.ResponseWriter, r *http.Request) {
+	rawID := r.PathValue("bgmId")
+	bgmID, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil || bgmID <= 0 {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{
+			Code:    "INVALID_PARAM",
+			Message: "bgmId must be a positive integer",
+		})
+		return
+	}
+
+	detail, err := h.uc.GetAnimeDetail(r.Context(), bgmID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (h *CatalogHandler) handleSearch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	limit := 20
+	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil {
+			limit = parsed
+		}
+	}
+
+	items, err := h.uc.SearchAnimes(r.Context(), q, limit)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, SearchResponse{
+		Query: q,
+		Items: items,
+		Total: len(items),
+	})
+}
+
+func (h *CatalogHandler) handleSync(w http.ResponseWriter, r *http.Request) {
+	count, syncedAt, err := h.uc.SyncCalendar(r.Context())
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, SyncResponse{
+		SyncedCount: count,
+		SyncedAt:    syncedAt.Format(time.RFC3339),
+	})
+}
+
+// WithCORS adds local desktop/Vite-friendly CORS headers.
+func WithCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeDomainError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, domain.ErrInvalidParam):
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Code: "INVALID_PARAM", Message: err.Error()})
+	case errors.Is(err, domain.ErrNotFound):
+		writeJSON(w, http.StatusNotFound, ErrorResponse{Code: "NOT_FOUND", Message: err.Error()})
+	case errors.Is(err, domain.ErrUpstreamUnavailable):
+		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Code: "UPSTREAM_UNAVAILABLE", Message: err.Error()})
+	default:
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Code: "INTERNAL_ERROR", Message: "internal server error"})
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
