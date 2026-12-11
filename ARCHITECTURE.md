@@ -1,20 +1,22 @@
 # ARCHITECTURE.md — KiraStream 系统架构索引
 
-## 1. 仓库拓扑结构
+## 1. 仓库拓扑结构（多端演进架构）
 
-| 路径 | 所属层级 | 技术栈 | 核心职责 |
-| :--- | :--- | :--- | :--- |
-| `packages/shared-types` | 跨进程契约层 | TypeScript (Strict) | 统一维护 REST/WS DTO 类型及 Electron `Main <-> Renderer` IPC Channel 强类型协议 |
-| `services/api` | 云端大脑层 | Go 1.22+ / PostgreSQL (`pgvector`) / Redis | Bangumi 元数据同步、自研分桶弹幕与 WebSocket 房间广播、多端进度乐观锁同步、AI 语义找番 |
-| `apps/desktop/electron` | 客户端原生层 | Electron Main / Preload / Node Stream | 安全窗口管理、本地 `127.0.0.1` `HTTP 206 Range` + CORS 流代理、前 16MB 视频指纹计算、媒体源沙箱 |
-| `apps/desktop/src` | 前端图形与交互层 | React 19 / Zustand / WebGL2 / Web Worker | 新番时间表与海报墙、WebGL2 `Anime4K` 实时超分管线、`OffscreenCanvas` 万级弹幕引擎、Wasm ASS 字幕 |
-| `specs/` | SDD 事实源 | Markdown | 按 `YYYYMMDD-feature-name` 归档权威需求规范、架构合规计划与验收证据 |
+| 路径 | 所属层级 | 状态 | 技术栈 | 核心职责 |
+| :--- | :--- | :--- | :--- | :--- |
+| `services/api` | 云端大脑层（全端共享） | **主力开发中** | Go 1.22+ / PG16 (`pgvector`) / Redis | Bangumi 元数据同步、自研分桶弹幕与 WS 房间广播、多端进度同步、AI 语义找番 |
+| `apps/android` | 原生安卓端（主力消费端） | **主力开发中** | Kotlin / Jetpack Compose / Media3 | 每日放送、搜索详情、Media3 硬解与 WebDAV 播放、120Hz 弹幕、PiP、OpenGL 超分 |
+| `apps/admin` | Web 后台管理系统 | **第一梯队预留** | React 19 / TypeScript | 同步任务监控、弹幕屏蔽词库热更新、房间状态看板、AI 向量索引管理 |
+| `apps/desktop` | PC 桌面端 | **第二梯队拓展** | Electron / React 19 / WebGL2 | Phase 1 种子已就位，后期扩展 `HTTP 206` 本地代理、WebGL 超分与多端接力 |
+| `apps/web` | 纯 Web 用户端 | **第二梯队预留** | React 19 / TypeScript | 零安装浏览器版新番发现与演示播放器 |
+| `apps/ios` | 原生 iOS 端 | **第二梯队预留** | Swift / SwiftUI / AVFoundation / Metal | 苹果生态原生看番客户端 |
+| `packages/shared-types` | TS 跨端契约层 | **已启用** | TypeScript (Strict) | Web / Admin / Desktop 共享的 DTO 与 IPC 协议类型 |
+| `docs/api/openapi.yaml` | 全局唯一接口契约 | **已启用** | OpenAPI 3.0 | Go / Kotlin / Swift / TypeScript 跨语言对齐源 |
 
 ## 2. 跨边界通信协议
 
-1. **Renderer $\leftrightarrow$ Go Cloud Backend**：
-   - **REST API**（契约见 `docs/api/openapi.yaml`）：番剧目录、时间分桶历史弹幕拉取、高能波浪曲线、AI 搜番。
+1. **All Clients (`android` / `ios` / `admin` / `desktop` / `web`) $\leftrightarrow$ Go Cloud Backend**：
+   - **REST API**（契约见 `docs/api/openapi.yaml`）：番剧目录、时间分桶历史弹幕拉取、高能波浪曲线、AI 搜番与后台治理接口。
    - **WebSocket (`/api/v1/ws`)**：剧集弹幕房间实时收发广播、多设备观看进度毫秒级接力（Handoff）。
-2. **Renderer $\leftrightarrow$ Electron Main**：
-   - **控制流（IPC）**：仅允许通过 `window.kirastream`（由 `preload.ts` `contextBridge` 注入）调用白名单方法。
-   - **媒体数据流（Local Loopback HTTP）**：大体积视频字节流**严禁走 Electron IPC 序列化**，统一挂载至主进程本地回环流服务 `http://127.0.0.1:<ephemeral_port>/stream/:sessionId`，携带 `Access-Control-Allow-Origin` 与 `206 Partial Content` 喂给 `<video crossOrigin="anonymous">` 及 WebGL 纹理管线。
+2. **媒体数据流零中转原则**：
+   - 所有视频流均由客户端在用户本地直连解码（Android 使用 Media3 `DataSource`；Desktop 使用主进程 `127.0.0.1` `HTTP 206 Range` 回环代理），**绝不经过 Go 云端服务器转发**。
