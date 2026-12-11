@@ -97,3 +97,15 @@ func (s *MemoryDanmakuStore) ComputeHeatmap(episodeID int64, durationSec int) do
 		Buckets:   buckets,
 	}
 }
+
+func (s *MemoryDanmakuStore) TotalCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	total := 0
+	for _, buckets := range s.episodes {
+		for _, items := range buckets {
+			total += len(items)
+		}
+	}
+	return total
+}

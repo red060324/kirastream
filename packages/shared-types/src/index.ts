@@ -108,6 +108,51 @@ export interface DanmakuHeatmapResponse {
   buckets: number[];
 }
 
+export interface WatchProgressItem {
+  profileId: string;
+  episodeId: number;
+  positionMs: number;
+  durationMs: number;
+  deviceName: string;
+  version: number;
+  updatedAt: string;
+}
+
+export interface UpsertProgressRequest {
+  profileId?: string;
+  positionMs: number;
+  durationMs?: number;
+  deviceName?: string;
+  expectedVersion: number;
+}
+
+export interface WatchHistoryResponse {
+  profileId: string;
+  items: WatchProgressItem[];
+}
+
+export interface FileFingerprintItem {
+  fileHash16m: string;
+  fileSize: number;
+  episodeId: number;
+  titleHint: string;
+}
+
+export interface AdminOverviewResponse {
+  activeRooms: number;
+  onlineConnections: number;
+  totalDanmakus: number;
+  filterWordCount: number;
+  trackedProgressCount: number;
+  fingerprintCount: number;
+  serverVersion: string;
+}
+
+export interface FilterWordsResponse {
+  words: string[];
+  count: number;
+}
+
 export interface AppInfo {
   version: string;
   platform: string;

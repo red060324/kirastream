@@ -155,6 +155,16 @@ func (h *DanmakuHub) RoomOnlineCount(episodeID int64) int {
 	return len(h.rooms[episodeID])
 }
 
+func (h *DanmakuHub) Stats() (activeRooms, onlineConnections int) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	activeRooms = len(h.rooms)
+	for _, room := range h.rooms {
+		onlineConnections += len(room)
+	}
+	return activeRooms, onlineConnections
+}
+
 func (h *DanmakuHub) Close() {
 	h.mu.Lock()
 	defer h.mu.Unlock()

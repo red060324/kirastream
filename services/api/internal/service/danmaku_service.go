@@ -3,7 +3,10 @@ package service
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/red060324/kirastream/services/api/internal/domain"
@@ -17,6 +20,7 @@ type DanmakuStore interface {
 	Insert(item domain.DanmakuItem) domain.DanmakuItem
 	ListByBucket(episodeID int64, bucket int) []domain.DanmakuItem
 	ComputeHeatmap(episodeID int64, durationSec int) domain.DanmakuHeatmap
+	TotalCount() int
 }
 
 // DanmakuBroadcaster publishes newly accepted danmakus to real-time episode rooms.
@@ -26,16 +30,94 @@ type DanmakuBroadcaster interface {
 
 type DanmakuService struct {
 	store       DanmakuStore
-	filter      *acfilter.Matcher
 	broadcaster DanmakuBroadcaster
+
+	// Lock-free atomic pointer swap for hot-reloading AC-automaton banned word dictionaries.
+	matcherPtr atomic.Pointer[acfilter.Matcher]
+	wordsMu    sync.Mutex
+	words      map[string]struct{}
 }
 
 func NewDanmakuService(store DanmakuStore, filter *acfilter.Matcher, broadcaster DanmakuBroadcaster) *DanmakuService {
-	return &DanmakuService{
+	svc := &DanmakuService{
 		store:       store,
-		filter:      filter,
 		broadcaster: broadcaster,
+		words:       make(map[string]struct{}),
 	}
+	if filter != nil {
+		svc.matcherPtr.Store(filter)
+	}
+	return svc
+}
+
+// NewDanmakuServiceWithWords initializes DanmakuService with a managed hot-reloadable word list.
+func NewDanmakuServiceWithWords(store DanmakuStore, initialWords []string, broadcaster DanmakuBroadcaster) *DanmakuService {
+	svc := &DanmakuService{
+		store:       store,
+		broadcaster: broadcaster,
+		words:       make(map[string]struct{}, len(initialWords)),
+	}
+	for _, w := range initialWords {
+		if clean := strings.TrimSpace(strings.ToLower(w)); clean != "" {
+			svc.words[clean] = struct{}{}
+		}
+	}
+	svc.rebuildMatcherLocked()
+	return svc
+}
+
+func (s *DanmakuService) rebuildMatcherLocked() {
+	list := make([]string, 0, len(s.words))
+	for w := range s.words {
+		list = append(list, w)
+	}
+	s.matcherPtr.Store(acfilter.New(list))
+}
+
+func (s *DanmakuService) ListFilterWords() []string {
+	s.wordsMu.Lock()
+	defer s.wordsMu.Unlock()
+	out := make([]string, 0, len(s.words))
+	for w := range s.words {
+		out = append(out, w)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *DanmakuService) AddFilterWord(raw string) ([]string, error) {
+	word := strings.TrimSpace(strings.ToLower(raw))
+	if word == "" || utf8.RuneCountInString(word) > 32 {
+		return nil, fmt.Errorf("%w: filter word must be 1..32 runes", domain.ErrInvalidParam)
+	}
+	s.wordsMu.Lock()
+	defer s.wordsMu.Unlock()
+	s.words[word] = struct{}{}
+	s.rebuildMatcherLocked()
+	out := make([]string, 0, len(s.words))
+	for w := range s.words {
+		out = append(out, w)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func (s *DanmakuService) RemoveFilterWord(raw string) []string {
+	word := strings.TrimSpace(strings.ToLower(raw))
+	s.wordsMu.Lock()
+	defer s.wordsMu.Unlock()
+	delete(s.words, word)
+	s.rebuildMatcherLocked()
+	out := make([]string, 0, len(s.words))
+	for w := range s.words {
+		out = append(out, w)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *DanmakuService) TotalCount() int {
+	return s.store.TotalCount()
 }
 
 func (s *DanmakuService) Send(input domain.SendDanmakuInput) (domain.DanmakuItem, error) {
@@ -72,8 +154,8 @@ func (s *DanmakuService) Send(input domain.SendDanmakuInput) (domain.DanmakuItem
 		sender = "匿名漫迷"
 	}
 
-	if s.filter != nil {
-		content = s.filter.Mask(content)
+	if matcher := s.matcherPtr.Load(); matcher != nil {
+		content = matcher.Mask(content)
 	}
 
 	saved := s.store.Insert(domain.DanmakuItem{

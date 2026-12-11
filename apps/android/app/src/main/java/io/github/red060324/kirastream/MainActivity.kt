@@ -18,6 +18,7 @@ class MainActivity : ComponentActivity() {
                 KiraNavGraph(
                     catalogRepository = appContainer.catalogRepository,
                     danmakuRepository = appContainer.danmakuRepository,
+                    syncRepository = appContainer.syncRepository,
                 )
             }
         }

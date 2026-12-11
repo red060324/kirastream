@@ -61,6 +61,7 @@ import io.github.red060324.kirastream.domain.model.CatalogResult
 import io.github.red060324.kirastream.domain.model.DanmakuConstants
 import io.github.red060324.kirastream.domain.model.DanmakuHeatmap
 import io.github.red060324.kirastream.domain.repository.DanmakuRepository
+import io.github.red060324.kirastream.domain.repository.SyncRepository
 import io.github.red060324.kirastream.ui.player.danmaku.DanmakuHeatmapBar
 import io.github.red060324.kirastream.ui.player.danmaku.DanmakuOverlay
 import io.github.red060324.kirastream.ui.player.danmaku.DanmakuTrackScheduler
@@ -78,6 +79,7 @@ fun PlayerScreen(
     title: String,
     authHeader: String?,
     danmakuRepository: DanmakuRepository,
+    syncRepository: SyncRepository,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -91,6 +93,7 @@ fun PlayerScreen(
     var danmakuVisible by remember { mutableStateOf(true) }
     var danmakuInput by remember { mutableStateOf("") }
     var currentPositionMs by remember { mutableLongStateOf(0L) }
+    var syncVersion by remember { mutableLongStateOf(0L) }
 
     val socketClient = remember(episodeId) {
         DanmakuSocketClient(BuildConfig.API_BASE_URL, episodeId)
@@ -114,15 +117,42 @@ fun PlayerScreen(
             }
     }
 
-    // Connect real-time episode WebSocket & load heatmap + initial bucket.
+    // Connect real-time episode WebSocket, restore cloud progress & load heatmap.
     LaunchedEffect(episodeId) {
         socketClient.connect()
+        val savedProgress = syncRepository.getProgress(episodeId)
+        if (savedProgress != null) {
+            syncVersion = savedProgress.version
+            if (savedProgress.positionMs > 3_000L) {
+                exoPlayer.seekTo(savedProgress.positionMs)
+            }
+        }
         val hmRes = danmakuRepository.getHeatmap(episodeId)
         if (hmRes is CatalogResult.Success) {
             heatmap = hmRes.data
         }
         socketClient.incoming.collect { item ->
             scheduler.scheduleOne(item)?.let { scheduledDanmakus.add(it) }
+        }
+    }
+
+    // Periodic 10-second optimistic-lock progress sync to Go cloud backend.
+    LaunchedEffect(exoPlayer, episodeId) {
+        while (true) {
+            delay(10_000L)
+            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val dur = exoPlayer.duration.coerceAtLeast(0L)
+            if (pos > 0L) {
+                val updated = syncRepository.saveProgress(
+                    episodeId = episodeId,
+                    positionMs = pos,
+                    durationMs = dur,
+                    expectedVersion = syncVersion,
+                )
+                if (updated != null) {
+                    syncVersion = updated.version
+                }
+            }
         }
     }
 
