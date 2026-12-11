@@ -128,20 +128,13 @@ func (h *DanmakuHub) broadcastRoomStats(episodeID int64, onlineCount int) {
 }
 
 func (h *DanmakuHub) broadcastRaw(episodeID int64, raw []byte) {
+	var slow []*wsClient
+
+	// Non-blocking fan-out strictly under RLock guarantees mutual exclusion
+	// with close(c.send) which only executes under Lock in Unregister/Close.
 	h.mu.RLock()
 	room := h.rooms[episodeID]
-	if len(room) == 0 {
-		h.mu.RUnlock()
-		return
-	}
-	targets := make([]*wsClient, 0, len(room))
 	for c := range room {
-		targets = append(targets, c)
-	}
-	h.mu.RUnlock()
-
-	var slow []*wsClient
-	for _, c := range targets {
 		select {
 		case c.send <- raw:
 		default:
@@ -149,6 +142,8 @@ func (h *DanmakuHub) broadcastRaw(episodeID int64, raw []byte) {
 			slow = append(slow, c)
 		}
 	}
+	h.mu.RUnlock()
+
 	for _, c := range slow {
 		h.Unregister(c)
 	}
