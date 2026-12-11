@@ -113,6 +113,85 @@ paths:
               schema:
                 $ref: "#/components/schemas/SyncResponse"
 
+  /api/v1/danmaku/{episodeId}:
+    get:
+      summary: Fetch sharded danmakus for a 3-minute time bucket
+      operationId: getDanmakuBucket
+      parameters:
+        - name: episodeId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: bucket
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 0
+      responses:
+        "200":
+          description: Bucket danmaku list sorted by timeMs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DanmakuBucketResponse"
+    post:
+      summary: Send a new danmaku (filtered via AC-automaton and broadcast to WS room)
+      operationId: postDanmaku
+      parameters:
+        - name: episodeId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SendDanmakuRequest"
+      responses:
+        "201":
+          description: Danmaku accepted and broadcast
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DanmakuItem"
+        "400":
+          description: Invalid danmaku payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/danmaku/{episodeId}/heatmap:
+    get:
+      summary: Get 5-second window high-energy danmaku density curve
+      operationId: getDanmakuHeatmap
+      parameters:
+        - name: episodeId
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: durationSec
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 1440
+      responses:
+        "200":
+          description: Heatmap buckets array
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DanmakuHeatmapResponse"
+
 components:
   schemas:
     HealthResponse:
@@ -265,3 +344,84 @@ components:
         syncedAt:
           type: string
           format: date-time
+
+    DanmakuItem:
+      type: object
+      required: [id, episodeId, timeMs, timeBucket, mode, color, content, senderName, createdAt]
+      properties:
+        id:
+          type: integer
+          format: int64
+        episodeId:
+          type: integer
+          format: int64
+        timeMs:
+          type: integer
+        timeBucket:
+          type: integer
+        mode:
+          type: integer
+          description: "1=scroll, 2=top, 3=bottom"
+        color:
+          type: string
+          example: "#FFFFFF"
+        content:
+          type: string
+        senderName:
+          type: string
+        isSpoiler:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+
+    SendDanmakuRequest:
+      type: object
+      required: [timeMs, content]
+      properties:
+        timeMs:
+          type: integer
+        mode:
+          type: integer
+          default: 1
+        color:
+          type: string
+          default: "#FFFFFF"
+        content:
+          type: string
+        senderName:
+          type: string
+
+    DanmakuBucketResponse:
+      type: object
+      required: [episodeId, bucket, bucketSizeMs, items]
+      properties:
+        episodeId:
+          type: integer
+          format: int64
+        bucket:
+          type: integer
+        bucketSizeMs:
+          type: integer
+          example: 180000
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/DanmakuItem"
+
+    DanmakuHeatmapResponse:
+      type: object
+      required: [episodeId, windowSec, maxCount, buckets]
+      properties:
+        episodeId:
+          type: integer
+          format: int64
+        windowSec:
+          type: integer
+          example: 5
+        maxCount:
+          type: integer
+        buckets:
+          type: array
+          items:
+            type: integer

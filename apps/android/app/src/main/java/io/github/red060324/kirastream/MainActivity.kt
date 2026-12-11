@@ -15,7 +15,10 @@ class MainActivity : ComponentActivity() {
         val appContainer = (application as KiraStreamApp).container
         setContent {
             KiraStreamTheme {
-                KiraNavGraph(repository = appContainer.catalogRepository)
+                KiraNavGraph(
+                    catalogRepository = appContainer.catalogRepository,
+                    danmakuRepository = appContainer.danmakuRepository,
+                )
             }
         }
     }

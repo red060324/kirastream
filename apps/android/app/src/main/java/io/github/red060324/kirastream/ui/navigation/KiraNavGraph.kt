@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
@@ -22,10 +23,12 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
+import io.github.red060324.kirastream.domain.repository.DanmakuRepository
 import io.github.red060324.kirastream.ui.calendar.CalendarScreen
 import io.github.red060324.kirastream.ui.calendar.CalendarViewModel
 import io.github.red060324.kirastream.ui.detail.DetailScreen
 import io.github.red060324.kirastream.ui.detail.DetailViewModel
+import io.github.red060324.kirastream.ui.media.MediaLibraryScreen
 import io.github.red060324.kirastream.ui.player.PlayerScreen
 import io.github.red060324.kirastream.ui.search.SearchScreen
 import io.github.red060324.kirastream.ui.search.SearchViewModel
@@ -34,16 +37,20 @@ private const val DEMO_STREAM_URL =
     "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"
 
 @Composable
-fun KiraNavGraph(repository: CatalogRepository) {
+fun KiraNavGraph(
+    catalogRepository: CatalogRepository,
+    danmakuRepository: DanmakuRepository,
+) {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
-    val showBottomBar = currentRoute == "calendar" || currentRoute == "search"
+    val showBottomBar = currentRoute == "calendar" || currentRoute == "search" || currentRoute == "library"
 
-    val navigateToPlayer: (String, String) -> Unit = { url, title ->
+    val navigateToPlayer: (Long, String, String, String?) -> Unit = { epId, url, title, auth ->
         val encodedUrl = Uri.encode(url.ifBlank { DEMO_STREAM_URL })
         val encodedTitle = Uri.encode(title)
-        navController.navigate("player?url=$encodedUrl&title=$encodedTitle")
+        val encodedAuth = Uri.encode(auth.orEmpty())
+        navController.navigate("player?epId=$epId&url=$encodedUrl&title=$encodedTitle&auth=$encodedAuth")
     }
 
     Scaffold(
@@ -64,18 +71,24 @@ fun KiraNavGraph(repository: CatalogRepository) {
                     NavigationBarItem(
                         selected = currentRoute == "search",
                         onClick = {
-                            navController.navigate("search") {
-                                launchSingleTop = true
-                            }
+                            navController.navigate("search") { launchSingleTop = true }
                         },
                         icon = { Icon(Icons.Default.Search, contentDescription = "搜索") },
-                        label = { Text("搜索发现") },
+                        label = { Text("搜索") },
+                    )
+                    NavigationBarItem(
+                        selected = currentRoute == "library",
+                        onClick = {
+                            navController.navigate("library") { launchSingleTop = true }
+                        },
+                        icon = { Icon(Icons.Default.FolderOpen, contentDescription = "私有片库") },
+                        label = { Text("片库") },
                     )
                     NavigationBarItem(
                         selected = false,
-                        onClick = { navigateToPlayer(DEMO_STREAM_URL, "Big Buck Bunny (CC 演示流)") },
+                        onClick = { navigateToPlayer(1L, DEMO_STREAM_URL, "Big Buck Bunny (CC 演示流)", null) },
                         icon = { Icon(Icons.Default.PlayCircle, contentDescription = "演示放映") },
-                        label = { Text("演示放映") },
+                        label = { Text("放映") },
                     )
                 }
             }
@@ -87,17 +100,24 @@ fun KiraNavGraph(repository: CatalogRepository) {
             modifier = Modifier.padding(innerPadding),
         ) {
             composable("calendar") {
-                val vm: CalendarViewModel = viewModel(factory = CalendarViewModel.factory(repository))
+                val vm: CalendarViewModel = viewModel(factory = CalendarViewModel.factory(catalogRepository))
                 CalendarScreen(
                     viewModel = vm,
                     onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
                 )
             }
             composable("search") {
-                val vm: SearchViewModel = viewModel(factory = SearchViewModel.factory(repository))
+                val vm: SearchViewModel = viewModel(factory = SearchViewModel.factory(catalogRepository))
                 SearchScreen(
                     viewModel = vm,
                     onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
+                )
+            }
+            composable("library") {
+                MediaLibraryScreen(
+                    onPlayCustomSource = { uri, title, auth ->
+                        navigateToPlayer(1L, uri, title, auth)
+                    },
                 )
             }
             composable(
@@ -107,26 +127,33 @@ fun KiraNavGraph(repository: CatalogRepository) {
                 val bgmId = entry.arguments?.getLong("bgmId") ?: 0L
                 val vm: DetailViewModel = viewModel(
                     key = "detail-$bgmId",
-                    factory = DetailViewModel.factory(bgmId, repository),
+                    factory = DetailViewModel.factory(bgmId, catalogRepository),
                 )
                 DetailScreen(
                     viewModel = vm,
                     onBack = { navController.popBackStack() },
-                    onPlayStream = navigateToPlayer,
+                    onPlayStream = { url, title -> navigateToPlayer(bgmId, url, title, null) },
                 )
             }
             composable(
-                route = "player?url={url}&title={title}",
+                route = "player?epId={epId}&url={url}&title={title}&auth={auth}",
                 arguments = listOf(
+                    navArgument("epId") { type = NavType.LongType; defaultValue = 1L },
                     navArgument("url") { type = NavType.StringType; defaultValue = DEMO_STREAM_URL },
                     navArgument("title") { type = NavType.StringType; defaultValue = "KiraStream 演示放映" },
+                    navArgument("auth") { type = NavType.StringType; defaultValue = "" },
                 ),
             ) { entry ->
+                val epId = entry.arguments?.getLong("epId") ?: 1L
                 val url = entry.arguments?.getString("url") ?: DEMO_STREAM_URL
                 val title = entry.arguments?.getString("title") ?: "KiraStream 演示放映"
+                val auth = entry.arguments?.getString("auth")?.ifBlank { null }
                 PlayerScreen(
+                    episodeId = epId,
                     streamUrl = url,
                     title = title,
+                    authHeader = auth,
+                    danmakuRepository = danmakuRepository,
                     onBack = { navController.popBackStack() },
                 )
             }

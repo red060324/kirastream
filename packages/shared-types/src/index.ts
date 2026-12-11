@@ -71,6 +71,43 @@ export interface SyncResponse {
   syncedAt: string;
 }
 
+export type DanmakuMode = 1 | 2 | 3; // 1=scroll, 2=top, 3=bottom
+
+export interface DanmakuItem {
+  id: number;
+  episodeId: number;
+  timeMs: number;
+  timeBucket: number;
+  mode: DanmakuMode;
+  color: string;
+  content: string;
+  senderName: string;
+  isSpoiler: boolean;
+  createdAt: string;
+}
+
+export interface SendDanmakuRequest {
+  timeMs: number;
+  mode?: DanmakuMode;
+  color?: string;
+  content: string;
+  senderName?: string;
+}
+
+export interface DanmakuBucketResponse {
+  episodeId: number;
+  bucket: number;
+  bucketSizeMs: number;
+  items: DanmakuItem[];
+}
+
+export interface DanmakuHeatmapResponse {
+  episodeId: number;
+  windowSec: number;
+  maxCount: number;
+  buckets: number[];
+}
+
 export interface AppInfo {
   version: string;
   platform: string;

@@ -13,16 +13,16 @@ vet-go: ## 运行 Go 静态检查
 	cd services/api && go vet ./...
 
 ifeq ($(shell uname -s),Darwin)
-GO_RACE_FLAGS := -race -ldflags="-linkmode=external"
+GO_LDFLAGS := -ldflags="-linkmode=external"
 else
-GO_RACE_FLAGS := -race
+GO_LDFLAGS :=
 endif
 
 test-go: ## 运行 Go 单元测试（开启竞态检测 -race）
-	cd services/api && go test $(GO_RACE_FLAGS) -count=1 ./...
+	cd services/api && go test -race $(GO_LDFLAGS) -count=1 ./...
 
 bench-go: ## 运行 Go 核心模块基准压测
-	cd services/api && go test -bench=. -benchmem ./...
+	cd services/api && go test $(GO_LDFLAGS) -run='^$$' -bench=. -benchmem ./...
 
 typecheck: ## 运行前端与 Electron 主进程 TypeScript 类型检查
 	npm run typecheck
