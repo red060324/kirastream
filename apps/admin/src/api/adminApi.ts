@@ -1,5 +1,6 @@
 import type {
   AdminOverviewResponse,
+  AiIndexStatusResponse,
   FilterWordsResponse,
   SyncResponse,
   WatchHistoryResponse,
@@ -39,4 +40,8 @@ export const adminApi = {
     fetchJson<SyncResponse>('/api/v1/catalog/sync', { method: 'POST' }),
   getWatchHistory: () =>
     fetchJson<WatchHistoryResponse>('/api/v1/sync/history?profileId=*&limit=20'),
+  getAiIndexStatus: () =>
+    fetchJson<AiIndexStatusResponse>('/api/v1/admin/ai/index-status'),
+  triggerAiReindex: () =>
+    fetchJson<AiIndexStatusResponse>('/api/v1/admin/ai/reindex', { method: 'POST' }),
 };
