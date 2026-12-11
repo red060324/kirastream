@@ -9,11 +9,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/red060324/kirastream/services/api/internal/pkg/acfilter"
 	"github.com/red060324/kirastream/services/api/internal/repository"
 	"github.com/red060324/kirastream/services/api/internal/service"
 	"github.com/red060324/kirastream/services/api/internal/transport"
 )
+
+const serverVersion = "0.3.0"
 
 func main() {
 	addr := os.Getenv("KIRASTREAM_API_ADDR")
@@ -31,17 +32,30 @@ func main() {
 	catalogSvc := service.NewCatalogService(bgmClient, catalogStore)
 	catalogHandler := transport.NewCatalogHandler(catalogSvc)
 
-	// Self-hosted Danmaku domain (AC-automaton filter + sharded store + WebSocket Hub)
+	// Self-hosted Danmaku domain (Lock-free hot-reloadable AC filter + sharded store + WS Hub)
 	danmakuStore := repository.NewMemoryDanmakuStore()
 	danmakuHub := transport.NewDanmakuHub()
 	bannedWords := []string{"剧透狗", "菠菜网站", "代练广告", "微商加群", "诈骗链接"}
-	danmakuSvc := service.NewDanmakuService(danmakuStore, acfilter.New(bannedWords), danmakuHub)
+	danmakuSvc := service.NewDanmakuServiceWithWords(danmakuStore, bannedWords, danmakuHub)
 	danmakuHandler := transport.NewDanmakuHandler(danmakuSvc, danmakuHub)
 
+	// Cross-device Sync & 16MB Fingerprint domain + Admin Governance
+	syncStore := repository.NewMemorySyncStore()
+	syncHandler := transport.NewSyncHandler(syncStore)
+	adminHandler := transport.NewAdminHandler(
+		serverVersion,
+		os.Getenv("KIRASTREAM_ADMIN_TOKEN"),
+		danmakuHub,
+		danmakuSvc,
+		syncStore,
+	)
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", transport.NewHealthHandler("0.2.0"))
+	mux.HandleFunc("/healthz", transport.NewHealthHandler(serverVersion))
 	catalogHandler.RegisterRoutes(mux)
 	danmakuHandler.RegisterRoutes(mux)
+	syncHandler.RegisterRoutes(mux)
+	adminHandler.RegisterRoutes(mux)
 
 	srv := &http.Server{
 		Addr:              addr,
@@ -53,7 +67,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("[kirastream-api] listening on %s (Catalog + Self-hosted Danmaku WS)", addr)
+		log.Printf("[kirastream-api] v%s listening on %s", serverVersion, addr)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("[kirastream-api] server failed: %v", err)
 		}

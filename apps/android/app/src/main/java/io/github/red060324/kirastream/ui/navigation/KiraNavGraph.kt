@@ -24,6 +24,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
 import io.github.red060324.kirastream.domain.repository.DanmakuRepository
+import io.github.red060324.kirastream.domain.repository.SyncRepository
 import io.github.red060324.kirastream.ui.calendar.CalendarScreen
 import io.github.red060324.kirastream.ui.calendar.CalendarViewModel
 import io.github.red060324.kirastream.ui.detail.DetailScreen
@@ -40,6 +41,7 @@ private const val DEMO_STREAM_URL =
 fun KiraNavGraph(
     catalogRepository: CatalogRepository,
     danmakuRepository: DanmakuRepository,
+    syncRepository: SyncRepository,
 ) {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -154,6 +156,7 @@ fun KiraNavGraph(
                     title = title,
                     authHeader = auth,
                     danmakuRepository = danmakuRepository,
+                    syncRepository = syncRepository,
                     onBack = { navController.popBackStack() },
                 )
             }

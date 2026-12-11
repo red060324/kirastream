@@ -8,22 +8,19 @@
 
 ### 1. Go 云端共享后端 (`services/api`)
 - [x] **Phase 1**：Bangumi 每日新番放送表、详情分集、搜索、Singleflight 防击穿缓存与优雅降级
-- [ ] **Phase 2**：PostgreSQL/Redis 持久化接入 + 自研高并发弹幕引擎（时间分桶、WebSocket 剧集房间广播、AC 自动机敏感词过滤、高能波浪曲线、压测 Seeder）
-- [ ] **Phase 3**：多端观看进度接力同步（乐观锁 + WebSocket Handoff）与 16MB 文件指纹自动识番
-- [ ] **Phase 4**：`pgvector` AI 自然语言语义找番（RAG）与弹幕防剧透打标
+- [x] **Phase 2**：自研高并发弹幕引擎（3 分钟分桶、WebSocket 剧集房间广播、AC 自动机敏感词过滤、高能波浪曲线、压测 Seeder）
+- [x] **Phase 3**：多端观看进度乐观锁接力同步、16MB 文件指纹映射、AC 词库 `atomic.Pointer` 无锁热更新与运营统计接口
+- [ ] **Phase 4**：PostgreSQL/Redis 生产持久化接入 + `pgvector` AI 自然语言语义找番（RAG）与弹幕防剧透打标
 
 ### 2. 原生 Android 客户端 (`apps/android` — Kotlin + Jetpack Compose + Media3)
-- [ ] **Phase 1 (当前进行中)**：Jetpack Compose 暗色流媒体 UI（每日放送时间表、搜索、番剧详情）+ Media3 (ExoPlayer) 基础硬解播放闭环
-- [ ] **Phase 2**：WebDAV / 本地存储自定义 Media3 `DataSource` + 120Hz 高刷自研弹幕画布与高能波浪条 + 画中画（PiP）
-- [ ] **Phase 3**：OpenGL ES / Vulkan 实时 `Anime4K` 超分着色器 + ASS 特效字幕 + 纯净客户端规则扩展协议
-- [ ] **Phase 4**：多端进度接力续播 + AI 语义找番助手
+- [x] **Phase 1**：Jetpack Compose 暗色流媒体 UI（每日放送时间表、搜索、番剧详情）+ Media3 (ExoPlayer) 基础硬解播放闭环
+- [x] **Phase 2**：WebDAV / 本地 SAF 直连播放 + 120Hz 防碰撞自研弹幕画布与高能波浪条 + 原生画中画（PiP）
+- [x] **Phase 3**：云端进度自动续播 + 10 秒乐观锁上报 + 恒定内存 16MB MD5 指纹计算器
+- [ ] **Phase 4**：OpenGL ES / Vulkan 实时 `Anime4K` 超分着色器 + AI 语义找番助手
 
 ### 3. Web 后台管理系统 (`apps/admin` — React 19 + TypeScript)
-> 在 Go 后端与原生 Android 核心能力成熟后启动。
-- [ ] Bangumi 数据同步监控与手动触发面板
-- [ ] 自研弹幕 AC 自动机敏感词库热更新与剧透审核管理
-- [ ] WebSocket 实时在线弹幕房间监控与 QPS/缓存命中率看板
-- [ ] AI `pgvector` 向量索引状态查看与重建触发
+- [x] **Phase 3**：实时大盘监控（活跃房间/WS连接/弹幕数）、一键触发 Bangumi 同步、AC 敏感词无锁热更新管理面板、多端同步流水表
+- [ ] **Phase 4**：AI `pgvector` 向量索引状态查看与重建触发
 
 ---
 
