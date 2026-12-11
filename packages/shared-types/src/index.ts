@@ -153,6 +153,27 @@ export interface FilterWordsResponse {
   count: number;
 }
 
+export interface AiRecommendItem {
+  anime: AnimeSummary;
+  tags: string[];
+  summary: string;
+  score: number;
+  matchedReasons: string[];
+}
+
+export interface AiRecommendResponse {
+  query: string;
+  mode: string;
+  items: AiRecommendItem[];
+}
+
+export interface AiIndexStatusResponse {
+  mode: string;
+  model: string;
+  indexedCount: number;
+  lastReindexedAt: string;
+}
+
 export interface AppInfo {
   version: string;
   platform: string;

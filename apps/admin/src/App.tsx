@@ -27,6 +27,21 @@ export function App() {
     refetchInterval: 10_000,
   });
 
+  const aiIndexQuery = useQuery({
+    queryKey: ['admin', 'ai-index'],
+    queryFn: adminApi.getAiIndexStatus,
+    refetchInterval: 15_000,
+  });
+
+  const reindexMut = useMutation({
+    mutationFn: adminApi.triggerAiReindex,
+    onSuccess: (res) => {
+      setSyncMessage(`AI 向量索引重建完成：${res.indexedCount} 部番剧 (${res.mode} / ${res.model})`);
+      void qc.invalidateQueries({ queryKey: ['admin', 'ai-index'] });
+    },
+    onError: (err: Error) => setSyncMessage(`索引重建失败：${err.message}`),
+  });
+
   const addWordMut = useMutation({
     mutationFn: adminApi.addFilterWord,
     onSuccess: () => {
@@ -90,6 +105,29 @@ export function App() {
         <div className="kpi-card">
           <div className="kpi-label"><ShieldAlert size={14} /> AC 违禁词库</div>
           <div className="kpi-value">{overviewQuery.data?.filterWordCount ?? '-'}</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-label">AI 语义索引条目</div>
+          <div className="kpi-value">{aiIndexQuery.data?.indexedCount ?? '-'}</div>
+        </div>
+      </section>
+
+      <section className="panel">
+        <div className="admin-header">
+          <div>
+            <h2>AI 语义检索索引 (Hybrid RAG / pgvector)</h2>
+            <p className="panel-desc">
+              当前模式：{aiIndexQuery.data?.mode ?? '-'} · 模型：{aiIndexQuery.data?.model ?? '-'}
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={reindexMut.isPending}
+            onClick={() => reindexMut.mutate()}
+          >
+            <RefreshCw size={15} /> {reindexMut.isPending ? '重建中...' : '一键重建向量索引'}
+          </button>
         </div>
       </section>
 

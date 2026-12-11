@@ -47,4 +47,17 @@ class DanmakuTrackSchedulerTest {
         assertEquals(0, top?.trackIndex)
         assertEquals(0, bottom?.trackIndex)
     }
+
+    @Test
+    fun activeAt_hidesSpoilerDanmakusWhenShieldEnabled() {
+        val scheduler = DanmakuTrackScheduler()
+        val normal = DanmakuItem(1, 1L, 1000L, 0, DanmakuMode.SCROLL, "#FFFFFF", "好帅", "u1", isSpoiler = false)
+        val spoiler = DanmakuItem(2, 1L, 1000L, 0, DanmakuMode.SCROLL, "#FFFFFF", "剧透：后面刀", "u2", isSpoiler = true)
+        val batch = scheduler.scheduleBatch(listOf(normal, spoiler))
+
+        assertEquals(2, scheduler.activeAt(batch, 1500L, hideSpoilers = false).size)
+        val shielded = scheduler.activeAt(batch, 1500L, hideSpoilers = true)
+        assertEquals(1, shielded.size)
+        assertEquals(1L, shielded.first().item.id)
+    }
 }
