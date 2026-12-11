@@ -117,7 +117,8 @@ fun PlayerScreen(
     // Connect real-time episode WebSocket & load heatmap + initial bucket.
     LaunchedEffect(episodeId) {
         socketClient.connect()
-        if (val hmRes = danmakuRepository.getHeatmap(episodeId); hmRes is CatalogResult.Success) {
+        val hmRes = danmakuRepository.getHeatmap(episodeId)
+        if (hmRes is CatalogResult.Success) {
             heatmap = hmRes.data
         }
         socketClient.incoming.collect { item ->
