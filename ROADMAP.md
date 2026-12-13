@@ -10,17 +10,18 @@
 - [x] **Phase 1**：Bangumi 每日新番放送表、详情分集、搜索、Singleflight 防击穿缓存与优雅降级
 - [x] **Phase 2**：自研高并发弹幕引擎（3 分钟分桶、WebSocket 剧集房间广播、AC 自动机敏感词过滤、高能波浪曲线、压测 Seeder）
 - [x] **Phase 3**：多端观看进度乐观锁接力同步、16MB 文件指纹映射、AC 词库 `atomic.Pointer` 无锁热更新与运营统计接口
-- [ ] **Phase 4**：PostgreSQL/Redis 生产持久化接入 + `pgvector` AI 自然语言语义找番（RAG）与弹幕防剧透打标
+- [x] **Phase 4**：Hybrid RAG 语义找番（双模式 `LocalHashedEmbedder` + OpenAI-Compatible/Ollama `bge-m3` + `pgvector` HNSW 迁移 + RRF 融合排序）与弹幕防剧透自动打标
 
 ### 2. 原生 Android 客户端 (`apps/android` — Kotlin + Jetpack Compose + Media3)
 - [x] **Phase 1**：Jetpack Compose 暗色流媒体 UI（每日放送时间表、搜索、番剧详情）+ Media3 (ExoPlayer) 基础硬解播放闭环
 - [x] **Phase 2**：WebDAV / 本地 SAF 直连播放 + 120Hz 防碰撞自研弹幕画布与高能波浪条 + 原生画中画（PiP）
 - [x] **Phase 3**：云端进度自动续播 + 10 秒乐观锁上报 + 恒定内存 16MB MD5 指纹计算器
-- [ ] **Phase 4**：OpenGL ES / Vulkan 实时 `Anime4K` 超分着色器 + AI 语义找番助手
+- [x] **Phase 4**：AI 语义找番模式（展示匹配度与推荐理由）+ 播放器「防剧透护盾」一键过滤
+- [ ] **Phase 5 (图形进阶)**：OpenGL ES / Vulkan 实时 `Anime4K` 超分着色器
 
 ### 3. Web 后台管理系统 (`apps/admin` — React 19 + TypeScript)
 - [x] **Phase 3**：实时大盘监控（活跃房间/WS连接/弹幕数）、一键触发 Bangumi 同步、AC 敏感词无锁热更新管理面板、多端同步流水表
-- [ ] **Phase 4**：AI `pgvector` 向量索引状态查看与重建触发
+- [x] **Phase 4**：AI 语义向量索引状态监控（模式/模型/条目数）与一键重建触发
 
 ---
 

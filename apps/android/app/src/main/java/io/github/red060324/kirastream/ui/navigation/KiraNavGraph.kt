@@ -22,6 +22,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import io.github.red060324.kirastream.domain.repository.AiRepository
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
 import io.github.red060324.kirastream.domain.repository.DanmakuRepository
 import io.github.red060324.kirastream.domain.repository.SyncRepository
@@ -42,6 +43,7 @@ fun KiraNavGraph(
     catalogRepository: CatalogRepository,
     danmakuRepository: DanmakuRepository,
     syncRepository: SyncRepository,
+    aiRepository: AiRepository,
 ) {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -109,7 +111,9 @@ fun KiraNavGraph(
                 )
             }
             composable("search") {
-                val vm: SearchViewModel = viewModel(factory = SearchViewModel.factory(catalogRepository))
+                val vm: SearchViewModel = viewModel(
+                    factory = SearchViewModel.factory(catalogRepository, aiRepository),
+                )
                 SearchScreen(
                     viewModel = vm,
                     onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },

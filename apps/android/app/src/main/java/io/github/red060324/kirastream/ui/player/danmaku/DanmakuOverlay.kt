@@ -15,6 +15,7 @@ fun DanmakuOverlay(
     scheduled: List<ScheduledDanmaku>,
     positionMs: Long,
     visible: Boolean,
+    hideSpoilers: Boolean,
     opacity: Float,
     modifier: Modifier = Modifier,
 ) {
@@ -45,6 +46,7 @@ fun DanmakuOverlay(
         strokePaint.alpha = alphaInt
 
         for (entry in scheduled) {
+            if (hideSpoilers && entry.item.isSpoiler) continue
             val elapsed = positionMs - entry.item.timeMs
             if (elapsed < 0L || elapsed > entry.durationMs) continue
 

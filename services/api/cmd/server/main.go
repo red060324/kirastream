@@ -9,12 +9,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/red060324/kirastream/services/api/internal/pkg/rag"
 	"github.com/red060324/kirastream/services/api/internal/repository"
 	"github.com/red060324/kirastream/services/api/internal/service"
 	"github.com/red060324/kirastream/services/api/internal/transport"
 )
 
-const serverVersion = "0.3.0"
+const serverVersion = "0.4.0"
 
 func main() {
 	addr := os.Getenv("KIRASTREAM_API_ADDR")
@@ -40,15 +41,28 @@ func main() {
 	danmakuHandler := transport.NewDanmakuHandler(danmakuSvc, danmakuHub)
 
 	// Cross-device Sync & 16MB Fingerprint domain + Admin Governance
+	adminToken := os.Getenv("KIRASTREAM_ADMIN_TOKEN")
 	syncStore := repository.NewMemorySyncStore()
 	syncHandler := transport.NewSyncHandler(syncStore)
 	adminHandler := transport.NewAdminHandler(
 		serverVersion,
-		os.Getenv("KIRASTREAM_ADMIN_TOKEN"),
+		adminToken,
 		danmakuHub,
 		danmakuSvc,
 		syncStore,
 	)
+
+	// Hybrid RAG Semantic Search domain (zero-cost local default, OpenAI-compatible upgrade via env)
+	var embedder rag.Embedder = rag.NewLocalHashedEmbedder()
+	if embURL := os.Getenv("KIRASTREAM_EMBEDDING_URL"); embURL != "" {
+		embedder = rag.NewOpenAICompatibleEmbedder(
+			embURL,
+			os.Getenv("KIRASTREAM_EMBEDDING_KEY"),
+			os.Getenv("KIRASTREAM_EMBEDDING_MODEL"),
+		)
+	}
+	aiSvc := service.NewAiService(rag.NewHybridIndex(embedder))
+	aiHandler := transport.NewAiHandler(aiSvc, adminToken)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", transport.NewHealthHandler(serverVersion))
@@ -56,6 +70,7 @@ func main() {
 	danmakuHandler.RegisterRoutes(mux)
 	syncHandler.RegisterRoutes(mux)
 	adminHandler.RegisterRoutes(mux)
+	aiHandler.RegisterRoutes(mux)
 
 	srv := &http.Server{
 		Addr:              addr,

@@ -56,9 +56,15 @@ class DanmakuTrackScheduler(
         }
     }
 
-    fun activeAt(scheduled: List<ScheduledDanmaku>, positionMs: Long): List<ScheduledDanmaku> {
+    fun activeAt(
+        scheduled: List<ScheduledDanmaku>,
+        positionMs: Long,
+        hideSpoilers: Boolean = false,
+    ): List<ScheduledDanmaku> {
         return scheduled.filter { s ->
-            positionMs >= s.item.timeMs && positionMs <= s.item.timeMs + s.durationMs
+            (!hideSpoilers || !s.item.isSpoiler) &&
+                positionMs >= s.item.timeMs &&
+                positionMs <= s.item.timeMs + s.durationMs
         }
     }
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/red060324/kirastream/services/api/internal/domain"
 	"github.com/red060324/kirastream/services/api/internal/pkg/acfilter"
+	"github.com/red060324/kirastream/services/api/internal/pkg/spoiler"
 )
 
 var hexColorPattern = regexp.MustCompile(`^#[0-9A-Fa-f]{6}$`)
@@ -154,6 +155,8 @@ func (s *DanmakuService) Send(input domain.SendDanmakuInput) (domain.DanmakuItem
 		sender = "匿名漫迷"
 	}
 
+	isSpoiler := spoiler.IsSpoiler(content)
+
 	if matcher := s.matcherPtr.Load(); matcher != nil {
 		content = matcher.Mask(content)
 	}
@@ -165,6 +168,7 @@ func (s *DanmakuService) Send(input domain.SendDanmakuInput) (domain.DanmakuItem
 		Color:      strings.ToUpper(color),
 		Content:    content,
 		SenderName: sender,
+		IsSpoiler:  isSpoiler,
 	})
 
 	if s.broadcaster != nil {

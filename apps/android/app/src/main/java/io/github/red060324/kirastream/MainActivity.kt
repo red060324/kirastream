@@ -19,6 +19,7 @@ class MainActivity : ComponentActivity() {
                     catalogRepository = appContainer.catalogRepository,
                     danmakuRepository = appContainer.danmakuRepository,
                     syncRepository = appContainer.syncRepository,
+                    aiRepository = appContainer.aiRepository,
                 )
             }
         }

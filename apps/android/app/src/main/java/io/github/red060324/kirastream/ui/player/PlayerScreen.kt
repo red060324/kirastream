@@ -91,6 +91,7 @@ fun PlayerScreen(
     val loadedBuckets = remember { mutableSetOf<Int>() }
     var heatmap by remember { mutableStateOf<DanmakuHeatmap?>(null) }
     var danmakuVisible by remember { mutableStateOf(true) }
+    var hideSpoilers by remember { mutableStateOf(true) }
     var danmakuInput by remember { mutableStateOf("") }
     var currentPositionMs by remember { mutableLongStateOf(0L) }
     var syncVersion by remember { mutableLongStateOf(0L) }
@@ -250,6 +251,7 @@ fun PlayerScreen(
                     scheduled = scheduledDanmakus,
                     positionMs = currentPositionMs,
                     visible = danmakuVisible,
+                    hideSpoilers = hideSpoilers,
                     opacity = 0.9f,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -271,11 +273,18 @@ fun PlayerScreen(
                         style = MaterialTheme.typography.labelMedium,
                         color = KiraTextMuted,
                     )
-                    FilterChip(
-                        selected = danmakuVisible,
-                        onClick = { danmakuVisible = !danmakuVisible },
-                        label = { Text(if (danmakuVisible) "弹幕：开" else "弹幕：关") },
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = hideSpoilers,
+                            onClick = { hideSpoilers = !hideSpoilers },
+                            label = { Text(if (hideSpoilers) "防剧透：开" else "防剧透：关") },
+                        )
+                        FilterChip(
+                            selected = danmakuVisible,
+                            onClick = { danmakuVisible = !danmakuVisible },
+                            label = { Text(if (danmakuVisible) "弹幕：开" else "弹幕：关") },
+                        )
+                    }
                 }
 
                 DanmakuHeatmapBar(heatmap = heatmap)
