@@ -1,6 +1,7 @@
 package io.github.red060324.kirastream
 
 import android.app.Application
+import io.github.red060324.kirastream.data.local.DeviceSettingsStore
 import io.github.red060324.kirastream.data.remote.AiApi
 import io.github.red060324.kirastream.data.remote.CatalogApi
 import io.github.red060324.kirastream.data.remote.DanmakuApi
@@ -13,8 +14,11 @@ import io.github.red060324.kirastream.domain.repository.AiRepository
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
 import io.github.red060324.kirastream.domain.repository.DanmakuRepository
 import io.github.red060324.kirastream.domain.repository.SyncRepository
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
-class AppContainer(apiBaseUrl: String) {
+class AppContainer(val apiBaseUrl: String) {
     private val catalogApi: CatalogApi by lazy {
         CatalogApi.create(apiBaseUrl)
     }
@@ -46,11 +50,23 @@ class AppContainer(apiBaseUrl: String) {
 }
 
 class KiraStreamApp : Application() {
-    lateinit var container: AppContainer
+    lateinit var settingsStore: DeviceSettingsStore
         private set
+
+    private lateinit var _containerFlow: MutableStateFlow<AppContainer>
+    val containerFlow: StateFlow<AppContainer>
+        get() = _containerFlow.asStateFlow()
+
+    val container: AppContainer
+        get() = _containerFlow.value
 
     override fun onCreate() {
         super.onCreate()
-        container = AppContainer(BuildConfig.API_BASE_URL)
+        settingsStore = DeviceSettingsStore(this)
+        _containerFlow = MutableStateFlow(AppContainer(settingsStore.getApiBaseUrl()))
+    }
+
+    fun reloadContainer() {
+        _containerFlow.value = AppContainer(settingsStore.getApiBaseUrl())
     }
 }

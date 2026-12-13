@@ -1,3 +1,28 @@
-# Keep Kotlinx Serialization generated serializers
--keepattributes *Annotation*, InnerClasses
+# Keep Kotlinx Serialization generated serializers and annotated DTOs
+-keepattributes *Annotation*, InnerClasses, Signature, Exceptions, RuntimeVisibleAnnotations
 -dontnote kotlinx.serialization.AnnotationsKt
+
+-keep,includedescriptorclasses class io.github.red060324.kirastream.data.remote.**$$serializer { *; }
+-keepclassmembers class io.github.red060324.kirastream.data.remote.** {
+    *** Companion;
+}
+-keepclasseswithmembers class io.github.red060324.kirastream.data.remote.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+
+# Retrofit & OkHttp
+-keepattributes Signature, InnerClasses, EnclosingMethod
+-keepattributes RuntimeVisibleAnnotations, RuntimeVisibleParameterAnnotations
+-keepclassmembers,allowshrinking,allowobfuscation interface * {
+    @retrofit2.http.* <methods>;
+}
+-dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
+-dontwarn javax.annotation.**
+-dontwarn kotlin.Unit
+-dontwarn retrofit2.KotlinExtensions
+-dontwarn retrofit2.KotlinExtensions$*
+-dontwarn okhttp3.**
+-dontwarn okio.**
+
+# Media3 ExoPlayer
+-dontwarn androidx.media3.**

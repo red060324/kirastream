@@ -7,6 +7,7 @@ import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -22,6 +23,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import io.github.red060324.kirastream.data.local.DeviceSettingsStore
 import io.github.red060324.kirastream.domain.repository.AiRepository
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
 import io.github.red060324.kirastream.domain.repository.DanmakuRepository
@@ -34,21 +36,28 @@ import io.github.red060324.kirastream.ui.media.MediaLibraryScreen
 import io.github.red060324.kirastream.ui.player.PlayerScreen
 import io.github.red060324.kirastream.ui.search.SearchScreen
 import io.github.red060324.kirastream.ui.search.SearchViewModel
+import io.github.red060324.kirastream.ui.settings.SettingsScreen
 
 private const val DEMO_STREAM_URL =
     "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"
 
 @Composable
 fun KiraNavGraph(
+    apiBaseUrl: String,
     catalogRepository: CatalogRepository,
     danmakuRepository: DanmakuRepository,
     syncRepository: SyncRepository,
     aiRepository: AiRepository,
+    settingsStore: DeviceSettingsStore,
+    onApiBaseUrlChanged: () -> Unit,
 ) {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
-    val showBottomBar = currentRoute == "calendar" || currentRoute == "search" || currentRoute == "library"
+    val showBottomBar = currentRoute == "calendar" ||
+        currentRoute == "search" ||
+        currentRoute == "library" ||
+        currentRoute == "settings"
 
     val navigateToPlayer: (Long, String, String, String?) -> Unit = { epId, url, title, auth ->
         val encodedUrl = Uri.encode(url.ifBlank { DEMO_STREAM_URL })
@@ -94,6 +103,14 @@ fun KiraNavGraph(
                         icon = { Icon(Icons.Default.PlayCircle, contentDescription = "演示放映") },
                         label = { Text("放映") },
                     )
+                    NavigationBarItem(
+                        selected = currentRoute == "settings",
+                        onClick = {
+                            navController.navigate("settings") { launchSingleTop = true }
+                        },
+                        icon = { Icon(Icons.Default.Settings, contentDescription = "设置") },
+                        label = { Text("设置") },
+                    )
                 }
             }
         },
@@ -124,6 +141,12 @@ fun KiraNavGraph(
                     onPlayCustomSource = { uri, title, auth ->
                         navigateToPlayer(1L, uri, title, auth)
                     },
+                )
+            }
+            composable("settings") {
+                SettingsScreen(
+                    settingsStore = settingsStore,
+                    onApiBaseUrlChanged = onApiBaseUrlChanged,
                 )
             }
             composable(
@@ -159,6 +182,8 @@ fun KiraNavGraph(
                     streamUrl = url,
                     title = title,
                     authHeader = auth,
+                    apiBaseUrl = apiBaseUrl,
+                    profileId = settingsStore.getProfileId(),
                     danmakuRepository = danmakuRepository,
                     syncRepository = syncRepository,
                     onBack = { navController.popBackStack() },
