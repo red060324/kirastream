@@ -55,7 +55,6 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
-import io.github.red060324.kirastream.BuildConfig
 import io.github.red060324.kirastream.data.remote.DanmakuSocketClient
 import io.github.red060324.kirastream.domain.model.CatalogResult
 import io.github.red060324.kirastream.domain.model.DanmakuConstants
@@ -78,6 +77,8 @@ fun PlayerScreen(
     streamUrl: String,
     title: String,
     authHeader: String?,
+    apiBaseUrl: String,
+    profileId: String,
     danmakuRepository: DanmakuRepository,
     syncRepository: SyncRepository,
     onBack: () -> Unit,
@@ -96,8 +97,8 @@ fun PlayerScreen(
     var currentPositionMs by remember { mutableLongStateOf(0L) }
     var syncVersion by remember { mutableLongStateOf(0L) }
 
-    val socketClient = remember(episodeId) {
-        DanmakuSocketClient(BuildConfig.API_BASE_URL, episodeId)
+    val socketClient = remember(apiBaseUrl, episodeId) {
+        DanmakuSocketClient(apiBaseUrl, episodeId)
     }
     val onlineCount by socketClient.onlineCount.collectAsStateWithLifecycle()
 
@@ -119,9 +120,9 @@ fun PlayerScreen(
     }
 
     // Connect real-time episode WebSocket, restore cloud progress & load heatmap.
-    LaunchedEffect(episodeId) {
+    LaunchedEffect(episodeId, profileId) {
         socketClient.connect()
-        val savedProgress = syncRepository.getProgress(episodeId)
+        val savedProgress = syncRepository.getProgress(episodeId, profileId)
         if (savedProgress != null) {
             syncVersion = savedProgress.version
             if (savedProgress.positionMs > 3_000L) {
@@ -138,7 +139,7 @@ fun PlayerScreen(
     }
 
     // Periodic 10-second optimistic-lock progress sync to Go cloud backend.
-    LaunchedEffect(exoPlayer, episodeId) {
+    LaunchedEffect(exoPlayer, episodeId, profileId) {
         while (true) {
             delay(10_000L)
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -149,6 +150,7 @@ fun PlayerScreen(
                     positionMs = pos,
                     durationMs = dur,
                     expectedVersion = syncVersion,
+                    profileId = profileId,
                 )
                 if (updated != null) {
                     syncVersion = updated.version

@@ -12,6 +12,36 @@ type HealthResponse struct {
 	Version string `json:"version"`
 }
 
+// AppVersionResponse advertises latest release metadata for Android/Desktop update checks.
+type AppVersionResponse struct {
+	LatestVersion       string `json:"latestVersion"`
+	MinSupportedVersion string `json:"minSupportedVersion"`
+	DownloadURL         string `json:"downloadUrl"`
+	Changelog           string `json:"changelog"`
+}
+
+// NewAppVersionHandler returns the public client version check endpoint.
+func NewAppVersionHandler(latestVersion, downloadURL string) http.HandlerFunc {
+	if latestVersion == "" {
+		latestVersion = "1.0.0"
+	}
+	if downloadURL == "" {
+		downloadURL = "https://github.com/red060324/kirastream/releases/latest"
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, http.StatusOK, AppVersionResponse{
+			LatestVersion:       latestVersion,
+			MinSupportedVersion: "0.1.0",
+			DownloadURL:         downloadURL,
+			Changelog:           "v1.0.0 正式版：原生 Media3 播放、120Hz 自研弹幕、防剧透护盾、WebDAV 直连与 AI 语义找番。",
+		})
+	}
+}
+
 // NewHealthHandler returns a standard liveness HTTP handler.
 func NewHealthHandler(version string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

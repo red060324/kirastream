@@ -37,7 +37,7 @@ jobs:
         run: make pre-merge
 
   android-gate:
-    name: Android Native Gate (JVM Unit Tests + Debug APK)
+    name: Android Native Gate (JVM Unit Tests + Debug/Release APK)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -54,6 +54,6 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Run Android Unit Tests & Build Debug APK
+      - name: Run Android Unit Tests & Build Debug/Release APKs
         working-directory: apps/android
-        run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon
+        run: gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon

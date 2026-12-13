@@ -13,16 +13,41 @@ android {
         applicationId = "io.github.red060324.kirastream"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 100
+        versionName = "1.0.0"
 
-        // 10.0.2.2 routes Android Emulator loopback traffic to host 127.0.0.1:8080 Go server.
-        buildConfigField("String", "API_BASE_URL", "\"http://10.0.2.2:8080/\"")
+        // Default points emulator traffic to local Go server; override via -PKIRASTREAM_API_URL=https://...
+        val rawApiUrl = (project.findProperty("KIRASTREAM_API_URL") as? String)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: "http://10.0.2.2:8080/"
+        val normalizedApiUrl = if (rawApiUrl.endsWith("/")) rawApiUrl else "$rawApiUrl/"
+        buildConfigField("String", "API_BASE_URL", "\"$normalizedApiUrl\"")
+    }
+
+    val keystorePath = System.getenv("KIRASTREAM_KEYSTORE_PATH")?.trim().orEmpty()
+    val hasReleaseKeystore = keystorePath.isNotEmpty() && file(keystorePath).exists()
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("KIRASTREAM_STORE_PASSWORD").orEmpty()
+                keyAlias = System.getenv("KIRASTREAM_KEY_ALIAS").orEmpty()
+                keyPassword = System.getenv("KIRASTREAM_KEY_PASSWORD").orEmpty()
+            }
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

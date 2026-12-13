@@ -1,0 +1,11 @@
+# Automatic HTTPS via Let's Encrypt (zero manual certbot renewal)
+
+{$API_DOMAIN} {
+    encode gzip zstd
+    reverse_proxy api:8080
+}
+
+{$ADMIN_DOMAIN} {
+    encode gzip zstd
+    reverse_proxy admin:80
+}
