@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -69,6 +70,8 @@ import io.github.red060324.kirastream.ui.theme.KiraTextMuted
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+private val PLAYER_SPEEDS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+
 @OptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -76,9 +79,10 @@ fun PlayerScreen(
     episodeId: Long,
     streamUrl: String,
     title: String,
-    authHeader: String?,
     refererHeader: String? = null,
     userAgentHeader: String? = null,
+    defaultPlaybackSpeed: Float = 1.0f,
+    danmakuOpacity: Float = 0.9f,
     apiBaseUrl: String,
     profileId: String,
     danmakuRepository: DanmakuRepository,
@@ -95,6 +99,7 @@ fun PlayerScreen(
     var heatmap by remember { mutableStateOf<DanmakuHeatmap?>(null) }
     var danmakuVisible by remember { mutableStateOf(true) }
     var hideSpoilers by remember { mutableStateOf(true) }
+    var playbackSpeed by remember { mutableFloatStateOf(defaultPlaybackSpeed) }
     var danmakuInput by remember { mutableStateOf("") }
     var currentPositionMs by remember { mutableLongStateOf(0L) }
     var syncVersion by remember { mutableLongStateOf(0L) }
@@ -104,21 +109,14 @@ fun PlayerScreen(
     }
     val onlineCount by socketClient.onlineCount.collectAsStateWithLifecycle()
 
-    val exoPlayer = remember(streamUrl, authHeader, refererHeader, userAgentHeader) {
+    val exoPlayer = remember(streamUrl, refererHeader, userAgentHeader) {
         val httpFactory = DefaultHttpDataSource.Factory().apply {
             setAllowCrossProtocolRedirects(true)
             if (!userAgentHeader.isNullOrBlank()) {
                 setUserAgent(userAgentHeader)
             }
-            val props = mutableMapOf<String, String>()
-            if (!authHeader.isNullOrBlank()) {
-                props["Authorization"] = authHeader
-            }
             if (!refererHeader.isNullOrBlank()) {
-                props["Referer"] = refererHeader
-            }
-            if (props.isNotEmpty()) {
-                setDefaultRequestProperties(props)
+                setDefaultRequestProperties(mapOf("Referer" to refererHeader))
             }
         }
         val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
@@ -127,6 +125,7 @@ fun PlayerScreen(
             .build()
             .apply {
                 setMediaItem(MediaItem.fromUri(streamUrl))
+                setPlaybackSpeed(playbackSpeed)
                 prepare()
                 playWhenReady = true
             }
@@ -267,7 +266,7 @@ fun PlayerScreen(
                     positionMs = currentPositionMs,
                     visible = danmakuVisible,
                     hideSpoilers = hideSpoilers,
-                    opacity = 0.9f,
+                    opacity = danmakuOpacity,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -288,16 +287,25 @@ fun PlayerScreen(
                         style = MaterialTheme.typography.labelMedium,
                         color = KiraTextMuted,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = playbackSpeed != 1.0f,
+                            onClick = {
+                                val nextIdx = (PLAYER_SPEEDS.indexOf(playbackSpeed) + 1) % PLAYER_SPEEDS.size
+                                playbackSpeed = PLAYER_SPEEDS[nextIdx]
+                                exoPlayer.setPlaybackSpeed(playbackSpeed)
+                            },
+                            label = { Text("${playbackSpeed}x") },
+                        )
                         FilterChip(
                             selected = hideSpoilers,
                             onClick = { hideSpoilers = !hideSpoilers },
-                            label = { Text(if (hideSpoilers) "防剧透：开" else "防剧透：关") },
+                            label = { Text(if (hideSpoilers) "防剧透" else "剧透开") },
                         )
                         FilterChip(
                             selected = danmakuVisible,
                             onClick = { danmakuVisible = !danmakuVisible },
-                            label = { Text(if (danmakuVisible) "弹幕：开" else "弹幕：关") },
+                            label = { Text(if (danmakuVisible) "弹幕" else "弹幕关") },
                         )
                     }
                 }

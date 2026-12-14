@@ -2,7 +2,19 @@ package io.github.red060324.kirastream.data.local
 
 import android.content.Context
 import io.github.red060324.kirastream.BuildConfig
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
+
+data class DeviceSettings(
+    val profileId: String,
+    val apiBaseUrl: String,
+    val ruleRepoUrl: String,
+    val defaultPlaybackSpeed: Float,
+    val danmakuOpacity: Float,
+    val adBlockerEnabled: Boolean,
+)
 
 /**
  * Pure JVM-testable validation and generation helpers for device settings.
@@ -37,8 +49,26 @@ object SettingsValidator {
     }
 }
 
+/**
+ * Centralized reactive app configuration store modeled after Kazumi's unified settings storage.
+ */
 class DeviceSettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val _settingsFlow = MutableStateFlow(snapshot())
+    val settingsFlow: StateFlow<DeviceSettings> = _settingsFlow.asStateFlow()
+
+    private fun snapshot(): DeviceSettings = DeviceSettings(
+        profileId = getProfileId(),
+        apiBaseUrl = getApiBaseUrl(),
+        ruleRepoUrl = getRuleRepoUrl(),
+        defaultPlaybackSpeed = getDefaultPlaybackSpeed(),
+        danmakuOpacity = getDanmakuOpacity(),
+        adBlockerEnabled = isAdBlockerEnabled(),
+    )
+
+    private fun emit() {
+        _settingsFlow.value = snapshot()
+    }
 
     fun getProfileId(): String {
         val existing = prefs.getString(KEY_PROFILE_ID, null)
@@ -51,6 +81,7 @@ class DeviceSettingsStore(context: Context) {
     fun setProfileId(raw: String): String? {
         val normalized = SettingsValidator.normalizeProfileId(raw) ?: return null
         prefs.edit().putString(KEY_PROFILE_ID, normalized).apply()
+        emit()
         return normalized
     }
 
@@ -63,17 +94,54 @@ class DeviceSettingsStore(context: Context) {
     fun setApiBaseUrl(raw: String): String? {
         val normalized = SettingsValidator.normalizeBaseUrl(raw) ?: return null
         prefs.edit().putString(KEY_API_BASE_URL, normalized).apply()
+        emit()
         return normalized
     }
 
     fun resetApiBaseUrl(): String {
         prefs.edit().remove(KEY_API_BASE_URL).apply()
-        return getApiBaseUrl()
+        val reset = getApiBaseUrl()
+        emit()
+        return reset
+    }
+
+    fun getRuleRepoUrl(): String = prefs.getString(KEY_RULE_REPO_URL, "").orEmpty()
+
+    fun setRuleRepoUrl(raw: String) {
+        prefs.edit().putString(KEY_RULE_REPO_URL, raw.trim()).apply()
+        emit()
+    }
+
+    fun getDefaultPlaybackSpeed(): Float =
+        prefs.getFloat(KEY_PLAYBACK_SPEED, 1.0f).coerceIn(0.5f, 3.0f)
+
+    fun setDefaultPlaybackSpeed(speed: Float) {
+        prefs.edit().putFloat(KEY_PLAYBACK_SPEED, speed.coerceIn(0.5f, 3.0f)).apply()
+        emit()
+    }
+
+    fun getDanmakuOpacity(): Float =
+        prefs.getFloat(KEY_DANMAKU_OPACITY, 0.9f).coerceIn(0.3f, 1.0f)
+
+    fun setDanmakuOpacity(opacity: Float) {
+        prefs.edit().putFloat(KEY_DANMAKU_OPACITY, opacity.coerceIn(0.3f, 1.0f)).apply()
+        emit()
+    }
+
+    fun isAdBlockerEnabled(): Boolean = prefs.getBoolean(KEY_AD_BLOCKER, true)
+
+    fun setAdBlockerEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AD_BLOCKER, enabled).apply()
+        emit()
     }
 
     companion object {
         private const val PREFS_NAME = "kirastream_device_settings"
         private const val KEY_PROFILE_ID = "profile_id"
         private const val KEY_API_BASE_URL = "api_base_url"
+        private const val KEY_RULE_REPO_URL = "rule_repo_url"
+        private const val KEY_PLAYBACK_SPEED = "playback_speed"
+        private const val KEY_DANMAKU_OPACITY = "danmaku_opacity"
+        private const val KEY_AD_BLOCKER = "ad_blocker_enabled"
     }
 }

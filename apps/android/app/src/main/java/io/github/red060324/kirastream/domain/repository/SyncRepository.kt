@@ -18,4 +18,5 @@ interface SyncRepository {
         expectedVersion: Long,
         profileId: String = "default",
     ): WatchProgress?
+    suspend fun getHistory(profileId: String = "default", limit: Int = 30): List<WatchProgress>
 }

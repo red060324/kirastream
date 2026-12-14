@@ -4,19 +4,28 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -24,37 +33,47 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.red060324.kirastream.BuildConfig
 import io.github.red060324.kirastream.data.local.DeviceSettingsStore
 import io.github.red060324.kirastream.data.local.SettingsValidator
+import io.github.red060324.kirastream.data.rule.KazumiRuleStore
+import io.github.red060324.kirastream.ui.theme.KiraSurface
 import io.github.red060324.kirastream.ui.theme.KiraTextMuted
 
 private const val RELEASES_URL = "https://github.com/red060324/kirastream/releases"
+private val SPEED_OPTIONS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     settingsStore: DeviceSettingsStore,
+    ruleStore: KazumiRuleStore,
+    onOpenRuleManager: () -> Unit,
     onApiBaseUrlChanged: () -> Unit,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
+    val installedRules by ruleStore.rulesFlow.collectAsStateWithLifecycle()
 
-    var profileInput by remember { mutableStateOf(settingsStore.getProfileId()) }
+    var profileInput by remember { mutableStateOf(settings.profileId) }
     var profileStatus by remember { mutableStateOf<String?>(null) }
 
-    var apiUrlInput by remember { mutableStateOf(settingsStore.getApiBaseUrl()) }
+    var apiUrlInput by remember { mutableStateOf(settings.apiBaseUrl) }
     var apiUrlStatus by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("设置与多端同步") },
+                title = { Text("我的与设置") },
             )
         },
     ) { innerPadding ->
@@ -66,7 +85,106 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Card(modifier = Modifier.fillMaxWidth()) {
+            // 1. Kazumi Rule Manager Entry Card (prominently at top, Kazumi-style)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Default.Extension, contentDescription = null)
+                        Text(
+                            text = "规则管理 (已安装 ${installedRules.size} 条)",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Text(
+                        text = "浏览 Kazumi 规则仓库 (index.json) 点击安装，或从剪贴板导入 JSON / Base64 规则。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = KiraTextMuted,
+                    )
+                    Button(
+                        onClick = onOpenRuleManager,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("进入规则管理中心")
+                    }
+                }
+            }
+
+            // 2. Playback & Danmaku Preferences (Kazumi-style unified settings)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "播放与弹幕偏好",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "默认播放倍速",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = KiraTextMuted,
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SPEED_OPTIONS.forEach { spd ->
+                            FilterChip(
+                                selected = settings.defaultPlaybackSpeed == spd,
+                                onClick = { settingsStore.setDefaultPlaybackSpeed(spd) },
+                                label = { Text("${spd}x") },
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "弹幕透明度：${(settings.danmakuOpacity * 100).toInt()}%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = KiraTextMuted,
+                    )
+                    Slider(
+                        value = settings.danmakuOpacity,
+                        onValueChange = { settingsStore.setDanmakuOpacity(it) },
+                        valueRange = 0.3f..1.0f,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("嗅探器广告与静态资源拦截", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "拦截图片、字体与广告脚本，大幅加快视频流嗅探速度",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = KiraTextMuted,
+                            )
+                        }
+                        Switch(
+                            checked = settings.adBlockerEnabled,
+                            onCheckedChange = { settingsStore.setAdBlockerEnabled(it) },
+                        )
+                    }
+                }
+            }
+
+            // 3. Multi-device Sync Code
+            Card(
+                colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -74,6 +192,7 @@ fun SettingsScreen(
                     Text(
                         text = "多设备进度同步码",
                         style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
                     )
                     Text(
                         text = "在多台设备上输入相同的同步码，即可自动同步各番剧播放进度（免注册登录）。",
@@ -130,7 +249,11 @@ fun SettingsScreen(
                 }
             }
 
-            Card(modifier = Modifier.fillMaxWidth()) {
+            // 4. Backend API URL
+            Card(
+                colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -138,9 +261,10 @@ fun SettingsScreen(
                     Text(
                         text = "云端后端地址",
                         style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "默认连接公网或局域网部署的 KiraStream Go 后端，支持随时切换自建服务器。",
+                        text = "连接 KiraStream Go 后端（PostgreSQL 弹幕/进度 + Redis 番剧缓存）。",
                         style = MaterialTheme.typography.bodySmall,
                         color = KiraTextMuted,
                     )
@@ -187,7 +311,11 @@ fun SettingsScreen(
                 }
             }
 
-            Card(modifier = Modifier.fillMaxWidth()) {
+            // 5. About & Releases
+            Card(
+                colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -195,15 +323,11 @@ fun SettingsScreen(
                     Text(
                         text = "关于 KiraStream",
                         style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
                     )
                     Text(
                         text = "当前版本：v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
                         style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        text = "合规声明：本应用仅提供公开番剧元数据检索、自研实时弹幕与跨端进度同步，不存储、不代理任何第三方受版权保护的影视资源。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = KiraTextMuted,
                     )
                     OutlinedButton(
                         onClick = {

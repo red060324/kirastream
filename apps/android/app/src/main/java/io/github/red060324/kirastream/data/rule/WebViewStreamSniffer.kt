@@ -11,6 +11,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayInputStream
 
 data class SniffedMediaStream(
     val streamUrl: String,
@@ -24,12 +25,17 @@ data class SniffedMediaStream(
  * is detected, captures anti-hotlink headers, and immediately destroys the WebView.
  */
 object WebViewStreamSniffer {
+    private val blockedStaticRegex = Regex(
+        """\.(png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|css)(\?.*|$)""",
+        RegexOption.IGNORE_CASE,
+    )
 
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun sniff(
         context: Context,
         episodePageUrl: String,
         rule: KazumiRule,
+        adBlockerEnabled: Boolean = true,
         timeoutMs: Long = 15_000L,
     ): SniffedMediaStream? {
         if (KazumiHtmlExtractor.isDirectMediaStreamUrl(episodePageUrl)) {
@@ -80,6 +86,9 @@ object WebViewStreamSniffer {
                                     userAgent = ua,
                                 ),
                             )
+                        }
+                        if (adBlockerEnabled && blockedStaticRegex.containsMatchIn(reqUrl)) {
+                            return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                         }
                         return super.shouldInterceptRequest(view, request)
                     }

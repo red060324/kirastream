@@ -4,10 +4,9 @@ import android.net.Uri
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarMonth
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -16,6 +15,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -34,8 +34,9 @@ import io.github.red060324.kirastream.ui.calendar.CalendarScreen
 import io.github.red060324.kirastream.ui.calendar.CalendarViewModel
 import io.github.red060324.kirastream.ui.detail.DetailScreen
 import io.github.red060324.kirastream.ui.detail.DetailViewModel
-import io.github.red060324.kirastream.ui.media.MediaLibraryScreen
+import io.github.red060324.kirastream.ui.history.HistoryScreen
 import io.github.red060324.kirastream.ui.player.PlayerScreen
+import io.github.red060324.kirastream.ui.rules.RuleManagerScreen
 import io.github.red060324.kirastream.ui.search.SearchScreen
 import io.github.red060324.kirastream.ui.search.SearchViewModel
 import io.github.red060324.kirastream.ui.settings.SettingsScreen
@@ -58,20 +59,22 @@ fun KiraNavGraph(
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
+    val installedRules by ruleStore.rulesFlow.collectAsStateWithLifecycle()
+    val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
+
     val showBottomBar = currentRoute == "calendar" ||
         currentRoute == "search" ||
-        currentRoute == "library" ||
+        currentRoute == "history" ||
         currentRoute == "settings"
 
-    val navigateToPlayer: (Long, String, String, String?, String?, String?) -> Unit =
-        { epId, url, title, auth, referer, ua ->
+    val navigateToPlayer: (Long, String, String, String?, String?) -> Unit =
+        { epId, url, title, referer, ua ->
             val encodedUrl = Uri.encode(url.ifBlank { DEMO_STREAM_URL })
             val encodedTitle = Uri.encode(title)
-            val encodedAuth = Uri.encode(auth.orEmpty())
             val encodedReferer = Uri.encode(referer.orEmpty())
             val encodedUa = Uri.encode(ua.orEmpty())
             navController.navigate(
-                "player?epId=$epId&url=$encodedUrl&title=$encodedTitle&auth=$encodedAuth&referer=$encodedReferer&ua=$encodedUa",
+                "player?epId=$epId&url=$encodedUrl&title=$encodedTitle&referer=$encodedReferer&ua=$encodedUa",
             )
         }
 
@@ -99,28 +102,20 @@ fun KiraNavGraph(
                         label = { Text("搜索") },
                     )
                     NavigationBarItem(
-                        selected = currentRoute == "library",
+                        selected = currentRoute == "history",
                         onClick = {
-                            navController.navigate("library") { launchSingleTop = true }
+                            navController.navigate("history") { launchSingleTop = true }
                         },
-                        icon = { Icon(Icons.Default.FolderOpen, contentDescription = "片库与规则") },
-                        label = { Text("片库") },
-                    )
-                    NavigationBarItem(
-                        selected = false,
-                        onClick = {
-                            navigateToPlayer(1L, DEMO_STREAM_URL, "Big Buck Bunny (CC 演示流)", null, null, null)
-                        },
-                        icon = { Icon(Icons.Default.PlayCircle, contentDescription = "演示放映") },
-                        label = { Text("放映") },
+                        icon = { Icon(Icons.Default.History, contentDescription = "历史") },
+                        label = { Text("历史") },
                     )
                     NavigationBarItem(
                         selected = currentRoute == "settings",
                         onClick = {
                             navController.navigate("settings") { launchSingleTop = true }
                         },
-                        icon = { Icon(Icons.Default.Settings, contentDescription = "设置") },
-                        label = { Text("设置") },
+                        icon = { Icon(Icons.Default.Person, contentDescription = "我的") },
+                        label = { Text("我的") },
                     )
                 }
             }
@@ -135,6 +130,8 @@ fun KiraNavGraph(
                 val vm: CalendarViewModel = viewModel(factory = CalendarViewModel.factory(catalogRepository))
                 CalendarScreen(
                     viewModel = vm,
+                    installedRulesCount = installedRules.size,
+                    onOpenRuleManager = { navController.navigate("rules") { launchSingleTop = true } },
                     onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
                 )
             }
@@ -147,19 +144,27 @@ fun KiraNavGraph(
                     onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
                 )
             }
-            composable("library") {
-                MediaLibraryScreen(
-                    ruleStore = ruleStore,
-                    ruleEngine = ruleEngine,
-                    onPlayCustomSource = { uri, title, auth ->
-                        navigateToPlayer(1L, uri, title, auth, null, null)
-                    },
+            composable("history") {
+                HistoryScreen(
+                    profileId = settings.profileId,
+                    syncRepository = syncRepository,
+                    onOpenAnime = { bgmId -> navController.navigate("detail/$bgmId") },
                 )
             }
             composable("settings") {
                 SettingsScreen(
                     settingsStore = settingsStore,
+                    ruleStore = ruleStore,
+                    onOpenRuleManager = { navController.navigate("rules") { launchSingleTop = true } },
                     onApiBaseUrlChanged = onApiBaseUrlChanged,
+                )
+            }
+            composable("rules") {
+                RuleManagerScreen(
+                    settingsStore = settingsStore,
+                    ruleStore = ruleStore,
+                    ruleEngine = ruleEngine,
+                    onBack = { navController.popBackStack() },
                 )
             }
             composable(
@@ -175,41 +180,41 @@ fun KiraNavGraph(
                     viewModel = vm,
                     ruleStore = ruleStore,
                     ruleEngine = ruleEngine,
+                    adBlockerEnabled = settings.adBlockerEnabled,
                     onBack = { navController.popBackStack() },
                     onPlayStream = { epId, url, title, referer, ua ->
-                        navigateToPlayer(epId, url, title, null, referer, ua)
+                        navigateToPlayer(epId, url, title, referer, ua)
                     },
                     onNavigateToRuleManager = {
-                        navController.navigate("library") { launchSingleTop = true }
+                        navController.navigate("rules") { launchSingleTop = true }
                     },
                 )
             }
             composable(
-                route = "player?epId={epId}&url={url}&title={title}&auth={auth}&referer={referer}&ua={ua}",
+                route = "player?epId={epId}&url={url}&title={title}&referer={referer}&ua={ua}",
                 arguments = listOf(
                     navArgument("epId") { type = NavType.LongType; defaultValue = 1L },
                     navArgument("url") { type = NavType.StringType; defaultValue = DEMO_STREAM_URL },
-                    navArgument("title") { type = NavType.StringType; defaultValue = "KiraStream 演示放映" },
-                    navArgument("auth") { type = NavType.StringType; defaultValue = "" },
+                    navArgument("title") { type = NavType.StringType; defaultValue = "KiraStream 播放" },
                     navArgument("referer") { type = NavType.StringType; defaultValue = "" },
                     navArgument("ua") { type = NavType.StringType; defaultValue = "" },
                 ),
             ) { entry ->
                 val epId = entry.arguments?.getLong("epId") ?: 1L
                 val url = entry.arguments?.getString("url") ?: DEMO_STREAM_URL
-                val title = entry.arguments?.getString("title") ?: "KiraStream 演示放映"
-                val auth = entry.arguments?.getString("auth")?.ifBlank { null }
+                val title = entry.arguments?.getString("title") ?: "KiraStream 播放"
                 val referer = entry.arguments?.getString("referer")?.ifBlank { null }
                 val ua = entry.arguments?.getString("ua")?.ifBlank { null }
                 PlayerScreen(
                     episodeId = epId,
                     streamUrl = url,
                     title = title,
-                    authHeader = auth,
                     refererHeader = referer,
                     userAgentHeader = ua,
+                    defaultPlaybackSpeed = settings.defaultPlaybackSpeed,
+                    danmakuOpacity = settings.danmakuOpacity,
                     apiBaseUrl = apiBaseUrl,
-                    profileId = settingsStore.getProfileId(),
+                    profileId = settings.profileId,
                     danmakuRepository = danmakuRepository,
                     syncRepository = syncRepository,
                     onBack = { navController.popBackStack() },

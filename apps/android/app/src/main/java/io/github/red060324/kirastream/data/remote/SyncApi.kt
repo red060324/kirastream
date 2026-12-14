@@ -24,6 +24,12 @@ data class WatchProgressDto(
 )
 
 @Serializable
+data class WatchHistoryResponseDto(
+    val profileId: String = "default",
+    val items: List<WatchProgressDto> = emptyList(),
+)
+
+@Serializable
 data class UpsertProgressRequestDto(
     val profileId: String = "default",
     val positionMs: Long,
@@ -44,6 +50,12 @@ interface SyncApi {
         @Path("episodeId") episodeId: Long,
         @Body body: UpsertProgressRequestDto,
     ): WatchProgressDto
+
+    @GET("api/v1/sync/history")
+    suspend fun getHistory(
+        @Query("profileId") profileId: String = "default",
+        @Query("limit") limit: Int = 30,
+    ): WatchHistoryResponseDto
 
     companion object {
         fun create(baseUrl: String): SyncApi {
