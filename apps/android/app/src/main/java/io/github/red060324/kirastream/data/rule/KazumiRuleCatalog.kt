@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonPrimitive
+import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
@@ -57,6 +58,35 @@ object KazumiRuleCatalogParser {
                 lastUpdate = lastUpdate,
             )
         }
+    }
+
+    /**
+     * Modeled after Kazumi's RulesRepositoryConfig: validates repository URLs and rejects
+     * common mistakes such as pasting a `github.com` web page instead of a raw URL.
+     * Returns null when valid, or a user-facing Chinese error message when invalid.
+     */
+    fun validateRepoUrl(raw: String): String? {
+        val value = raw.trim()
+        if (value.isEmpty()) return "规则仓库地址不能为空"
+        val uri = runCatching { URI(value) }.getOrNull()
+            ?: return "规则仓库地址格式无效，请检查是否包含非法字符"
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if (scheme != "http" && scheme != "https") {
+            return "规则仓库地址必须是有效的 HTTP 或 HTTPS URL"
+        }
+        if (uri.host.isNullOrBlank()) {
+            return "规则仓库地址缺少有效域名"
+        }
+        if (!uri.userInfo.isNullOrEmpty()) {
+            return "规则仓库地址不能包含用户名或密码"
+        }
+        if (!uri.rawQuery.isNullOrEmpty() || !uri.rawFragment.isNullOrEmpty()) {
+            return "规则仓库地址不能包含查询参数或锚点片段"
+        }
+        if (uri.host.equals("github.com", ignoreCase = true)) {
+            return "请使用 raw 文件地址（如 raw.githubusercontent.com 或镜像），不要使用 github.com 网页地址"
+        }
+        return null
     }
 
     fun resolveIndexUrl(repoUrl: String): String {

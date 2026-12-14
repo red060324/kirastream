@@ -44,10 +44,18 @@ data class DanmakuHeatmapResponseDto(
 )
 
 @Serializable
+data class WsSyncControlDto(
+    val action: String = "",
+    val positionMs: Long = 0L,
+    val sender: String = "",
+)
+
+@Serializable
 data class WsDanmakuFrameDto(
     val type: String = "",
     val payload: DanmakuItemDto? = null,
     val onlineCount: Int? = null,
+    val sync: WsSyncControlDto? = null,
 )
 
 fun DanmakuItemDto.toDomain(): DanmakuItem = DanmakuItem(

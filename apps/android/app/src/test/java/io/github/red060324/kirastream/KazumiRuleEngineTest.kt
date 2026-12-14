@@ -1,5 +1,8 @@
 package io.github.red060324.kirastream
 
+import io.github.red060324.kirastream.data.rule.ApiChapterConfig
+import io.github.red060324.kirastream.data.rule.ApiRuleExtractor
+import io.github.red060324.kirastream.data.rule.ApiSearchConfig
 import io.github.red060324.kirastream.data.rule.KazumiHtmlExtractor
 import io.github.red060324.kirastream.data.rule.KazumiRule
 import io.github.red060324.kirastream.data.rule.KazumiRuleCatalogParser
@@ -7,6 +10,8 @@ import io.github.red060324.kirastream.data.rule.KazumiRuleParser
 import io.github.red060324.kirastream.data.rule.RuleInstallStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.charset.StandardCharsets
@@ -134,5 +139,54 @@ class KazumiRuleEngineTest {
         )
         assertEquals(RuleInstallStatus.UPDATE, KazumiRuleCatalogParser.computeStatus(catalog[0], listOf(sampleRule)))
         assertEquals(RuleInstallStatus.INSTALL, KazumiRuleCatalogParser.computeStatus(catalog[1], listOf(sampleRule)))
+
+        // Repo URL validation (rejects github.com webpage, accepts raw/proxy URLs)
+        assertNotNull(KazumiRuleCatalogParser.validateRepoUrl("https://github.com/org/repo"))
+        assertNotNull(KazumiRuleCatalogParser.validateRepoUrl("https://rules.example.org/index.json?foo=1"))
+        assertNull(KazumiRuleCatalogParser.validateRepoUrl("https://raw.githubusercontent.com/org/repo/main/index.json"))
+    }
+
+    @Test
+    fun `ApiRuleExtractor parses JSON API search and both nested and delimited chapter formats`() {
+        val searchJson = """{"data":[{"id":"42","title":"葬送的芙莉莲"}]}"""
+        val searchCfg = ApiSearchConfig(
+            listPath = "$.data[*]",
+            namePath = "$.title",
+            sourcePath = "$.id",
+            sourceTemplate = "/detail/@source",
+        )
+        val hits = ApiRuleExtractor.parseSearch(searchJson, searchCfg, "ApiDemo", "https://api.example.org")
+        assertEquals(1, hits.size)
+        assertEquals("葬送的芙莉莲", hits[0].title)
+        assertEquals("https://api.example.org/detail/42", hits[0].detailUrl)
+
+        val d = "$"
+        val delimitedJson =
+            """{"from":"线路A${d}${d}${d}线路B","url":"第1集${d}/play/1.m3u8#第2集${d}/play/2.m3u8${d}${d}${d}HD1${d}/play/hd1.m3u8"}"""
+        val delimitedCfg = ApiChapterConfig(
+            format = "delimited",
+            roadNamesPath = "$.from",
+            roadEpisodesPath = "$.url",
+        )
+        val roads = ApiRuleExtractor.parseChapters(delimitedJson, delimitedCfg, "https://api.example.org")
+        assertEquals(2, roads.size)
+        assertEquals("线路A", roads[0].name)
+        assertEquals(2, roads[0].episodes.size)
+        assertEquals("https://api.example.org/play/1.m3u8", roads[0].episodes[0].url)
+
+        val apiRuleJson = """
+            {
+              "name": "PureApiRule",
+              "baseURL": "https://api.example.org",
+              "searchMode": "api",
+              "chapterMode": "api",
+              "searchApiConfig": {"request": {"url": "https://api.example.org/search?q=@keyword"}},
+              "chapterApiConfig": {"request": {"url": "https://api.example.org/ep?id=@source"}}
+            }
+        """.trimIndent()
+        val parsed = KazumiRuleParser.parseMany(apiRuleJson)
+        assertEquals(1, parsed.size)
+        assertEquals("api", parsed[0].searchMode)
+        assertEquals("api", parsed[0].chapterMode)
     }
 }

@@ -19,7 +19,7 @@ import (
 	"github.com/red060324/kirastream/services/api/internal/transport"
 )
 
-const serverVersion = "1.1.0"
+const serverVersion = "1.2.0"
 
 func buildCatalogProvider() service.UpstreamCatalogProvider {
 	orderRaw := os.Getenv("KIRASTREAM_CATALOG_ORDER")
