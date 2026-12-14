@@ -17,7 +17,7 @@ import kotlinx.coroutines.launch
 enum class SearchMode { KEYWORD, AI_SEMANTIC }
 
 data class SearchUiState(
-    val mode: SearchMode = SearchMode.AI_SEMANTIC,
+    val mode: SearchMode = SearchMode.KEYWORD,
     val query: String = "",
     val isLoading: Boolean = false,
     val items: List<AnimeSummary> = emptyList(),

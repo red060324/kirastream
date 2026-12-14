@@ -36,6 +36,7 @@ data class OfficialSiteLink(
 
 data class AnimeDetail(
     val anime: AnimeSummary,
+    val aliases: List<String> = emptyList(),
     val summary: String,
     val tags: List<String>,
     val episodes: List<EpisodeItem>,

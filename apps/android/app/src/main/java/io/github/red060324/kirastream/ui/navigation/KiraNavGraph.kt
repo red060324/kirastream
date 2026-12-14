@@ -13,8 +13,12 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -25,6 +29,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import io.github.red060324.kirastream.data.local.DeviceSettingsStore
+import io.github.red060324.kirastream.data.remote.WatchPartyClient
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.domain.repository.AiRepository
@@ -42,9 +47,7 @@ import io.github.red060324.kirastream.ui.rules.RuleManagerScreen
 import io.github.red060324.kirastream.ui.search.SearchScreen
 import io.github.red060324.kirastream.ui.search.SearchViewModel
 import io.github.red060324.kirastream.ui.settings.SettingsScreen
-
-private const val DEMO_STREAM_URL =
-    "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"
+import kotlinx.coroutines.launch
 
 @Composable
 fun KiraNavGraph(
@@ -56,6 +59,8 @@ fun KiraNavGraph(
     settingsStore: DeviceSettingsStore,
     ruleStore: KazumiRuleStore,
     ruleEngine: KazumiRuleEngine,
+    pendingWatchRoomCode: String? = null,
+    onConsumeWatchRoomCode: () -> Unit = {},
     onApiBaseUrlChanged: () -> Unit,
 ) {
     val navController = rememberNavController()
@@ -63,6 +68,8 @@ fun KiraNavGraph(
     val currentRoute = backStackEntry?.destination?.route
     val installedRules by ruleStore.rulesFlow.collectAsStateWithLifecycle()
     val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    var joinRoomError by remember { mutableStateOf<String?>(null) }
 
     val startDestination = remember {
         if (!settingsStore.isOnboardingCompleted() && ruleStore.getRules().isEmpty()) {
@@ -77,16 +84,47 @@ fun KiraNavGraph(
         currentRoute == "history" ||
         currentRoute == "settings"
 
-    val navigateToPlayer: (Long, String, String, String?, String?) -> Unit =
-        { epId, url, title, referer, ua ->
-            val encodedUrl = Uri.encode(url.ifBlank { DEMO_STREAM_URL })
+    val navigateToPlayer: (Long, String, String, String?, String?, String?) -> Unit =
+        { epId, url, title, referer, ua, roomCode ->
+            val encodedUrl = Uri.encode(url)
             val encodedTitle = Uri.encode(title)
             val encodedReferer = Uri.encode(referer.orEmpty())
             val encodedUa = Uri.encode(ua.orEmpty())
+            val encodedRoom = Uri.encode(roomCode.orEmpty())
             navController.navigate(
-                "player?epId=$epId&url=$encodedUrl&title=$encodedTitle&referer=$encodedReferer&ua=$encodedUa",
+                "player?epId=$epId&url=$encodedUrl&title=$encodedTitle&referer=$encodedReferer&ua=$encodedUa&room=$encodedRoom",
             )
         }
+
+    fun joinWatchPartyByCode(rawCode: String) {
+        val code = rawCode.trim().uppercase()
+        if (code.isEmpty()) return
+        scope.launch {
+            WatchPartyClient.fetchRoom(apiBaseUrl, code)
+                .onSuccess { room ->
+                    navigateToPlayer(
+                        room.episodeId.takeIf { it > 0L } ?: 1L,
+                        room.streamUrl,
+                        room.title.ifBlank { "一起看 · $code" },
+                        room.referer.ifBlank { null },
+                        room.userAgent.ifBlank { null },
+                        room.roomCode,
+                    )
+                }
+                .onFailure { err ->
+                    joinRoomError = err.message ?: "加入房间失败"
+                }
+        }
+    }
+
+    // Auto-join Watch Party room when launched from kirastream://watch?room=XXXXXX deep link
+    LaunchedEffect(pendingWatchRoomCode) {
+        val code = pendingWatchRoomCode?.trim()?.uppercase()
+        if (!code.isNullOrEmpty()) {
+            onConsumeWatchRoomCode()
+            joinWatchPartyByCode(code)
+        }
+    }
 
     Scaffold(
         bottomBar = {
@@ -162,6 +200,9 @@ fun KiraNavGraph(
                     viewModel = vm,
                     installedRulesCount = installedRules.size,
                     onOpenOnboarding = { navController.navigate("onboarding") { launchSingleTop = true } },
+                    onJoinWatchParty = { code -> joinWatchPartyByCode(code) },
+                    joinRoomError = joinRoomError,
+                    onDismissJoinRoomError = { joinRoomError = null },
                     onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
                 )
             }
@@ -213,7 +254,7 @@ fun KiraNavGraph(
                     adBlockerEnabled = settings.adBlockerEnabled,
                     onBack = { navController.popBackStack() },
                     onPlayStream = { epId, url, title, referer, ua ->
-                        navigateToPlayer(epId, url, title, referer, ua)
+                        navigateToPlayer(epId, url, title, referer, ua, null)
                     },
                     onNavigateToRuleManager = {
                         navController.navigate("rules") { launchSingleTop = true }
@@ -221,32 +262,36 @@ fun KiraNavGraph(
                 )
             }
             composable(
-                route = "player?epId={epId}&url={url}&title={title}&referer={referer}&ua={ua}",
+                route = "player?epId={epId}&url={url}&title={title}&referer={referer}&ua={ua}&room={room}",
                 arguments = listOf(
                     navArgument("epId") { type = NavType.LongType; defaultValue = 1L },
-                    navArgument("url") { type = NavType.StringType; defaultValue = DEMO_STREAM_URL },
+                    navArgument("url") { type = NavType.StringType; defaultValue = "" },
                     navArgument("title") { type = NavType.StringType; defaultValue = "KiraStream 播放" },
                     navArgument("referer") { type = NavType.StringType; defaultValue = "" },
                     navArgument("ua") { type = NavType.StringType; defaultValue = "" },
+                    navArgument("room") { type = NavType.StringType; defaultValue = "" },
                 ),
             ) { entry ->
                 val epId = entry.arguments?.getLong("epId") ?: 1L
-                val url = entry.arguments?.getString("url") ?: DEMO_STREAM_URL
+                val url = entry.arguments?.getString("url").orEmpty()
                 val title = entry.arguments?.getString("title") ?: "KiraStream 播放"
                 val referer = entry.arguments?.getString("referer")?.ifBlank { null }
                 val ua = entry.arguments?.getString("ua")?.ifBlank { null }
+                val room = entry.arguments?.getString("room")?.ifBlank { null }
                 PlayerScreen(
                     episodeId = epId,
                     streamUrl = url,
                     title = title,
                     refererHeader = referer,
                     userAgentHeader = ua,
+                    initialWatchRoomCode = room,
                     defaultPlaybackSpeed = settings.defaultPlaybackSpeed,
                     danmakuOpacity = settings.danmakuOpacity,
                     apiBaseUrl = apiBaseUrl,
                     profileId = settings.profileId,
                     danmakuRepository = danmakuRepository,
                     syncRepository = syncRepository,
+                    onJoinAnotherRoom = { newCode -> joinWatchPartyByCode(newCode) },
                     onBack = { navController.popBackStack() },
                 )
             }

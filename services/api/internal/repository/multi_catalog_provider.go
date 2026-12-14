@@ -4,21 +4,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/red060324/kirastream/services/api/internal/domain"
 )
 
 const (
-	defaultBilibiliTimelineURL = "https://api.bilibili.com/pgc/web/timeline?types=1&before=6&after=6"
-	defaultAniListGraphQLURL   = "https://graphql.anilist.co"
+	defaultAniListGraphQLURL = "https://graphql.anilist.co"
 )
 
 var weekdayNamesCn = map[int]string{
@@ -108,172 +107,24 @@ func (m *MultiCatalogProvider) SearchAnimes(ctx context.Context, keyword string,
 	return []domain.AnimeSummary{}, nil
 }
 
-// BilibiliCalendarProvider fetches the public official Bilibili seasonal anime broadcast
-// schedule (fast and directly reachable from Mainland China datacenters).
-type BilibiliCalendarProvider struct {
-	timelineURL string
-	httpClient  *http.Client
+// AniListMeta holds cover, rating, description, genres, and episode counts cached from AniList.
+type AniListMeta struct {
+	ID          int64
+	CoverURL    string
+	Rating      float64
+	RatingCount int
+	Description string
+	Genres      []string
+	Episodes    int
 }
 
-func NewBilibiliCalendarProvider(timelineURL string, client *http.Client) *BilibiliCalendarProvider {
-	if timelineURL == "" {
-		timelineURL = defaultBilibiliTimelineURL
-	}
-	if client == nil {
-		client = &http.Client{Timeout: 6 * time.Second}
-	}
-	return &BilibiliCalendarProvider{
-		timelineURL: timelineURL,
-		httpClient:  client,
-	}
-}
-
-type biliTimelineResp struct {
-	Code   int `json:"code"`
-	Result []struct {
-		Date      string `json:"date"`
-		DayOfWeek int    `json:"day_of_week"`
-		Episodes  []struct {
-			SeasonID int64  `json:"season_id"`
-			Title    string `json:"title"`
-			Cover    string `json:"cover"`
-			PubIndex string `json:"pub_index"`
-		} `json:"episodes"`
-	} `json:"result"`
-}
-
-func (b *BilibiliCalendarProvider) FetchCalendar(ctx context.Context) ([]domain.CalendarDay, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.timelineURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; KiraStream/1.1)")
-
-	resp, err := b.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("%w: bilibili timeline failed: %v", domain.ErrUpstreamUnavailable, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: bilibili timeline status %d", domain.ErrUpstreamUnavailable, resp.StatusCode)
-	}
-
-	var parsed biliTimelineResp
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&parsed); err != nil {
-		return nil, fmt.Errorf("%w: bilibili timeline decode failed: %v", domain.ErrUpstreamUnavailable, err)
-	}
-
-	byWeekday := make(map[int][]domain.AnimeSummary)
-	seenByDay := make(map[int]map[int64]struct{})
-	for _, day := range parsed.Result {
-		wd := day.DayOfWeek
-		if wd < 1 || wd > 7 {
-			continue
-		}
-		if seenByDay[wd] == nil {
-			seenByDay[wd] = make(map[int64]struct{})
-		}
-		for _, ep := range day.Episodes {
-			if ep.SeasonID <= 0 || ep.Title == "" {
-				continue
-			}
-			if _, dup := seenByDay[wd][ep.SeasonID]; dup {
-				continue
-			}
-			seenByDay[wd][ep.SeasonID] = struct{}{}
-			byWeekday[wd] = append(byWeekday[wd], domain.AnimeSummary{
-				BgmID:      ep.SeasonID,
-				Title:      ep.Title,
-				TitleCn:    ep.Title,
-				CoverURL:   strings.Replace(ep.Cover, "http://", "https://", 1),
-				AirWeekday: wd,
-				AirDate:    day.Date,
-			})
-		}
-	}
-
-	days := make([]domain.CalendarDay, 0, 7)
-	for wd := 1; wd <= 7; wd++ {
-		items := byWeekday[wd]
-		if items == nil {
-			items = []domain.AnimeSummary{}
-		}
-		days = append(days, domain.CalendarDay{
-			Weekday:   wd,
-			WeekdayCn: weekdayNamesCn[wd],
-			Items:     items,
-		})
-	}
-	return days, nil
-}
-
-func (b *BilibiliCalendarProvider) FetchAnimeDetail(ctx context.Context, bgmID int64) (*domain.AnimeDetail, error) {
-	days, err := b.FetchCalendar(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, day := range days {
-		for _, item := range day.Items {
-			if item.BgmID == bgmID {
-				return &domain.AnimeDetail{
-					Anime:   item,
-					Summary: fmt.Sprintf("《%s》当季连载新番（元数据来自公开新番放送表，正版观看可点击下方官方入口，或使用本地/WebDAV 私有片库叠加自研弹幕播放）。", item.TitleCn),
-					Tags:    []string{"当季新番", day.WeekdayCn},
-					Episodes: []domain.EpisodeItem{
-						{
-							BgmEpID:  bgmID*100 + 1,
-							EpNumber: 1,
-							Title:    item.Title,
-							TitleCn:  "第 1 集",
-							AirDate:  item.AirDate,
-						},
-					},
-					OfficialSites: []domain.OfficialSiteLink{
-						{
-							Site: "哔哩哔哩正版番剧",
-							URL:  fmt.Sprintf("https://www.bilibili.com/bangumi/play/ss%d", bgmID),
-						},
-					},
-				}, nil
-			}
-		}
-	}
-	return nil, domain.ErrNotFound
-}
-
-func (b *BilibiliCalendarProvider) SearchAnimes(ctx context.Context, keyword string, limit int) ([]domain.AnimeSummary, error) {
-	days, err := b.FetchCalendar(ctx)
-	if err != nil {
-		return nil, err
-	}
-	q := strings.ToLower(strings.TrimSpace(keyword))
-	out := make([]domain.AnimeSummary, 0)
-	seen := make(map[int64]struct{})
-	for _, day := range days {
-		for _, item := range day.Items {
-			if _, dup := seen[item.BgmID]; dup {
-				continue
-			}
-			if strings.Contains(strings.ToLower(item.Title), q) || strings.Contains(strings.ToLower(item.TitleCn), q) {
-				seen[item.BgmID] = struct{}{}
-				out = append(out, item)
-				if len(out) >= limit {
-					return out, nil
-				}
-			}
-		}
-	}
-	if len(out) == 0 {
-		return nil, errors.New("no match in seasonal timeline")
-	}
-	return out, nil
-}
-
-// AniListProvider queries the public AniList GraphQL API for global anime search and details.
+// AniListProvider queries the public AniList GraphQL API for global anime metadata enrichment and fallback.
 type AniListProvider struct {
 	endpoint   string
 	httpClient *http.Client
+	mu         sync.RWMutex
+	metaByID   map[int64]AniListMeta
+	metaByName map[string]AniListMeta
 }
 
 func NewAniListProvider(endpoint string, client *http.Client) *AniListProvider {
@@ -286,6 +137,8 @@ func NewAniListProvider(endpoint string, client *http.Client) *AniListProvider {
 	return &AniListProvider{
 		endpoint:   endpoint,
 		httpClient: client,
+		metaByID:   make(map[int64]AniListMeta),
+		metaByName: make(map[string]AniListMeta),
 	}
 }
 
@@ -303,7 +156,7 @@ func (a *AniListProvider) postGraphQL(ctx context.Context, query string, variabl
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "KiraStream/1.1")
+	req.Header.Set("User-Agent", "KiraStream/1.3")
 
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
@@ -315,6 +168,133 @@ func (a *AniListProvider) postGraphQL(ctx context.Context, query string, variabl
 		return fmt.Errorf("%w: anilist status %d", domain.ErrUpstreamUnavailable, resp.StatusCode)
 	}
 	return json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(dst)
+}
+
+// FetchBatchByIDs batch-fetches AniList metadata (up to 50 IDs per chunk) with in-memory caching.
+func (a *AniListProvider) FetchBatchByIDs(ctx context.Context, ids []int64) map[int64]AniListMeta {
+	result := make(map[int64]AniListMeta, len(ids))
+	missing := make([]int64, 0)
+
+	a.mu.RLock()
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if cached, ok := a.metaByID[id]; ok {
+			result[id] = cached
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	a.mu.RUnlock()
+
+	if len(missing) == 0 {
+		return result
+	}
+
+	// Deduplicate missing IDs
+	seen := make(map[int64]struct{}, len(missing))
+	unique := make([]int64, 0, len(missing))
+	for _, id := range missing {
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+
+	const q = `query ($ids: [Int]) { Page(page: 1, perPage: 50) { media(id_in: $ids, type: ANIME) { id coverImage { large } averageScore popularity description(asHtml: false) genres episodes } } }`
+	for start := 0; start < len(unique); start += 50 {
+		end := start + 50
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		var res struct {
+			Data struct {
+				Page struct {
+					Media []struct {
+						ID         int64    `json:"id"`
+						CoverImage struct {
+							Large string `json:"large"`
+						} `json:"coverImage"`
+						AverageScore int      `json:"averageScore"`
+						Popularity   int      `json:"popularity"`
+						Description  string   `json:"description"`
+						Genres       []string `json:"genres"`
+						Episodes     int      `json:"episodes"`
+					} `json:"media"`
+				} `json:"Page"`
+			} `json:"data"`
+		}
+		if err := a.postGraphQL(ctx, q, map[string]any{"ids": chunk}, &res); err != nil {
+			continue
+		}
+		a.mu.Lock()
+		for _, m := range res.Data.Page.Media {
+			meta := AniListMeta{
+				ID:          m.ID,
+				CoverURL:    NormalizeCoverURL(m.CoverImage.Large),
+				Rating:      float64(m.AverageScore) / 10.0,
+				RatingCount: m.Popularity,
+				Description: strings.TrimSpace(htmlTagRegex.ReplaceAllString(m.Description, "")),
+				Genres:      m.Genres,
+				Episodes:    m.Episodes,
+			}
+			a.metaByID[m.ID] = meta
+			result[m.ID] = meta
+		}
+		a.mu.Unlock()
+	}
+	return result
+}
+
+// LookupByTitle searches AniList for a single title when an explicit AniList ID mapping is absent.
+func (a *AniListProvider) LookupByTitle(ctx context.Context, title string) (AniListMeta, bool) {
+	key := strings.ToLower(strings.TrimSpace(title))
+	if key == "" {
+		return AniListMeta{}, false
+	}
+	a.mu.RLock()
+	if cached, ok := a.metaByName[key]; ok {
+		a.mu.RUnlock()
+		return cached, true
+	}
+	a.mu.RUnlock()
+
+	const q = `query ($search: String) { Media(search: $search, type: ANIME) { id coverImage { large } averageScore popularity description(asHtml: false) genres episodes } }`
+	var res struct {
+		Data struct {
+			Media *struct {
+				ID         int64 `json:"id"`
+				CoverImage struct {
+					Large string `json:"large"`
+				} `json:"coverImage"`
+				AverageScore int      `json:"averageScore"`
+				Popularity   int      `json:"popularity"`
+				Description  string   `json:"description"`
+				Genres       []string `json:"genres"`
+				Episodes     int      `json:"episodes"`
+			} `json:"Media"`
+		} `json:"data"`
+	}
+	if err := a.postGraphQL(ctx, q, map[string]any{"search": title}, &res); err != nil || res.Data.Media == nil {
+		return AniListMeta{}, false
+	}
+	m := res.Data.Media
+	meta := AniListMeta{
+		ID:          m.ID,
+		CoverURL:    NormalizeCoverURL(m.CoverImage.Large),
+		Rating:      float64(m.AverageScore) / 10.0,
+		RatingCount: m.Popularity,
+		Description: strings.TrimSpace(htmlTagRegex.ReplaceAllString(m.Description, "")),
+		Genres:      m.Genres,
+		Episodes:    m.Episodes,
+	}
+	a.mu.Lock()
+	a.metaByID[m.ID] = meta
+	a.metaByName[key] = meta
+	a.mu.Unlock()
+	return meta, true
 }
 
 func (a *AniListProvider) FetchCalendar(ctx context.Context) ([]domain.CalendarDay, error) {
@@ -354,7 +334,7 @@ func (a *AniListProvider) FetchCalendar(ctx context.Context) ([]domain.CalendarD
 			BgmID:       m.ID,
 			Title:       firstNonEmpty(m.Title.Romaji, title),
 			TitleCn:     title,
-			CoverURL:    m.CoverImage.Large,
+			CoverURL:    NormalizeCoverURL(m.CoverImage.Large),
 			AirWeekday:  wd,
 			AirDate:     fmt.Sprintf("%04d-%02d-%02d", m.StartDate.Year, m.StartDate.Month, m.StartDate.Day),
 			Rating:      float64(m.AverageScore) / 10.0,
@@ -412,7 +392,7 @@ func (a *AniListProvider) SearchAnimes(ctx context.Context, keyword string, limi
 			BgmID:       m.ID,
 			Title:       firstNonEmpty(m.Title.Romaji, title),
 			TitleCn:     title,
-			CoverURL:    m.CoverImage.Large,
+			CoverURL:    NormalizeCoverURL(m.CoverImage.Large),
 			AirDate:     fmt.Sprintf("%04d-%02d-%02d", m.StartDate.Year, m.StartDate.Month, m.StartDate.Day),
 			Rating:      float64(m.AverageScore) / 10.0,
 			RatingCount: m.Popularity,
@@ -490,11 +470,12 @@ func (a *AniListProvider) FetchAnimeDetail(ctx context.Context, bgmID int64) (*d
 			BgmID:       m.ID,
 			Title:       firstNonEmpty(m.Title.Romaji, title),
 			TitleCn:     title,
-			CoverURL:    m.CoverImage.Large,
+			CoverURL:    NormalizeCoverURL(m.CoverImage.Large),
 			AirDate:     fmt.Sprintf("%04d-%02d-%02d", m.StartDate.Year, m.StartDate.Month, m.StartDate.Day),
 			Rating:      float64(m.AverageScore) / 10.0,
 			RatingCount: m.Popularity,
 		},
+		Aliases:       dedupeStrings([]string{m.Title.Native, m.Title.Romaji, m.Title.English}),
 		Summary:       cleanDesc,
 		Tags:          m.Genres,
 		Episodes:      episodes,
@@ -509,4 +490,21 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func dedupeStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, raw := range values {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		key := strings.ToLower(t)
+		if _, exists := seen[key]; !exists {
+			seen[key] = struct{}{}
+			out = append(out, t)
+		}
+	}
+	return out
 }

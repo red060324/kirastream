@@ -21,8 +21,10 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -31,9 +33,15 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,15 +68,89 @@ private val WEEKDAY_LABELS = listOf(
     7 to "周日",
 )
 
+private val ROOM_CODE_REGEX = Regex("""(?i)(?:room=|房间号[：:\s]*)([A-Z0-9]{6})|\b([A-Z0-9]{6})\b""")
+
+fun extractRoomCodeFromInput(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.length == 6 && trimmed.all { it.isLetterOrDigit() }) {
+        return trimmed.uppercase()
+    }
+    val match = ROOM_CODE_REGEX.find(trimmed)
+    val g1 = match?.groupValues?.getOrNull(1).orEmpty()
+    val g2 = match?.groupValues?.getOrNull(2).orEmpty()
+    return (g1.ifEmpty { g2 }).uppercase()
+}
+
 @Composable
 fun CalendarScreen(
     viewModel: CalendarViewModel,
     installedRulesCount: Int,
     onOpenOnboarding: () -> Unit,
+    onJoinWatchParty: (String) -> Unit,
+    joinRoomError: String? = null,
+    onDismissJoinRoomError: () -> Unit = {},
     onAnimeClick: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    var showJoinDialog by remember { mutableStateOf(false) }
+    var roomInput by remember { mutableStateOf("") }
+
+    if (showJoinDialog) {
+        AlertDialog(
+            onDismissRequest = { showJoinDialog = false },
+            title = { Text("加入一起看房间") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "输入好友分享的 6 位房间号，或直接粘贴整段邀请链接/文案：",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = KiraTextMuted,
+                    )
+                    OutlinedTextField(
+                        value = roomInput,
+                        onValueChange = { roomInput = it },
+                        singleLine = false,
+                        maxLines = 3,
+                        label = { Text("房间号或分享链接") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val code = extractRoomCodeFromInput(roomInput)
+                        if (code.isNotEmpty()) {
+                            showJoinDialog = false
+                            roomInput = ""
+                            onJoinWatchParty(code)
+                        }
+                    },
+                ) {
+                    Text("立即进房")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showJoinDialog = false }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
+    if (joinRoomError != null) {
+        AlertDialog(
+            onDismissRequest = onDismissJoinRoomError,
+            title = { Text("无法加入房间") },
+            text = { Text(joinRoomError) },
+            confirmButton = {
+                TextButton(onClick = onDismissJoinRoomError) {
+                    Text("知道了")
+                }
+            },
+        )
+    }
 
     Column(modifier = modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Row(
@@ -76,20 +158,23 @@ fun CalendarScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column {
-                Text(
-                    text = "每日新番放送",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = "阿里云 Go 后端 · Redis 多数据源实时同步",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = KiraTextMuted,
-                )
-            }
-            IconButton(onClick = { viewModel.refresh() }) {
-                Icon(Icons.Default.Refresh, contentDescription = "刷新放送表")
+            Text(
+                text = "每日新番放送",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(
+                    onClick = { showJoinDialog = true },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Icon(Icons.Default.Groups, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.size(4.dp))
+                    Text("一起看", style = MaterialTheme.typography.labelMedium)
+                }
+                IconButton(onClick = { viewModel.refresh() }) {
+                    Icon(Icons.Default.Refresh, contentDescription = "刷新放送表")
+                }
             }
         }
 
@@ -110,15 +195,13 @@ fun CalendarScreen(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "一键导入 Kazumi 推荐规则后即可在详情页选集观看",
+                            text = "导入你的规则仓库或本地 JSON 规则后即可在详情页多线路选集播放",
                             style = MaterialTheme.typography.labelSmall,
                             color = KiraTextMuted,
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Button(onClick = onOpenOnboarding) {
-                            Text("一键配置")
-                        }
+                    Button(onClick = onOpenOnboarding) {
+                        Text("去配置")
                     }
                 }
             }
