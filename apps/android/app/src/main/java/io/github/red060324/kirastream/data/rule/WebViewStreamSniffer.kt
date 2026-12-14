@@ -76,8 +76,19 @@ object WebViewStreamSniffer {
         rule: KazumiRule,
         adBlockerEnabled: Boolean = true,
         timeoutMs: Long = 15_000L,
+        ruleEngine: KazumiRuleEngine? = null,
     ): SniffedMediaStream? {
+        val startMs = System.currentTimeMillis()
         if (KazumiHtmlExtractor.isDirectMediaStreamUrl(episodePageUrl)) {
+            ruleEngine?.recordDiagnostic(
+                stage = "嗅探",
+                ruleName = rule.name,
+                method = "DIRECT",
+                url = episodePageUrl,
+                statusCode = 200,
+                durationMs = 0L,
+                outcome = "直连媒体流: $episodePageUrl",
+            )
             return SniffedMediaStream(
                 streamUrl = episodePageUrl,
                 referer = rule.referer.ifBlank { "${rule.baseURL}/" },
@@ -140,6 +151,8 @@ object WebViewStreamSniffer {
                 webView.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
+                    allowFileAccess = false
+                    allowContentAccess = false
                     mediaPlaybackRequiresUserGesture = false
                     mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                     blockNetworkImage = true
@@ -181,9 +194,20 @@ object WebViewStreamSniffer {
                 val extraHeaders = mapOf("Referer" to rule.referer.ifBlank { "${rule.baseURL}/" })
                 webView.loadUrl(episodePageUrl, extraHeaders)
 
-                withTimeoutOrNull(timeoutMs) {
+                val found = withTimeoutOrNull(timeoutMs) {
                     resultDeferred.await()
                 }
+                ruleEngine?.recordDiagnostic(
+                    stage = "嗅探(WebView)",
+                    ruleName = rule.name,
+                    method = "GET",
+                    url = episodePageUrl,
+                    statusCode = if (found != null) 200 else 408,
+                    durationMs = System.currentTimeMillis() - startMs,
+                    outcome = if (found != null) "嗅探成功" else "15s 超时未捕获到 .m3u8/.mp4 流",
+                    rawBody = found?.streamUrl.orEmpty(),
+                )
+                found
             } finally {
                 runCatching {
                     webView.removeJavascriptInterface("KiraSniff")

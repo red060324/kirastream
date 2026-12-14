@@ -206,17 +206,18 @@ class KazumiRuleEngineTest {
     }
 
     @Test
-    fun `Kazumi-aligned mirror proxy, recommended catalog sorting, and pure API source ID preservation work`() {
+    fun `Self-hosted kirastream-rules default repo, URI percent-20 encoding, keyword candidates, and pure API source ID work`() {
         val rawRepo = RecommendedKazumiRules.DEFAULT_REPO_URL
+        assertEquals("https://raw.githubusercontent.com/red060324/kirastream-rules/main/index.json", rawRepo)
         assertNull(KazumiRuleCatalogParser.validateRepoUrl(rawRepo))
 
         val mirroredIndex = KazumiRuleCatalogParser.resolveIndexUrl(rawRepo, useMirror = true)
         assertEquals("${RecommendedKazumiRules.DEFAULT_MIRROR_PREFIX}$rawRepo", mirroredIndex)
         assertEquals(rawRepo, KazumiRuleCatalogParser.resolveIndexUrl(mirroredIndex, useMirror = false))
 
-        val mirroredRule = KazumiRuleCatalogParser.resolveRuleFileUrl(rawRepo, "giriGiriLove", useMirror = true)
+        val mirroredRule = KazumiRuleCatalogParser.resolveRuleFileUrl(rawRepo, "DemoRule", useMirror = true)
         assertEquals(
-            "${RecommendedKazumiRules.DEFAULT_MIRROR_PREFIX}https://raw.githubusercontent.com/Predidit/KazumiRules/main/giriGiriLove.json",
+            "${RecommendedKazumiRules.DEFAULT_MIRROR_PREFIX}https://raw.githubusercontent.com/red060324/kirastream-rules/main/DemoRule.json",
             mirroredRule,
         )
 
@@ -224,17 +225,29 @@ class KazumiRuleEngineTest {
         val customRepo = "https://rules.example.org/main/index.json"
         assertEquals(customRepo, KazumiRuleCatalogParser.resolveIndexUrl(customRepo, useMirror = true))
 
-        // Remote catalog sorting puts recommended rules first in curated priority order
-        val remoteCatalog = listOf(
-            RuleCatalogItem("zakoway", "1.2", true, "", 0L),
-            RuleCatalogItem("DM84", "1.5", true, "", 0L),
-            RuleCatalogItem("AGE", "1.6", true, "", 0L),
-            RuleCatalogItem("giriGiriLove", "2.7", true, "", 0L),
-            RuleCatalogItem("mgnacg", "1.2", true, "", 0L),
+        // Spaces encode as %20 (not +) and @roadNumber / @episodeNumber render cleanly
+        assertEquals(
+            "https://api.example.org/search/A%20B",
+            ApiRuleExtractor.renderTemplate("https://api.example.org/search/@keyword", mapOf("keyword" to "A B"), urlEncode = true),
         )
-        val sorted = RecommendedKazumiRules.sortCatalogWithRecommendedFirst(remoteCatalog)
-        assertEquals(listOf("giriGiriLove", "AGE", "DM84", "mgnacg", "zakoway"), sorted.map { it.name })
-        assertEquals(setOf("giriGiriLove", "AGE", "DM84"), RecommendedKazumiRules.defaultSelectedNames(sorted))
+        val nestedChaptersJson = """{"data":{"roads":[{"name":"主线","episodes":[{"name":"第1话","url":""}]}]}}"""
+        val nestedCfg = ApiChapterConfig(
+            format = "nested",
+            episodePage = io.github.red060324.kirastream.data.rule.ApiEpisodePageConfig(
+                url = "/play/@roadNumber-@episodeNumber.html",
+            ),
+        )
+        val nestedRoads = ApiRuleExtractor.parseChapters(nestedChaptersJson, nestedCfg, "https://api.example.org")
+        assertEquals("https://api.example.org/play/1-1.html", nestedRoads[0].episodes[0].url)
+
+        // Smart search keyword candidate derivation strips brackets and season suffixes
+        val candidates = RecommendedKazumiRules.deriveSearchCandidates(
+            primaryTitle = "【我推的孩子】 第三季（仅限港澳台地区）",
+            originalTitle = "【推しの子】 第3期",
+            aliases = listOf("我推的孩子"),
+        )
+        assertEquals("我推的孩子 第三季", candidates.first())
+        assertEquals(true, candidates.contains("我推的孩子"))
 
         // Verify pure API rule (chapterMode == "api" with empty sourceTemplate) preserves raw vod_id
         val pureApiSearchCfg = ApiSearchConfig(

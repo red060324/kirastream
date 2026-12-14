@@ -270,11 +270,28 @@ func pickCoverURL(img *bgmImages) string {
 	if img == nil {
 		return ""
 	}
-	if img.Large != "" {
-		return img.Large
+	raw := img.Large
+	if raw == "" {
+		raw = img.Common
 	}
-	if img.Common != "" {
-		return img.Common
+	if raw == "" {
+		raw = img.Medium
 	}
-	return img.Medium
+	return NormalizeCoverURL(raw)
+}
+
+// NormalizeCoverURL upgrades http:// covers to https:// and proxies lain.bgm.tv
+// covers through wsrv.nl so Mainland China clients never encounter broken images.
+func NormalizeCoverURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return ""
+	}
+	if strings.HasPrefix(u, "http://") {
+		u = "https://" + strings.TrimPrefix(u, "http://")
+	}
+	if strings.Contains(u, "lain.bgm.tv/") {
+		return "https://wsrv.nl/?url=" + url.QueryEscape(u)
+	}
+	return u
 }

@@ -52,6 +52,7 @@ data class OfficialSiteLinkDto(
 @Serializable
 data class AnimeDetailResponseDto(
     val anime: AnimeSummaryDto,
+    val aliases: List<String> = emptyList(),
     val summary: String = "",
     val tags: List<String> = emptyList(),
     val episodes: List<EpisodeItemDto> = emptyList(),
@@ -85,6 +86,7 @@ fun CalendarDayDto.toDomain(): CalendarDay = CalendarDay(
 
 fun AnimeDetailResponseDto.toDomain(): AnimeDetail = AnimeDetail(
     anime = anime.toDomain(),
+    aliases = aliases,
     summary = summary,
     tags = tags,
     episodes = episodes.map {

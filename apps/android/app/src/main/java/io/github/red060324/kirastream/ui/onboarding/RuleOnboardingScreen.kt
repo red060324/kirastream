@@ -204,7 +204,7 @@ fun RuleOnboardingScreen(
                                     repoUrlInput = RecommendedKazumiRules.DEFAULT_REPO_URL
                                     validationError = null
                                 },
-                                label = { Text("KazumiRules 官方仓库") },
+                                label = { Text("KiraStream 自有仓库") },
                             )
                         }
                     }

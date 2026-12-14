@@ -162,11 +162,11 @@ object KazumiRuleParser {
         return ApiChapterConfig(
             request = parseApiRequestConfig(reqObj),
             format = obj.str("format").lowercase().ifBlank { "nested" },
-            roadsPath = obj.str("roadsPath"),
-            roadNamePath = obj.str("roadNamePath"),
-            episodesPath = obj.str("episodesPath"),
-            episodeNamePath = obj.str("episodeNamePath"),
-            episodeUrlPath = obj.str("episodeUrlPath"),
+            roadsPath = obj.strOrNull("roadsPath") ?: "$.data.roads[*]",
+            roadNamePath = obj.strOrNull("roadNamePath") ?: "$.name",
+            episodesPath = obj.strOrNull("episodesPath")?.ifBlank { "$.episodes[*]" } ?: "$.episodes[*]",
+            episodeNamePath = obj.strOrNull("episodeNamePath")?.ifBlank { "$.name" } ?: "$.name",
+            episodeUrlPath = obj.strOrNull("episodeUrlPath") ?: "$.url",
             roadNamesPath = obj.str("roadNamesPath"),
             roadEpisodesPath = obj.str("roadEpisodesPath"),
             roadSeparator = obj.str("roadSeparator").ifBlank { "$$$" },
@@ -184,6 +184,9 @@ object KazumiRuleParser {
 
     private fun JsonObject.str(key: String): String =
         (this[key] as? JsonPrimitive)?.content?.trim().orEmpty()
+
+    private fun JsonObject.strOrNull(key: String): String? =
+        (this[key] as? JsonPrimitive)?.content?.trim()
 
     private fun JsonObject.bool(key: String, default: Boolean): Boolean {
         val el: JsonElement = this[key] ?: return default

@@ -19,12 +19,12 @@ import (
 	"github.com/red060324/kirastream/services/api/internal/transport"
 )
 
-const serverVersion = "1.2.0"
+const serverVersion = "1.3.0"
 
-func buildCatalogProvider() service.UpstreamCatalogProvider {
+func buildCatalogProvider() (service.UpstreamCatalogProvider, *repository.BangumiDatasetProvider) {
 	orderRaw := os.Getenv("KIRASTREAM_CATALOG_ORDER")
 	if strings.TrimSpace(orderRaw) == "" {
-		orderRaw = "bilibili,anilist,bangumi"
+		orderRaw = "bangumi_dataset,bangumi,anilist"
 	}
 
 	bgmClient := repository.NewBangumiClient(
@@ -32,24 +32,28 @@ func buildCatalogProvider() service.UpstreamCatalogProvider {
 		os.Getenv("KIRASTREAM_BANGUMI_UA"),
 		nil,
 	)
-	biliProvider := repository.NewBilibiliCalendarProvider("", nil)
 	aniListProvider := repository.NewAniListProvider("", nil)
+	datasetProvider := repository.NewBangumiDatasetProvider(
+		os.Getenv("KIRASTREAM_BANGUMI_DATA_URL"),
+		nil,
+		aniListProvider,
+	)
 
 	providers := make([]repository.CatalogProvider, 0, 3)
 	for _, token := range strings.Split(orderRaw, ",") {
 		switch strings.ToLower(strings.TrimSpace(token)) {
-		case "bilibili":
-			providers = append(providers, biliProvider)
-		case "anilist":
-			providers = append(providers, aniListProvider)
+		case "bangumi_dataset", "dataset":
+			providers = append(providers, datasetProvider)
 		case "bangumi":
 			providers = append(providers, bgmClient)
+		case "anilist":
+			providers = append(providers, aniListProvider)
 		}
 	}
 	if len(providers) == 0 {
-		providers = append(providers, biliProvider, aniListProvider, bgmClient)
+		providers = append(providers, datasetProvider, bgmClient, aniListProvider)
 	}
-	return repository.NewMultiCatalogProvider(providers...)
+	return repository.NewMultiCatalogProvider(providers...), datasetProvider
 }
 
 func main() {
@@ -108,14 +112,25 @@ func main() {
 		defer func() { _ = rdb.Close() }()
 	}
 
-	// Catalog domain (Multi-Provider fallback chain + Redis L2 / Memory L1 cache)
-	catalogUpstream := buildCatalogProvider()
+	// Catalog domain (Bangumi Dataset + Bangumi API + AniList fallback chain + Redis L2 / Memory L1 cache)
+	catalogUpstream, datasetProvider := buildCatalogProvider()
 	var catalogStore service.CatalogCacheStore = repository.NewMemoryCatalogStore()
 	if rdb != nil {
 		catalogStore = repository.NewRedisCatalogStore(rdb)
 	}
 	catalogSvc := service.NewCatalogService(catalogUpstream, catalogStore)
 	catalogHandler := transport.NewCatalogHandler(catalogSvc)
+
+	// Warm up bangumi-data dataset asynchronously so first calendar/search request is instant
+	go func() {
+		warmCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if _, err := datasetProvider.FetchCalendar(warmCtx); err != nil {
+			log.Printf("[kirastream-api] bangumi-data warmup warning: %v", err)
+		} else {
+			log.Printf("[kirastream-api] bangumi-data Chinese catalog warmed up")
+		}
+	}()
 
 	// Self-hosted Danmaku domain
 	var danmakuStore service.DanmakuStore
@@ -172,6 +187,8 @@ func main() {
 	aiSvc := service.NewAiService(rag.NewHybridIndex(embedder))
 	aiHandler := transport.NewAiHandler(aiSvc, adminToken)
 
+	watchPartyHub := transport.NewWatchPartyHub()
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", transport.NewHealthHandler(serverVersion))
 	mux.HandleFunc("/api/v1/app/version", transport.NewAppVersionHandler(
@@ -183,6 +200,7 @@ func main() {
 	syncHandler.RegisterRoutes(mux)
 	adminHandler.RegisterRoutes(mux)
 	aiHandler.RegisterRoutes(mux)
+	watchPartyHub.RegisterRoutes(mux)
 
 	rateLimiter := transport.NewIPRateLimiter(15, 30)
 	srv := &http.Server{
@@ -218,6 +236,7 @@ func main() {
 	<-ctx.Done()
 	log.Printf("[kirastream-api] shutting down gracefully...")
 	danmakuHub.Close()
+	watchPartyHub.Close()
 	if dataDir != "" && memDanmakuStore != nil && memSyncStore != nil {
 		_ = memDanmakuStore.SaveToFile(filepath.Join(dataDir, "danmakus.json"))
 		_ = memSyncStore.SaveToFile(filepath.Join(dataDir, "sync.json"))

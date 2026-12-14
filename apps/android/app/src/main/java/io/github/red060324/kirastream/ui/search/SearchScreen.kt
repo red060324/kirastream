@@ -67,16 +67,16 @@ fun SearchScreen(
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
-                selected = state.mode == SearchMode.AI_SEMANTIC,
-                onClick = { viewModel.setMode(SearchMode.AI_SEMANTIC) },
-                leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null) },
-                label = { Text("AI 语义找番 (RAG)") },
-            )
-            FilterChip(
                 selected = state.mode == SearchMode.KEYWORD,
                 onClick = { viewModel.setMode(SearchMode.KEYWORD) },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                label = { Text("精确搜番") },
+                label = { Text("搜番剧 (Bangumi)") },
+            )
+            FilterChip(
+                selected = state.mode == SearchMode.AI_SEMANTIC,
+                onClick = { viewModel.setMode(SearchMode.AI_SEMANTIC) },
+                leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null) },
+                label = { Text("AI 语义找番") },
             )
         }
 

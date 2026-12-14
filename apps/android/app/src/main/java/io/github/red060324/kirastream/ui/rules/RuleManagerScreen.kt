@@ -170,7 +170,7 @@ fun RuleManagerScreen(
                         )
                     }
                     Text(
-                        text = "填入任意 Kazumi 格式规则仓库地址（默认指向 Predidit/KazumiRules），开启镜像后可加速国内拉取。",
+                        text = "填入任意 Kazumi 格式规则仓库地址（默认指向你的 kirastream-rules 自有仓库），开启镜像后自动多线路容灾拉取。",
                         style = MaterialTheme.typography.bodySmall,
                         color = KiraTextMuted,
                     )
@@ -217,7 +217,7 @@ fun RuleManagerScreen(
                                     saveUrl = true,
                                 )
                             },
-                            label = { Text("KazumiRules 官方仓库") },
+                            label = { Text("KiraStream 自有仓库") },
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -9,87 +9,76 @@ data class RecommendedRuleMeta(
 )
 
 /**
- * Pure metadata & ranking hints for Kazumi-compatible remote `index.json` catalogs.
- * Contains NO third-party site URLs or bundled scraper JSONs — all rules are fetched
- * dynamically from the user-configured remote repository (matching Kazumi's clean client design).
+ * Self-hosted KiraStream rule repository defaults and search keyword normalizer.
+ * Zero hardcoded third-party streaming site names or external rule repositories.
  */
 object RecommendedKazumiRules {
     const val DEFAULT_REPO_URL =
-        "https://raw.githubusercontent.com/Predidit/KazumiRules/main/index.json"
+        "https://raw.githubusercontent.com/red060324/kirastream-rules/main/index.json"
     const val DEFAULT_MIRROR_PREFIX = "https://gh-proxy.org/"
 
-    val presets: List<RecommendedRuleMeta> = listOf(
-        RecommendedRuleMeta(
-            name = "giriGiriLove",
-            badge = "推荐 · 高画质主力",
-            summary = "新番画质高、纯 API 响应快",
-            defaultSelected = true,
-            priority = 1,
-        ),
-        RecommendedRuleMeta(
-            name = "AGE",
-            badge = "推荐 · 片库最全",
-            summary = "老番与完结番覆盖广，多线路稳定",
-            defaultSelected = true,
-            priority = 2,
-        ),
-        RecommendedRuleMeta(
-            name = "DM84",
-            badge = "推荐 · 稳定高速",
-            summary = "维护活跃，适合日常追更与切源",
-            defaultSelected = true,
-            priority = 3,
-        ),
-        RecommendedRuleMeta(
-            name = "LMM",
-            badge = "推荐 · 高频维护",
-            summary = "多线路补充，新老番覆盖均衡",
-            defaultSelected = true,
-            priority = 4,
-        ),
-        RecommendedRuleMeta(
-            name = "mgnacg",
-            badge = "备选 · 混合源",
-            summary = "API 搜索 + XPath 选集，画质补充",
-            defaultSelected = false,
-            priority = 5,
-        ),
-        RecommendedRuleMeta(
-            name = "moonci",
-            badge = "备选 · 混合源",
-            summary = "API 搜索 + XPath 选集，冷门分流补充",
-            defaultSelected = false,
-            priority = 6,
-        ),
+    val presets: List<RecommendedRuleMeta> = emptyList()
+
+    fun findMeta(ruleName: String): RecommendedRuleMeta? = null
+
+    fun isRecommended(ruleName: String): Boolean = false
+
+    fun sortCatalogWithRecommendedFirst(items: List<RuleCatalogItem>): List<RuleCatalogItem> = items
+
+    /**
+     * Selects up to the first 6 rules in the user's configured rule repository by default.
+     */
+    fun defaultSelectedNames(items: List<RuleCatalogItem>): Set<String> =
+        items.take(6).map { it.name }.toSet()
+
+    private val bracketNoiseRegex = Regex("""（[^）]*）|\([^)]*\)|【[^】]*】""")
+    private val seasonSuffixRegex = Regex(
+        """(?i)\s*(第[一二三四五六七八九十0-9]+[季期部章篇]|Season\s*\d+|Part\s*\d+|Cour\s*\d+|S\d+|2nd\s*Season|3rd\s*Season).*$""",
     )
 
-    private val metaByLowerName: Map<String, RecommendedRuleMeta> =
-        presets.associateBy { it.name.lowercase() }
-
-    fun findMeta(ruleName: String): RecommendedRuleMeta? =
-        metaByLowerName[ruleName.trim().lowercase()]
-
-    fun isRecommended(ruleName: String): Boolean = findMeta(ruleName) != null
-
     /**
-     * Sorts remote catalog items so recommended rules appear first in curated priority order,
-     * followed by the remaining catalog items in their original order.
+     * Generates prioritized clean search keywords from displayTitle, originalTitle, and Bangumi aliases
+     * so rules don't fail with 0 results due to season suffixes or region brackets.
      */
-    fun sortCatalogWithRecommendedFirst(items: List<RuleCatalogItem>): List<RuleCatalogItem> =
-        items.sortedWith(
-            compareBy<RuleCatalogItem> { findMeta(it.name)?.priority ?: Int.MAX_VALUE },
-        )
-
-    /**
-     * Returns default-selected rule names present in the fetched remote catalog.
-     * Falls back to the first 4 items if none of the curated names exist in a custom repo.
-     */
-    fun defaultSelectedNames(items: List<RuleCatalogItem>): Set<String> {
-        val curated = items
-            .filter { findMeta(it.name)?.defaultSelected == true }
-            .map { it.name }
-            .toSet()
-        if (curated.isNotEmpty()) return curated
-        return items.take(4).map { it.name }.toSet()
+    fun deriveSearchCandidates(
+        primaryTitle: String,
+        originalTitle: String = "",
+        aliases: List<String> = emptyList(),
+    ): List<String> {
+        val rawPool = buildList {
+            add(primaryTitle)
+            addAll(aliases)
+            add(originalTitle)
+        }
+        val out = LinkedHashSet<String>()
+        for (raw in rawPool) {
+            val t = raw.trim()
+            if (t.isEmpty()) continue
+            val noBrackets = bracketNoiseRegex.replace(t, " ").replace(Regex("""\s+"""), " ").trim()
+            if (noBrackets.isNotEmpty() && noBrackets != t) {
+                out.add(noBrackets)
+            }
+            val stripped = seasonSuffixRegex.replace(noBrackets.ifEmpty { t }, "").trim()
+            out.add(t)
+            if (stripped.length >= 2) {
+                out.add(stripped)
+            }
+            val firstSeg = (noBrackets.ifEmpty { t })
+                .split(' ', '　', ':', '：', '-', '－', '～', '~')
+                .firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (firstSeg.length >= 2) {
+                out.add(firstSeg)
+            }
+        }
+        // Put cleaned non-bracket title first if primaryTitle had bracket noise like "【...】" or "（仅限...）"
+        val cleanPrimary = bracketNoiseRegex.replace(primaryTitle, " ").replace(Regex("""\s+"""), " ").trim()
+        val ordered = LinkedHashSet<String>()
+        if (cleanPrimary.length >= 2) ordered.add(cleanPrimary)
+        val basePrimary = seasonSuffixRegex.replace(cleanPrimary, "").trim()
+        if (basePrimary.length >= 2) ordered.add(basePrimary)
+        ordered.addAll(out)
+        return ordered.toList()
     }
 }

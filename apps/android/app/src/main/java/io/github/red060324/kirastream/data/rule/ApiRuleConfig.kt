@@ -39,11 +39,11 @@ data class ApiEpisodePageConfig(
 data class ApiChapterConfig(
     val request: ApiRequestConfig = ApiRequestConfig(),
     val format: String = "nested", // "nested" | "delimited"
-    val roadsPath: String = "",
-    val roadNamePath: String = "",
-    val episodesPath: String = "",
-    val episodeNamePath: String = "",
-    val episodeUrlPath: String = "",
+    val roadsPath: String = "$.data.roads[*]",
+    val roadNamePath: String = "$.name",
+    val episodesPath: String = "$.episodes[*]",
+    val episodeNamePath: String = "$.name",
+    val episodeUrlPath: String = "$.url",
     val roadNamesPath: String = "",
     val roadEpisodesPath: String = "",
     val roadSeparator: String = "$$$",
@@ -130,16 +130,18 @@ object ApiRuleExtractor {
         isLenient = true
     }
 
+    fun encodeUriComponent(raw: String): String =
+        URLEncoder.encode(raw, StandardCharsets.UTF_8.name()).replace("+", "%20")
+
     fun renderTemplate(template: String, vars: Map<String, String>, urlEncode: Boolean = false): String {
         var result = template
-        vars.forEach { (k, v) ->
-            val replacement = if (urlEncode) {
-                URLEncoder.encode(v, StandardCharsets.UTF_8.name())
-            } else {
-                v
+        // Replace longer variable names first so @episodeIndex1 / @episodeNumber don't partially match @episodeIndex
+        vars.entries
+            .sortedByDescending { it.key.length }
+            .forEach { (k, v) ->
+                val replacement = if (urlEncode) encodeUriComponent(v) else v
+                result = result.replace("@$k", replacement)
             }
-            result = result.replace("@$k", replacement)
-        }
         return result
     }
 
@@ -158,7 +160,7 @@ object ApiRuleExtractor {
             if (title.isBlank() || rawSource.isBlank()) return@mapNotNull null
 
             val resolvedSource = if (config.sourceTemplate.isNotBlank()) {
-                val encoded = URLEncoder.encode(rawSource, StandardCharsets.UTF_8.name())
+                val encoded = encodeUriComponent(rawSource)
                 config.sourceTemplate.replace("@source", encoded)
             } else {
                 rawSource
@@ -216,8 +218,10 @@ object ApiRuleExtractor {
                 val rawUrl = if (config.episodePage != null && config.episodePage.url.isNotBlank()) {
                     val vars = extraVars + mapOf(
                         "roadIndex" to rIdx.toString(),
+                        "roadNumber" to (rIdx + 1).toString(),
                         "roadIndex1" to (rIdx + 1).toString(),
                         "episodeIndex" to epIdx.toString(),
+                        "episodeNumber" to (epIdx + 1).toString(),
                         "episodeIndex1" to (epIdx + 1).toString(),
                         "episodeUrl" to RestrictedJsonPath.readFirstString(epNode, config.episodeUrlPath),
                     )
@@ -264,8 +268,10 @@ object ApiRuleExtractor {
                 val rawUrl = if (config.episodePage != null && config.episodePage.url.isNotBlank()) {
                     val vars = extraVars + mapOf(
                         "roadIndex" to rIdx.toString(),
+                        "roadNumber" to (rIdx + 1).toString(),
                         "roadIndex1" to (rIdx + 1).toString(),
                         "episodeIndex" to epIdx.toString(),
+                        "episodeNumber" to (epIdx + 1).toString(),
                         "episodeIndex1" to (epIdx + 1).toString(),
                         "episodeUrl" to rawUrlPart,
                     )
@@ -289,7 +295,7 @@ object ApiRuleExtractor {
         val sep = if (base.contains("?")) "&" else "?"
         val qs = page.query.entries.joinToString("&") { (k, v) ->
             val rendered = renderTemplate(v, vars, urlEncode = false)
-            "${URLEncoder.encode(k, StandardCharsets.UTF_8.name())}=${URLEncoder.encode(rendered, StandardCharsets.UTF_8.name())}"
+            "${encodeUriComponent(k)}=${encodeUriComponent(rendered)}"
         }
         return "$base$sep$qs"
     }

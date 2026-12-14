@@ -44,6 +44,7 @@ type OfficialSiteLink struct {
 
 type AnimeDetail struct {
 	Anime         AnimeSummary       `json:"anime"`
+	Aliases       []string           `json:"aliases,omitempty"`
 	Summary       string             `json:"summary"`
 	Tags          []string           `json:"tags"`
 	Episodes      []EpisodeItem      `json:"episodes"`
