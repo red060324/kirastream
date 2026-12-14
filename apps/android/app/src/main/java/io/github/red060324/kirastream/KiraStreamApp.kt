@@ -2,6 +2,8 @@ package io.github.red060324.kirastream
 
 import android.app.Application
 import io.github.red060324.kirastream.data.local.DeviceSettingsStore
+import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
+import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.data.remote.AiApi
 import io.github.red060324.kirastream.data.remote.CatalogApi
 import io.github.red060324.kirastream.data.remote.DanmakuApi
@@ -53,6 +55,11 @@ class KiraStreamApp : Application() {
     lateinit var settingsStore: DeviceSettingsStore
         private set
 
+    lateinit var ruleStore: KazumiRuleStore
+        private set
+
+    val ruleEngine: KazumiRuleEngine by lazy { KazumiRuleEngine() }
+
     private lateinit var _containerFlow: MutableStateFlow<AppContainer>
     val containerFlow: StateFlow<AppContainer>
         get() = _containerFlow.asStateFlow()
@@ -63,6 +70,7 @@ class KiraStreamApp : Application() {
     override fun onCreate() {
         super.onCreate()
         settingsStore = DeviceSettingsStore(this)
+        ruleStore = KazumiRuleStore(this)
         _containerFlow = MutableStateFlow(AppContainer(settingsStore.getApiBaseUrl()))
     }
 

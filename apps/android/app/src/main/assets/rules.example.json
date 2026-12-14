@@ -1,0 +1,18 @@
+[
+  {
+    "api": "1",
+    "type": "anime",
+    "name": "Example Rule Template",
+    "version": "1.0",
+    "useWebview": true,
+    "usePost": false,
+    "userAgent": "",
+    "baseURL": "https://example.org",
+    "searchURL": "https://example.org/search?wd=@keyword",
+    "searchList": "//div[@class='module-card-item']",
+    "searchName": "//div[@class='module-card-item-title']/a/text()",
+    "searchResult": "//div[@class='module-card-item-title']/a/@href",
+    "chapterRoads": "//div[@class='module-play-list']",
+    "chapterResult": "//a"
+  }
+]

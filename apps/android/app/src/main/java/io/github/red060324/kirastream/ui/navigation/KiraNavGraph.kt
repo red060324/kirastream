@@ -24,6 +24,8 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import io.github.red060324.kirastream.data.local.DeviceSettingsStore
+import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
+import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.domain.repository.AiRepository
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
 import io.github.red060324.kirastream.domain.repository.DanmakuRepository
@@ -49,6 +51,8 @@ fun KiraNavGraph(
     syncRepository: SyncRepository,
     aiRepository: AiRepository,
     settingsStore: DeviceSettingsStore,
+    ruleStore: KazumiRuleStore,
+    ruleEngine: KazumiRuleEngine,
     onApiBaseUrlChanged: () -> Unit,
 ) {
     val navController = rememberNavController()
@@ -59,12 +63,17 @@ fun KiraNavGraph(
         currentRoute == "library" ||
         currentRoute == "settings"
 
-    val navigateToPlayer: (Long, String, String, String?) -> Unit = { epId, url, title, auth ->
-        val encodedUrl = Uri.encode(url.ifBlank { DEMO_STREAM_URL })
-        val encodedTitle = Uri.encode(title)
-        val encodedAuth = Uri.encode(auth.orEmpty())
-        navController.navigate("player?epId=$epId&url=$encodedUrl&title=$encodedTitle&auth=$encodedAuth")
-    }
+    val navigateToPlayer: (Long, String, String, String?, String?, String?) -> Unit =
+        { epId, url, title, auth, referer, ua ->
+            val encodedUrl = Uri.encode(url.ifBlank { DEMO_STREAM_URL })
+            val encodedTitle = Uri.encode(title)
+            val encodedAuth = Uri.encode(auth.orEmpty())
+            val encodedReferer = Uri.encode(referer.orEmpty())
+            val encodedUa = Uri.encode(ua.orEmpty())
+            navController.navigate(
+                "player?epId=$epId&url=$encodedUrl&title=$encodedTitle&auth=$encodedAuth&referer=$encodedReferer&ua=$encodedUa",
+            )
+        }
 
     Scaffold(
         bottomBar = {
@@ -94,12 +103,14 @@ fun KiraNavGraph(
                         onClick = {
                             navController.navigate("library") { launchSingleTop = true }
                         },
-                        icon = { Icon(Icons.Default.FolderOpen, contentDescription = "私有片库") },
+                        icon = { Icon(Icons.Default.FolderOpen, contentDescription = "片库与规则") },
                         label = { Text("片库") },
                     )
                     NavigationBarItem(
                         selected = false,
-                        onClick = { navigateToPlayer(1L, DEMO_STREAM_URL, "Big Buck Bunny (CC 演示流)", null) },
+                        onClick = {
+                            navigateToPlayer(1L, DEMO_STREAM_URL, "Big Buck Bunny (CC 演示流)", null, null, null)
+                        },
                         icon = { Icon(Icons.Default.PlayCircle, contentDescription = "演示放映") },
                         label = { Text("放映") },
                     )
@@ -138,8 +149,10 @@ fun KiraNavGraph(
             }
             composable("library") {
                 MediaLibraryScreen(
+                    ruleStore = ruleStore,
+                    ruleEngine = ruleEngine,
                     onPlayCustomSource = { uri, title, auth ->
-                        navigateToPlayer(1L, uri, title, auth)
+                        navigateToPlayer(1L, uri, title, auth, null, null)
                     },
                 )
             }
@@ -160,28 +173,41 @@ fun KiraNavGraph(
                 )
                 DetailScreen(
                     viewModel = vm,
+                    ruleStore = ruleStore,
+                    ruleEngine = ruleEngine,
                     onBack = { navController.popBackStack() },
-                    onPlayStream = { url, title -> navigateToPlayer(bgmId, url, title, null) },
+                    onPlayStream = { epId, url, title, referer, ua ->
+                        navigateToPlayer(epId, url, title, null, referer, ua)
+                    },
+                    onNavigateToRuleManager = {
+                        navController.navigate("library") { launchSingleTop = true }
+                    },
                 )
             }
             composable(
-                route = "player?epId={epId}&url={url}&title={title}&auth={auth}",
+                route = "player?epId={epId}&url={url}&title={title}&auth={auth}&referer={referer}&ua={ua}",
                 arguments = listOf(
                     navArgument("epId") { type = NavType.LongType; defaultValue = 1L },
                     navArgument("url") { type = NavType.StringType; defaultValue = DEMO_STREAM_URL },
                     navArgument("title") { type = NavType.StringType; defaultValue = "KiraStream 演示放映" },
                     navArgument("auth") { type = NavType.StringType; defaultValue = "" },
+                    navArgument("referer") { type = NavType.StringType; defaultValue = "" },
+                    navArgument("ua") { type = NavType.StringType; defaultValue = "" },
                 ),
             ) { entry ->
                 val epId = entry.arguments?.getLong("epId") ?: 1L
                 val url = entry.arguments?.getString("url") ?: DEMO_STREAM_URL
                 val title = entry.arguments?.getString("title") ?: "KiraStream 演示放映"
                 val auth = entry.arguments?.getString("auth")?.ifBlank { null }
+                val referer = entry.arguments?.getString("referer")?.ifBlank { null }
+                val ua = entry.arguments?.getString("ua")?.ifBlank { null }
                 PlayerScreen(
                     episodeId = epId,
                     streamUrl = url,
                     title = title,
                     authHeader = auth,
+                    refererHeader = referer,
+                    userAgentHeader = ua,
                     apiBaseUrl = apiBaseUrl,
                     profileId = settingsStore.getProfileId(),
                     danmakuRepository = danmakuRepository,
