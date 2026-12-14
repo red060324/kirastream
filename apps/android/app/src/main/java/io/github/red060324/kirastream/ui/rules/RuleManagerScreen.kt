@@ -96,11 +96,11 @@ fun RuleManagerScreen(
             statusMsg = validationErr
             return
         }
-        val indexUrl = KazumiRuleCatalogParser.resolveIndexUrl(url, useMirror = mirror)
+        val indexCandidates = KazumiRuleCatalogParser.resolveIndexCandidateUrls(url, useMirror = mirror)
         if (saveUrl) settingsStore.setRuleRepoUrl(url)
-        statusMsg = if (mirror) "正在通过镜像拉取规则仓库目录..." else "正在拉取规则仓库目录..."
+        statusMsg = if (mirror) "正在通过多镜像容灾拉取规则仓库目录..." else "正在拉取规则仓库目录..."
         scope.launch {
-            ruleEngine.fetchRawText(indexUrl)
+            ruleEngine.fetchRawTextWithFallback(indexCandidates)
                 .onSuccess { raw ->
                     val parsedIndex = KazumiRuleCatalogParser.parseIndex(raw)
                     if (parsedIndex.isNotEmpty()) {
@@ -239,12 +239,12 @@ fun RuleManagerScreen(
                                     scope.launch {
                                         var okCount = 0
                                         recommendedMissingItems.forEach { item ->
-                                            val fileUrl = KazumiRuleCatalogParser.resolveRuleFileUrl(
+                                            val fileCandidates = KazumiRuleCatalogParser.resolveRuleFileCandidateUrls(
                                                 repoUrl = repoUrlInput,
                                                 ruleName = item.name,
                                                 useMirror = settings.ruleRepoMirrorEnabled,
                                             )
-                                            ruleEngine.fetchRawText(fileUrl).onSuccess { raw ->
+                                            ruleEngine.fetchRawTextWithFallback(fileCandidates).onSuccess { raw ->
                                                 if (ruleStore.importFromRaw(raw) > 0) okCount++
                                             }
                                         }
@@ -261,12 +261,12 @@ fun RuleManagerScreen(
                                     scope.launch {
                                         var okCount = 0
                                         updatableItems.forEach { item ->
-                                            val fileUrl = KazumiRuleCatalogParser.resolveRuleFileUrl(
+                                            val fileCandidates = KazumiRuleCatalogParser.resolveRuleFileCandidateUrls(
                                                 repoUrl = repoUrlInput,
                                                 ruleName = item.name,
                                                 useMirror = settings.ruleRepoMirrorEnabled,
                                             )
-                                            ruleEngine.fetchRawText(fileUrl).onSuccess { raw ->
+                                            ruleEngine.fetchRawTextWithFallback(fileCandidates).onSuccess { raw ->
                                                 if (ruleStore.importFromRaw(raw) > 0) okCount++
                                             }
                                         }
@@ -350,14 +350,14 @@ fun RuleManagerScreen(
                                     RuleInstallStatus.INSTALL, RuleInstallStatus.UPDATE -> {
                                         Button(
                                             onClick = {
-                                                val fileUrl = KazumiRuleCatalogParser.resolveRuleFileUrl(
+                                                val fileCandidates = KazumiRuleCatalogParser.resolveRuleFileCandidateUrls(
                                                     repoUrl = repoUrlInput,
                                                     ruleName = item.name,
                                                     useMirror = settings.ruleRepoMirrorEnabled,
                                                 )
                                                 statusMsg = "正在下载规则「${item.name}」..."
                                                 scope.launch {
-                                                    ruleEngine.fetchRawText(fileUrl)
+                                                    ruleEngine.fetchRawTextWithFallback(fileCandidates)
                                                         .onSuccess { ruleRaw ->
                                                             val added = ruleStore.importFromRaw(ruleRaw)
                                                             statusMsg = if (added > 0) {

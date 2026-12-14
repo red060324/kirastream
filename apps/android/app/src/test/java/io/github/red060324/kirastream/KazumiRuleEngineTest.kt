@@ -146,6 +146,19 @@ class KazumiRuleEngineTest {
         assertNotNull(KazumiRuleCatalogParser.validateRepoUrl("https://github.com/org/repo"))
         assertNotNull(KazumiRuleCatalogParser.validateRepoUrl("https://rules.example.org/index.json?foo=1"))
         assertNull(KazumiRuleCatalogParser.validateRepoUrl("https://raw.githubusercontent.com/org/repo/main/index.json"))
+
+        // Multi-mirror automatic failover chain (gh-proxy -> ghfast -> direct)
+        val rawGh = "https://raw.githubusercontent.com/red060324/kirastream-rules/main/index.json"
+        val failover = KazumiRuleCatalogParser.resolveIndexCandidateUrls(rawGh, useMirror = true)
+        assertEquals(
+            listOf(
+                "https://gh-proxy.org/$rawGh",
+                "https://ghfast.top/$rawGh",
+                rawGh,
+            ),
+            failover,
+        )
+        assertEquals(listOf(rawGh), KazumiRuleCatalogParser.resolveIndexCandidateUrls(rawGh, useMirror = false))
     }
 
     @Test

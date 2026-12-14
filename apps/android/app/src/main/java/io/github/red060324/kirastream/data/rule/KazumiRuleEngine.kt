@@ -123,6 +123,20 @@ class KazumiRuleEngine(
         }
     }
 
+    suspend fun fetchRawTextWithFallback(urls: List<String>): Result<String> {
+        val candidates = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (candidates.isEmpty()) return Result.failure(IllegalArgumentException("empty URL list"))
+        var lastError: Throwable? = null
+        for (url in candidates) {
+            val res = fetchRawText(url)
+            if (res.isSuccess && !res.getOrNull().isNullOrBlank()) {
+                return res
+            }
+            lastError = res.exceptionOrNull()
+        }
+        return Result.failure(lastError ?: IllegalStateException("all mirror candidates failed"))
+    }
+
     suspend fun fetchRawText(url: String): Result<String> =
         withContext(Dispatchers.IO) {
             runCatching {
