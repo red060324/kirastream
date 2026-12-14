@@ -5,7 +5,6 @@ import (
 	"net/http"
 
 	"github.com/red060324/kirastream/services/api/internal/domain"
-	"github.com/red060324/kirastream/services/api/internal/repository"
 	"github.com/red060324/kirastream/services/api/internal/service"
 )
 
@@ -23,7 +22,7 @@ type AdminHandler struct {
 	adminToken string
 	hub        *DanmakuHub
 	danmakuSvc *service.DanmakuService
-	syncStore  *repository.MemorySyncStore
+	syncStore  SyncStore
 }
 
 func NewAdminHandler(
@@ -31,7 +30,7 @@ func NewAdminHandler(
 	adminToken string,
 	hub *DanmakuHub,
 	danmakuSvc *service.DanmakuService,
-	syncStore *repository.MemorySyncStore,
+	syncStore SyncStore,
 ) *AdminHandler {
 	return &AdminHandler{
 		version:    version,
