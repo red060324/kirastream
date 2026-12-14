@@ -160,7 +160,9 @@ class KazumiRuleEngineTest {
         assertEquals("葬送的芙莉莲", hits[0].title)
         assertEquals("https://api.example.org/detail/42", hits[0].detailUrl)
 
-        val delimitedJson = """{"from":"线路A$$$线路B","url":"第1集$/play/1.m3u8#第2集$/play/2.m3u8$$$HD1$/play/hd1.m3u8"}"""
+        val d = "$"
+        val delimitedJson =
+            """{"from":"线路A${d}${d}${d}线路B","url":"第1集${d}/play/1.m3u8#第2集${d}/play/2.m3u8${d}${d}${d}HD1${d}/play/hd1.m3u8"}"""
         val delimitedCfg = ApiChapterConfig(
             format = "delimited",
             roadNamesPath = "$.from",
