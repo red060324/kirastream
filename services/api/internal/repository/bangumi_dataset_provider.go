@@ -24,9 +24,10 @@ const (
 )
 
 var (
-	cstZone           = time.FixedZone("CST", 8*3600)
-	seasonSuffixRegex = regexp.MustCompile(`(?i)\s*(第[一二三四五六七八九十0-9]+[季期部章篇]|Season\s*\d+|Part\s*\d+|Cour\s*\d+|S\d+|II+|2nd\s*Season|3rd\s*Season).*$`)
-	bracketNoiseRegex = regexp.MustCompile(`（[^）]*）|\([^)]*\)|【[^】]*】`)
+	cstZone                 = time.FixedZone("CST", 8*3600)
+	seasonSuffixRegex       = regexp.MustCompile(`(?i)\s*(第[一二三四五六七八九十0-9]+[季期部章篇]|Season\s*\d+|Part\s*\d+|Cour\s*\d+|S\d+|II+|2nd\s*Season|3rd\s*Season).*$`)
+	regionParenRegex        = regexp.MustCompile(`(?i)（[^）]*(?:仅限|港澳|台湾|中配|日配|粤配|版|字幕)[^）]*）|\([^)]*(?:仅限|Dub|Sub)[^)]*\)`)
+	decorativeBracketsRegex = regexp.MustCompile(`[【】「」『』《》]`)
 )
 
 type bangumiDataArchive struct {
@@ -110,7 +111,7 @@ func DeriveRuleSearchAliases(titles ...string) []string {
 		}
 		candidates = append(candidates, t)
 
-		noBrackets := strings.TrimSpace(bracketNoiseRegex.ReplaceAllString(t, " "))
+		noBrackets := strings.Join(strings.Fields(decorativeBracketsRegex.ReplaceAllString(regionParenRegex.ReplaceAllString(t, " "), " ")), " ")
 		if noBrackets != "" && noBrackets != t {
 			candidates = append(candidates, noBrackets)
 		}

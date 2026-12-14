@@ -31,10 +31,16 @@ object RecommendedKazumiRules {
     fun defaultSelectedNames(items: List<RuleCatalogItem>): Set<String> =
         items.take(6).map { it.name }.toSet()
 
-    private val bracketNoiseRegex = Regex("""（[^）]*）|\([^)]*\)|【[^】]*】""")
+    private val regionParenRegex = Regex("""（[^）]*(?:仅限|港澳|台湾|中配|日配|粤配|版|字幕)[^）]*）|\([^)]*(?:仅限|Dub|Sub)[^)]*\)""", RegexOption.IGNORE_CASE)
+    private val decorativeBracketsRegex = Regex("""[【】「」『』《》]""")
     private val seasonSuffixRegex = Regex(
         """(?i)\s*(第[一二三四五六七八九十0-9]+[季期部章篇]|Season\s*\d+|Part\s*\d+|Cour\s*\d+|S\d+|2nd\s*Season|3rd\s*Season).*$""",
     )
+
+    private fun cleanBrackets(input: String): String =
+        decorativeBracketsRegex.replace(regionParenRegex.replace(input, " "), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
 
     /**
      * Generates prioritized clean search keywords from displayTitle, originalTitle, and Bangumi aliases
@@ -54,7 +60,7 @@ object RecommendedKazumiRules {
         for (raw in rawPool) {
             val t = raw.trim()
             if (t.isEmpty()) continue
-            val noBrackets = bracketNoiseRegex.replace(t, " ").replace(Regex("""\s+"""), " ").trim()
+            val noBrackets = cleanBrackets(t)
             if (noBrackets.isNotEmpty() && noBrackets != t) {
                 out.add(noBrackets)
             }
@@ -73,7 +79,7 @@ object RecommendedKazumiRules {
             }
         }
         // Put cleaned non-bracket title first if primaryTitle had bracket noise like "【...】" or "（仅限...）"
-        val cleanPrimary = bracketNoiseRegex.replace(primaryTitle, " ").replace(Regex("""\s+"""), " ").trim()
+        val cleanPrimary = cleanBrackets(primaryTitle)
         val ordered = LinkedHashSet<String>()
         if (cleanPrimary.length >= 2) ordered.add(cleanPrimary)
         val basePrimary = seasonSuffixRegex.replace(cleanPrimary, "").trim()
