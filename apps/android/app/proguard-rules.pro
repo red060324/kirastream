@@ -24,5 +24,7 @@
 -dontwarn okhttp3.**
 -dontwarn okio.**
 
-# Media3 ExoPlayer
+# Media3 ExoPlayer & Jsoup HTML5/XPath parser
 -dontwarn androidx.media3.**
+-keeppackagenames org.jsoup.nodes
+-dontwarn org.jsoup.**

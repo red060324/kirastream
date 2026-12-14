@@ -21,6 +21,10 @@ coverage.html
 .env
 .env.*
 !.env.example
+*.jks
+*.keystore
+rules.local.json
+apps/android/app/src/main/assets/rules.local.json
 
 # OS & Editor
 .DS_Store

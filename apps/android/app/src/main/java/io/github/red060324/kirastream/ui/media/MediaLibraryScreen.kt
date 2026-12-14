@@ -15,6 +15,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudQueue
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlaylistPlay
@@ -23,6 +25,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -35,27 +38,33 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.red060324.kirastream.data.media.M3uParser
 import io.github.red060324.kirastream.data.media.MediaPlaylistItem
 import io.github.red060324.kirastream.data.media.MediaSourceResolver
+import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
+import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.ui.theme.KiraSurface
 import io.github.red060324.kirastream.ui.theme.KiraTextMuted
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
 
 @Composable
 fun MediaLibraryScreen(
+    ruleStore: KazumiRuleStore,
+    ruleEngine: KazumiRuleEngine,
     onPlayCustomSource: (uri: String, title: String, authHeader: String?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
-    val httpClient = remember { OkHttpClient() }
+    val clipboard = LocalClipboardManager.current
+    val installedRules by ruleStore.rulesFlow.collectAsStateWithLifecycle()
+
+    var ruleUrlInput by remember { mutableStateOf("") }
+    var ruleStatus by remember { mutableStateOf<String?>(null) }
 
     var webDavUrl by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
@@ -85,15 +94,131 @@ fun MediaLibraryScreen(
     ) {
         Column {
             Text(
-                text = "私有片库与订阅源",
+                text = "规则引擎与私有片库",
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                text = "支持标准 M3U 订阅列表、Alist/NAS WebDAV 与手机本地视频（零云端片源中转）",
+                text = "兼容 Kazumi 标准 JSON/XPath 规则 + WebView 媒体流嗅探 + M3U / WebDAV / 本地视频",
                 style = MaterialTheme.typography.bodySmall,
                 color = KiraTextMuted,
             )
+        }
+
+        // Kazumi-compatible Rule Engine Management Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = KiraSurface),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(Icons.Default.Extension, contentDescription = null)
+                    Text(
+                        text = "Kazumi 规则引擎 (${installedRules.size} 条已启用)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Text(
+                    text = "导入规则后，点开「每日放送」或「搜索」里的任意番剧，即可自动按规则搜源、切换多线路并嗅探 .m3u8/.mp4 硬解播放。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = KiraTextMuted,
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            val clipText = clipboard.getText()?.text.orEmpty()
+                            val count = ruleStore.importFromRaw(clipText)
+                            ruleStatus = if (count > 0) {
+                                "已从剪贴板成功导入 $count 条规则！"
+                            } else {
+                                "剪贴板中未识别到有效的 Kazumi JSON / Base64 规则"
+                            }
+                        },
+                    ) {
+                        Text("从剪贴板导入规则")
+                    }
+                    if (installedRules.isNotEmpty()) {
+                        OutlinedButton(
+                            onClick = {
+                                ruleStore.clearAll()
+                                ruleStatus = "已清空全部本地规则"
+                            },
+                        ) {
+                            Text("清空")
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = ruleUrlInput,
+                    onValueChange = { ruleUrlInput = it; ruleStatus = null },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("或输入规则 JSON 直链 URL 同步 (http/https)") },
+                )
+                OutlinedButton(
+                    onClick = {
+                        val url = ruleUrlInput.trim()
+                        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                            ruleStatus = "请输入以 http:// 或 https:// 开头的规则 JSON URL"
+                            return@OutlinedButton
+                        }
+                        ruleStatus = "正在拉取远端规则..."
+                        scope.launch {
+                            ruleEngine.fetchRawText(url)
+                                .onSuccess { raw ->
+                                    val count = ruleStore.importFromRaw(raw)
+                                    ruleStatus = if (count > 0) {
+                                        "成功同步 $count 条规则！"
+                                    } else {
+                                        "拉取成功，但 JSON 格式不符合 Kazumi 规则字段要求"
+                                    }
+                                }
+                                .onFailure { err ->
+                                    ruleStatus = "同步失败：${err.message}"
+                                }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("从 URL 拉取并导入规则")
+                }
+
+                ruleStatus?.let { msg ->
+                    Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                }
+
+                if (installedRules.isNotEmpty()) {
+                    HorizontalDivider()
+                    installedRules.forEach { rule ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(rule.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text(
+                                    text = "${rule.baseURL} · ${if (rule.useWebview) "WebView 嗅探" else "直链提取"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = KiraTextMuted,
+                                )
+                            }
+                            IconButton(onClick = { ruleStore.removeRule(rule.name) }) {
+                                Icon(Icons.Default.Delete, contentDescription = "删除规则")
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Standard M3U Subscription Media Source Card
@@ -126,25 +251,18 @@ fun MediaLibraryScreen(
                             }
                             subscriptionStatus = "正在拉取并解析 M3U..."
                             scope.launch {
-                                val parsed = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        val req = Request.Builder().url(url).build()
-                                        httpClient.newCall(req).execute().use { resp ->
-                                            if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                                            M3uParser.parse(resp.body?.string().orEmpty())
+                                ruleEngine.fetchRawText(url)
+                                    .onSuccess { raw ->
+                                        val items = M3uParser.parse(raw)
+                                        if (items.isEmpty()) {
+                                            subscriptionStatus = "未解析到有效视频条目"
+                                        } else {
+                                            playlistItems = items
+                                            subscriptionStatus = "已导入 ${items.size} 个播放条目"
                                         }
+                                    }.onFailure { err ->
+                                        subscriptionStatus = "拉取失败：${err.message}"
                                     }
-                                }
-                                parsed.onSuccess { items ->
-                                    if (items.isEmpty()) {
-                                        subscriptionStatus = "未解析到有效视频条目"
-                                    } else {
-                                        playlistItems = items
-                                        subscriptionStatus = "已导入 ${items.size} 个播放条目"
-                                    }
-                                }.onFailure { err ->
-                                    subscriptionStatus = "拉取失败：${err.message}"
-                                }
                             }
                         },
                     ) {

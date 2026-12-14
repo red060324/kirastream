@@ -25,6 +25,8 @@ class MainActivity : ComponentActivity() {
                     syncRepository = appContainer.syncRepository,
                     aiRepository = appContainer.aiRepository,
                     settingsStore = app.settingsStore,
+                    ruleStore = app.ruleStore,
+                    ruleEngine = app.ruleEngine,
                     onApiBaseUrlChanged = { app.reloadContainer() },
                 )
             }

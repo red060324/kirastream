@@ -77,6 +77,8 @@ fun PlayerScreen(
     streamUrl: String,
     title: String,
     authHeader: String?,
+    refererHeader: String? = null,
+    userAgentHeader: String? = null,
     apiBaseUrl: String,
     profileId: String,
     danmakuRepository: DanmakuRepository,
@@ -102,10 +104,21 @@ fun PlayerScreen(
     }
     val onlineCount by socketClient.onlineCount.collectAsStateWithLifecycle()
 
-    val exoPlayer = remember(streamUrl, authHeader) {
+    val exoPlayer = remember(streamUrl, authHeader, refererHeader, userAgentHeader) {
         val httpFactory = DefaultHttpDataSource.Factory().apply {
+            setAllowCrossProtocolRedirects(true)
+            if (!userAgentHeader.isNullOrBlank()) {
+                setUserAgent(userAgentHeader)
+            }
+            val props = mutableMapOf<String, String>()
             if (!authHeader.isNullOrBlank()) {
-                setDefaultRequestProperties(mapOf("Authorization" to authHeader))
+                props["Authorization"] = authHeader
+            }
+            if (!refererHeader.isNullOrBlank()) {
+                props["Referer"] = refererHeader
+            }
+            if (props.isNotEmpty()) {
+                setDefaultRequestProperties(props)
             }
         }
         val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
