@@ -7,16 +7,50 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 	"github.com/red060324/kirastream/services/api/internal/pkg/rag"
 	"github.com/red060324/kirastream/services/api/internal/repository"
 	"github.com/red060324/kirastream/services/api/internal/service"
 	"github.com/red060324/kirastream/services/api/internal/transport"
 )
 
-const serverVersion = "1.0.0"
+const serverVersion = "1.1.0"
+
+func buildCatalogProvider() service.UpstreamCatalogProvider {
+	orderRaw := os.Getenv("KIRASTREAM_CATALOG_ORDER")
+	if strings.TrimSpace(orderRaw) == "" {
+		orderRaw = "bilibili,anilist,bangumi"
+	}
+
+	bgmClient := repository.NewBangumiClient(
+		os.Getenv("KIRASTREAM_BANGUMI_BASE_URL"),
+		os.Getenv("KIRASTREAM_BANGUMI_UA"),
+		nil,
+	)
+	biliProvider := repository.NewBilibiliCalendarProvider("", nil)
+	aniListProvider := repository.NewAniListProvider("", nil)
+
+	providers := make([]repository.CatalogProvider, 0, 3)
+	for _, token := range strings.Split(orderRaw, ",") {
+		switch strings.ToLower(strings.TrimSpace(token)) {
+		case "bilibili":
+			providers = append(providers, biliProvider)
+		case "anilist":
+			providers = append(providers, aniListProvider)
+		case "bangumi":
+			providers = append(providers, bgmClient)
+		}
+	}
+	if len(providers) == 0 {
+		providers = append(providers, biliProvider, aniListProvider, bgmClient)
+	}
+	return repository.NewMultiCatalogProvider(providers...)
+}
 
 func main() {
 	addr := os.Getenv("KIRASTREAM_API_ADDR")
@@ -24,23 +58,78 @@ func main() {
 		addr = ":8080"
 	}
 	dataDir := os.Getenv("KIRASTREAM_DATA_DIR")
+	dbURL := strings.TrimSpace(os.Getenv("KIRASTREAM_DATABASE_URL"))
+	redisURL := strings.TrimSpace(os.Getenv("KIRASTREAM_REDIS_URL"))
 
-	// Catalog domain
-	bgmClient := repository.NewBangumiClient(
-		os.Getenv("KIRASTREAM_BANGUMI_BASE_URL"),
-		os.Getenv("KIRASTREAM_BANGUMI_UA"),
-		nil,
-	)
-	catalogStore := repository.NewMemoryCatalogStore()
-	catalogSvc := service.NewCatalogService(bgmClient, catalogStore)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// Optional PostgreSQL pool
+	var pgPool *pgxpool.Pool
+	if dbURL != "" {
+		poolCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		pool, err := pgxpool.New(poolCtx, dbURL)
+		if err == nil {
+			if pingErr := pool.Ping(poolCtx); pingErr != nil {
+				log.Printf("[kirastream-api] PostgreSQL ping failed (%v), falling back to memory store", pingErr)
+				pool.Close()
+			} else {
+				pgPool = pool
+				log.Printf("[kirastream-api] PostgreSQL connected cleanly")
+			}
+		} else {
+			log.Printf("[kirastream-api] PostgreSQL init failed (%v), falling back to memory store", err)
+		}
+		cancel()
+	}
+	if pgPool != nil {
+		defer pgPool.Close()
+	}
+
+	// Optional Redis client
+	var rdb *redis.Client
+	if redisURL != "" {
+		if opt, err := redis.ParseURL(redisURL); err == nil {
+			client := redis.NewClient(opt)
+			pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			if pingErr := client.Ping(pingCtx).Err(); pingErr != nil {
+				log.Printf("[kirastream-api] Redis ping failed (%v), falling back to local cache", pingErr)
+				_ = client.Close()
+			} else {
+				rdb = client
+				log.Printf("[kirastream-api] Redis connected cleanly")
+			}
+			cancel()
+		} else {
+			log.Printf("[kirastream-api] invalid REDIS_URL (%v), falling back to local cache", err)
+		}
+	}
+	if rdb != nil {
+		defer func() { _ = rdb.Close() }()
+	}
+
+	// Catalog domain (Multi-Provider fallback chain + Redis L2 / Memory L1 cache)
+	catalogUpstream := buildCatalogProvider()
+	var catalogStore service.CatalogCacheStore = repository.NewMemoryCatalogStore()
+	if rdb != nil {
+		catalogStore = repository.NewRedisCatalogStore(rdb)
+	}
+	catalogSvc := service.NewCatalogService(catalogUpstream, catalogStore)
 	catalogHandler := transport.NewCatalogHandler(catalogSvc)
 
-	// Self-hosted Danmaku domain (Lock-free hot-reloadable AC filter + sharded store + WS Hub)
-	danmakuStore := repository.NewMemoryDanmakuStore()
-	if dataDir != "" {
-		if err := danmakuStore.LoadFromFile(filepath.Join(dataDir, "danmakus.json")); err != nil {
-			log.Printf("[kirastream-api] load danmaku snapshot warning: %v", err)
+	// Self-hosted Danmaku domain
+	var danmakuStore service.DanmakuStore
+	var memDanmakuStore *repository.MemoryDanmakuStore
+	if pgPool != nil {
+		danmakuStore = repository.NewPgDanmakuStore(pgPool)
+	} else {
+		memDanmakuStore = repository.NewMemoryDanmakuStore()
+		if dataDir != "" {
+			if err := memDanmakuStore.LoadFromFile(filepath.Join(dataDir, "danmakus.json")); err != nil {
+				log.Printf("[kirastream-api] load danmaku snapshot warning: %v", err)
+			}
 		}
+		danmakuStore = memDanmakuStore
 	}
 	danmakuHub := transport.NewDanmakuHub()
 	bannedWords := []string{"剧透狗", "菠菜网站", "代练广告", "微商加群", "诈骗链接"}
@@ -49,11 +138,18 @@ func main() {
 
 	// Cross-device Sync & 16MB Fingerprint domain + Admin Governance
 	adminToken := os.Getenv("KIRASTREAM_ADMIN_TOKEN")
-	syncStore := repository.NewMemorySyncStore()
-	if dataDir != "" {
-		if err := syncStore.LoadFromFile(filepath.Join(dataDir, "sync.json")); err != nil {
-			log.Printf("[kirastream-api] load sync snapshot warning: %v", err)
+	var syncStore transport.SyncStore
+	var memSyncStore *repository.MemorySyncStore
+	if pgPool != nil {
+		syncStore = repository.NewPgSyncStore(pgPool)
+	} else {
+		memSyncStore = repository.NewMemorySyncStore()
+		if dataDir != "" {
+			if err := memSyncStore.LoadFromFile(filepath.Join(dataDir, "sync.json")); err != nil {
+				log.Printf("[kirastream-api] load sync snapshot warning: %v", err)
+			}
 		}
+		syncStore = memSyncStore
 	}
 	syncHandler := transport.NewSyncHandler(syncStore)
 	adminHandler := transport.NewAdminHandler(
@@ -95,19 +191,16 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	// Periodic snapshot flush every 60s when KIRASTREAM_DATA_DIR is enabled.
-	if dataDir != "" {
+	// Periodic snapshot flush when running in memory-only mode with KIRASTREAM_DATA_DIR
+	if dataDir != "" && memDanmakuStore != nil && memSyncStore != nil {
 		go func() {
 			ticker := time.NewTicker(60 * time.Second)
 			defer ticker.Stop()
 			for {
 				select {
 				case <-ticker.C:
-					_ = danmakuStore.SaveToFile(filepath.Join(dataDir, "danmakus.json"))
-					_ = syncStore.SaveToFile(filepath.Join(dataDir, "sync.json"))
+					_ = memDanmakuStore.SaveToFile(filepath.Join(dataDir, "danmakus.json"))
+					_ = memSyncStore.SaveToFile(filepath.Join(dataDir, "sync.json"))
 				case <-ctx.Done():
 					return
 				}
@@ -116,7 +209,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("[kirastream-api] v%s listening on %s (dataDir=%q)", serverVersion, addr, dataDir)
+		log.Printf("[kirastream-api] v%s listening on %s (pg=%v redis=%v)", serverVersion, addr, pgPool != nil, rdb != nil)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("[kirastream-api] server failed: %v", err)
 		}
@@ -125,9 +218,9 @@ func main() {
 	<-ctx.Done()
 	log.Printf("[kirastream-api] shutting down gracefully...")
 	danmakuHub.Close()
-	if dataDir != "" {
-		_ = danmakuStore.SaveToFile(filepath.Join(dataDir, "danmakus.json"))
-		_ = syncStore.SaveToFile(filepath.Join(dataDir, "sync.json"))
+	if dataDir != "" && memDanmakuStore != nil && memSyncStore != nil {
+		_ = memDanmakuStore.SaveToFile(filepath.Join(dataDir, "danmakus.json"))
+		_ = memSyncStore.SaveToFile(filepath.Join(dataDir, "sync.json"))
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

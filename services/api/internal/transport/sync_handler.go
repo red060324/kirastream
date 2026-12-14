@@ -7,8 +7,17 @@ import (
 	"strconv"
 
 	"github.com/red060324/kirastream/services/api/internal/domain"
-	"github.com/red060324/kirastream/services/api/internal/repository"
 )
+
+// SyncStore abstracts watch-progress and 16MB fingerprint persistence (Memory or PostgreSQL).
+type SyncStore interface {
+	GetProgress(profileID string, episodeID int64) (domain.WatchProgress, error)
+	UpsertProgress(in domain.UpsertProgressInput) (domain.WatchProgress, error)
+	ListHistory(profileID string, limit int) []domain.WatchProgress
+	PutFingerprint(fp domain.FileFingerprint) (domain.FileFingerprint, error)
+	GetFingerprint(rawHash string) (domain.FileFingerprint, error)
+	Counts() (progressCount, fingerprintCount int)
+}
 
 type WatchHistoryResponse struct {
 	ProfileID string                 `json:"profileId"`
@@ -22,10 +31,10 @@ type ProgressConflictResponse struct {
 }
 
 type SyncHandler struct {
-	store *repository.MemorySyncStore
+	store SyncStore
 }
 
-func NewSyncHandler(store *repository.MemorySyncStore) *SyncHandler {
+func NewSyncHandler(store SyncStore) *SyncHandler {
 	return &SyncHandler{store: store}
 }
 
