@@ -148,6 +148,7 @@ object ApiRuleExtractor {
         config: ApiSearchConfig,
         ruleName: String,
         baseUrl: String,
+        resolveAsUrl: Boolean = true,
     ): List<RuleSearchHit> {
         val doc = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() ?: return emptyList()
         val nodes = RestrictedJsonPath.read(doc, config.listPath)
@@ -162,7 +163,11 @@ object ApiRuleExtractor {
             } else {
                 rawSource
             }
-            val detailUrl = KazumiHtmlExtractor.resolveUrl(baseUrl, resolvedSource)
+            val detailUrl = if (!resolveAsUrl && config.sourceTemplate.isBlank()) {
+                resolvedSource
+            } else {
+                KazumiHtmlExtractor.resolveUrl(baseUrl, resolvedSource)
+            }
             if (detailUrl.isBlank()) null else RuleSearchHit(ruleName, title, detailUrl)
         }
     }

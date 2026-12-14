@@ -16,6 +16,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -23,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -42,6 +44,7 @@ import io.github.red060324.kirastream.data.local.DeviceSettingsStore
 import io.github.red060324.kirastream.data.rule.KazumiRuleCatalogParser
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
+import io.github.red060324.kirastream.data.rule.RecommendedKazumiRules
 import io.github.red060324.kirastream.data.rule.RuleCatalogItem
 import io.github.red060324.kirastream.data.rule.RuleInstallStatus
 import io.github.red060324.kirastream.ui.theme.KiraSurface
@@ -59,8 +62,13 @@ fun RuleManagerScreen(
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val installedRules by ruleStore.rulesFlow.collectAsStateWithLifecycle()
+    val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
 
-    var repoUrlInput by remember { mutableStateOf(settingsStore.getRuleRepoUrl()) }
+    var repoUrlInput by remember {
+        mutableStateOf(
+            settingsStore.getRuleRepoUrl().ifBlank { RecommendedKazumiRules.DEFAULT_REPO_URL },
+        )
+    }
     var filterQuery by remember { mutableStateOf("") }
     var catalogItems by remember { mutableStateOf<List<RuleCatalogItem>>(emptyList()) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
@@ -74,22 +82,30 @@ fun RuleManagerScreen(
         catalogItems.filter { KazumiRuleCatalogParser.computeStatus(it, installedRules) == RuleInstallStatus.UPDATE }
     }
 
-    fun loadCatalog(url: String, saveUrl: Boolean) {
+    val recommendedMissingItems = remember(catalogItems, installedRules) {
+        val recommendedNames = RecommendedKazumiRules.defaultSelectedNames(catalogItems)
+        catalogItems.filter {
+            it.name in recommendedNames &&
+                KazumiRuleCatalogParser.computeStatus(it, installedRules) == RuleInstallStatus.INSTALL
+        }
+    }
+
+    fun loadCatalog(url: String, mirror: Boolean, saveUrl: Boolean) {
         val validationErr = KazumiRuleCatalogParser.validateRepoUrl(url)
         if (validationErr != null) {
             statusMsg = validationErr
             return
         }
-        val indexUrl = KazumiRuleCatalogParser.resolveIndexUrl(url)
+        val indexUrl = KazumiRuleCatalogParser.resolveIndexUrl(url, useMirror = mirror)
         if (saveUrl) settingsStore.setRuleRepoUrl(url)
-        statusMsg = "正在拉取规则仓库目录..."
+        statusMsg = if (mirror) "正在通过镜像拉取规则仓库目录..." else "正在拉取规则仓库目录..."
         scope.launch {
             ruleEngine.fetchRawText(indexUrl)
                 .onSuccess { raw ->
                     val parsedIndex = KazumiRuleCatalogParser.parseIndex(raw)
                     if (parsedIndex.isNotEmpty()) {
-                        catalogItems = parsedIndex
-                        statusMsg = "已加载 ${parsedIndex.size} 条可选规则，按需点击「安装」即可"
+                        catalogItems = RecommendedKazumiRules.sortCatalogWithRecommendedFirst(parsedIndex)
+                        statusMsg = "已加载 ${parsedIndex.size} 条可选规则，推荐主力源已置顶"
                     } else {
                         val directCount = ruleStore.importFromRaw(raw)
                         statusMsg = if (directCount > 0) {
@@ -105,11 +121,11 @@ fun RuleManagerScreen(
         }
     }
 
-    // Auto-load persisted rule repository catalog on screen open (Kazumi-style)
+    // Auto-load rule repository catalog on screen open (Kazumi-style)
     LaunchedEffect(Unit) {
-        val saved = settingsStore.getRuleRepoUrl()
-        if (saved.isNotBlank() && KazumiRuleCatalogParser.validateRepoUrl(saved) == null) {
-            loadCatalog(saved, saveUrl = false)
+        val initialUrl = settingsStore.getRuleRepoUrl().ifBlank { RecommendedKazumiRules.DEFAULT_REPO_URL }
+        if (KazumiRuleCatalogParser.validateRepoUrl(initialUrl) == null) {
+            loadCatalog(initialUrl, mirror = settingsStore.isRuleRepoMirrorEnabled(), saveUrl = false)
         }
     }
 
@@ -133,7 +149,7 @@ fun RuleManagerScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // 1. Kazumi-style Remote Rule Repository Browser (index.json)
+            // 1. Kazumi-style Remote Rule Repository Browser (index.json + mirror toggle)
             Card(
                 colors = CardDefaults.cardColors(containerColor = KiraSurface),
                 modifier = Modifier.fillMaxWidth(),
@@ -148,13 +164,13 @@ fun RuleManagerScreen(
                     ) {
                         Icon(Icons.Default.Extension, contentDescription = null)
                         Text(
-                            text = "规则仓库浏览 (index.json)",
+                            text = "规则仓库商店 (index.json)",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
                     Text(
-                        text = "填入任意 Kazumi 格式规则仓库地址（支持目录 URL 或 index.json 直链），加载后可直接点选安装或更新。",
+                        text = "填入任意 Kazumi 格式规则仓库地址（默认指向 Predidit/KazumiRules），开启镜像后可加速国内拉取。",
                         style = MaterialTheme.typography.bodySmall,
                         color = KiraTextMuted,
                     )
@@ -165,18 +181,91 @@ fun RuleManagerScreen(
                         singleLine = true,
                         label = { Text("规则仓库 URL (https://.../index.json)") },
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { loadCatalog(repoUrlInput, saveUrl = true) }) {
-                            Text("加载仓库目录")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "规则仓库镜像加速",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "自动为 GitHub Raw 地址启用镜像代理",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = KiraTextMuted,
+                            )
                         }
-                        if (updatableItems.isNotEmpty()) {
+                        Switch(
+                            checked = settings.ruleRepoMirrorEnabled,
+                            onCheckedChange = { enabled ->
+                                settingsStore.setRuleRepoMirrorEnabled(enabled)
+                                loadCatalog(repoUrlInput, mirror = enabled, saveUrl = true)
+                            },
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = repoUrlInput.trim() == RecommendedKazumiRules.DEFAULT_REPO_URL,
+                            onClick = {
+                                repoUrlInput = RecommendedKazumiRules.DEFAULT_REPO_URL
+                                loadCatalog(
+                                    RecommendedKazumiRules.DEFAULT_REPO_URL,
+                                    mirror = settings.ruleRepoMirrorEnabled,
+                                    saveUrl = true,
+                                )
+                            },
+                            label = { Text("KazumiRules 官方仓库") },
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                loadCatalog(
+                                    repoUrlInput,
+                                    mirror = settings.ruleRepoMirrorEnabled,
+                                    saveUrl = true,
+                                )
+                            },
+                        ) {
+                            Text("加载目录")
+                        }
+                        if (recommendedMissingItems.isNotEmpty()) {
+                            Button(
+                                onClick = {
+                                    statusMsg = "正在下载并安装 ${recommendedMissingItems.size} 条推荐主力规则..."
+                                    scope.launch {
+                                        var okCount = 0
+                                        recommendedMissingItems.forEach { item ->
+                                            val fileUrl = KazumiRuleCatalogParser.resolveRuleFileUrl(
+                                                repoUrl = repoUrlInput,
+                                                ruleName = item.name,
+                                                useMirror = settings.ruleRepoMirrorEnabled,
+                                            )
+                                            ruleEngine.fetchRawText(fileUrl).onSuccess { raw ->
+                                                if (ruleStore.importFromRaw(raw) > 0) okCount++
+                                            }
+                                        }
+                                        statusMsg = "推荐安装完成：成功导入 $okCount / ${recommendedMissingItems.size} 条规则"
+                                    }
+                                },
+                            ) {
+                                Text("装推荐 (${recommendedMissingItems.size})")
+                            }
+                        } else if (updatableItems.isNotEmpty()) {
                             Button(
                                 onClick = {
                                     statusMsg = "正在批量更新 ${updatableItems.size} 条规则..."
                                     scope.launch {
                                         var okCount = 0
                                         updatableItems.forEach { item ->
-                                            val fileUrl = KazumiRuleCatalogParser.resolveRuleFileUrl(repoUrlInput, item.name)
+                                            val fileUrl = KazumiRuleCatalogParser.resolveRuleFileUrl(
+                                                repoUrl = repoUrlInput,
+                                                ruleName = item.name,
+                                                useMirror = settings.ruleRepoMirrorEnabled,
+                                            )
                                             ruleEngine.fetchRawText(fileUrl).onSuccess { raw ->
                                                 if (ruleStore.importFromRaw(raw) > 0) okCount++
                                             }
@@ -218,6 +307,7 @@ fun RuleManagerScreen(
                         HorizontalDivider()
                         filteredCatalog.take(40).forEach { item ->
                             val installStatus = KazumiRuleCatalogParser.computeStatus(item, installedRules)
+                            val meta = RecommendedKazumiRules.findMeta(item.name)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -232,11 +322,24 @@ fun RuleManagerScreen(
                                         fontWeight = FontWeight.Medium,
                                     )
                                     Text(
-                                        text = "v${item.version}" +
-                                            if (item.author.isNotBlank()) " · ${item.author}" else "",
+                                        text = buildString {
+                                            append("v${item.version}")
+                                            if (meta != null) {
+                                                append(" · ${meta.badge}")
+                                            } else if (item.author.isNotBlank()) {
+                                                append(" · ${item.author}")
+                                            }
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = KiraTextMuted,
+                                        color = if (meta != null) MaterialTheme.colorScheme.primary else KiraTextMuted,
                                     )
+                                    if (meta != null) {
+                                        Text(
+                                            text = meta.summary,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = KiraTextMuted,
+                                        )
+                                    }
                                 }
                                 when (installStatus) {
                                     RuleInstallStatus.INSTALLED -> {
@@ -248,8 +351,9 @@ fun RuleManagerScreen(
                                         Button(
                                             onClick = {
                                                 val fileUrl = KazumiRuleCatalogParser.resolveRuleFileUrl(
-                                                    repoUrlInput,
-                                                    item.name,
+                                                    repoUrl = repoUrlInput,
+                                                    ruleName = item.name,
+                                                    useMirror = settings.ruleRepoMirrorEnabled,
                                                 )
                                                 statusMsg = "正在下载规则「${item.name}」..."
                                                 scope.launch {

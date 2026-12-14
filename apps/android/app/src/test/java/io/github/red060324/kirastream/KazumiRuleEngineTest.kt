@@ -7,6 +7,8 @@ import io.github.red060324.kirastream.data.rule.KazumiHtmlExtractor
 import io.github.red060324.kirastream.data.rule.KazumiRule
 import io.github.red060324.kirastream.data.rule.KazumiRuleCatalogParser
 import io.github.red060324.kirastream.data.rule.KazumiRuleParser
+import io.github.red060324.kirastream.data.rule.RecommendedKazumiRules
+import io.github.red060324.kirastream.data.rule.RuleCatalogItem
 import io.github.red060324.kirastream.data.rule.RuleInstallStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -188,5 +190,55 @@ class KazumiRuleEngineTest {
         assertEquals(1, parsed.size)
         assertEquals("api", parsed[0].searchMode)
         assertEquals("api", parsed[0].chapterMode)
+    }
+
+    @Test
+    fun `Kazumi-aligned mirror proxy, recommended catalog sorting, and pure API source ID preservation work`() {
+        val rawRepo = RecommendedKazumiRules.DEFAULT_REPO_URL
+        assertNull(KazumiRuleCatalogParser.validateRepoUrl(rawRepo))
+
+        val mirroredIndex = KazumiRuleCatalogParser.resolveIndexUrl(rawRepo, useMirror = true)
+        assertEquals("${RecommendedKazumiRules.DEFAULT_MIRROR_PREFIX}$rawRepo", mirroredIndex)
+        assertEquals(rawRepo, KazumiRuleCatalogParser.resolveIndexUrl(mirroredIndex, useMirror = false))
+
+        val mirroredRule = KazumiRuleCatalogParser.resolveRuleFileUrl(rawRepo, "giriGiriLove", useMirror = true)
+        assertEquals(
+            "${RecommendedKazumiRules.DEFAULT_MIRROR_PREFIX}https://raw.githubusercontent.com/Predidit/KazumiRules/main/giriGiriLove.json",
+            mirroredRule,
+        )
+
+        // Custom non-GitHub repo stays untouched even when mirror toggle is on
+        val customRepo = "https://rules.example.org/main/index.json"
+        assertEquals(customRepo, KazumiRuleCatalogParser.resolveIndexUrl(customRepo, useMirror = true))
+
+        // Remote catalog sorting puts recommended rules first in curated priority order
+        val remoteCatalog = listOf(
+            RuleCatalogItem("zakoway", "1.2", true, "", 0L),
+            RuleCatalogItem("DM84", "1.5", true, "", 0L),
+            RuleCatalogItem("AGE", "1.6", true, "", 0L),
+            RuleCatalogItem("giriGiriLove", "2.7", true, "", 0L),
+            RuleCatalogItem("mgnacg", "1.2", true, "", 0L),
+        )
+        val sorted = RecommendedKazumiRules.sortCatalogWithRecommendedFirst(remoteCatalog)
+        assertEquals(listOf("giriGiriLove", "AGE", "DM84", "mgnacg", "zakoway"), sorted.map { it.name })
+        assertEquals(setOf("giriGiriLove", "AGE", "DM84"), RecommendedKazumiRules.defaultSelectedNames(sorted))
+
+        // Verify pure API rule (chapterMode == "api" with empty sourceTemplate) preserves raw vod_id
+        val pureApiSearchCfg = ApiSearchConfig(
+            listPath = "$.info.rows[*]",
+            namePath = "$.vod_name",
+            sourcePath = "$.vod_id",
+            sourceTemplate = "",
+        )
+        val searchJson = """{"info":{"rows":[{"vod_id":9981,"vod_name":"葬送的芙莉莲"}]}}"""
+        val hits = ApiRuleExtractor.parseSearch(
+            rawJson = searchJson,
+            config = pureApiSearchCfg,
+            ruleName = "PureApiSample",
+            baseUrl = "https://api.example.org",
+            resolveAsUrl = false,
+        )
+        assertEquals(1, hits.size)
+        assertEquals("9981", hits[0].detailUrl)
     }
 }

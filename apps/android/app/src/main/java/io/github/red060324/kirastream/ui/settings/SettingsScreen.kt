@@ -110,6 +110,24 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = KiraTextMuted,
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("规则仓库镜像加速", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "国内网络建议开启，自动代理拉取 GitHub Raw 规则索引",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = KiraTextMuted,
+                            )
+                        }
+                        Switch(
+                            checked = settings.ruleRepoMirrorEnabled,
+                            onCheckedChange = { settingsStore.setRuleRepoMirrorEnabled(it) },
+                        )
+                    }
                     Button(
                         onClick = onOpenRuleManager,
                         modifier = Modifier.fillMaxWidth(),

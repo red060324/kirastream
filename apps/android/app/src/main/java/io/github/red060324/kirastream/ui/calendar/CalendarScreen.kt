@@ -64,7 +64,7 @@ private val WEEKDAY_LABELS = listOf(
 fun CalendarScreen(
     viewModel: CalendarViewModel,
     installedRulesCount: Int,
-    onOpenRuleManager: () -> Unit,
+    onOpenOnboarding: () -> Unit,
     onAnimeClick: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -110,13 +110,15 @@ fun CalendarScreen(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "导入 Kazumi 格式规则仓库后即可在详情页选集观看",
+                            text = "一键导入 Kazumi 推荐规则后即可在详情页选集观看",
                             style = MaterialTheme.typography.labelSmall,
                             color = KiraTextMuted,
                         )
                     }
-                    Button(onClick = onOpenRuleManager) {
-                        Text("去配置")
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Button(onClick = onOpenOnboarding) {
+                            Text("一键配置")
+                        }
                     }
                 }
             }

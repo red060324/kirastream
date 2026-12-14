@@ -11,9 +11,11 @@ data class DeviceSettings(
     val profileId: String,
     val apiBaseUrl: String,
     val ruleRepoUrl: String,
+    val ruleRepoMirrorEnabled: Boolean,
     val defaultPlaybackSpeed: Float,
     val danmakuOpacity: Float,
     val adBlockerEnabled: Boolean,
+    val onboardingCompleted: Boolean,
 )
 
 /**
@@ -61,9 +63,11 @@ class DeviceSettingsStore(context: Context) {
         profileId = getProfileId(),
         apiBaseUrl = getApiBaseUrl(),
         ruleRepoUrl = getRuleRepoUrl(),
+        ruleRepoMirrorEnabled = isRuleRepoMirrorEnabled(),
         defaultPlaybackSpeed = getDefaultPlaybackSpeed(),
         danmakuOpacity = getDanmakuOpacity(),
         adBlockerEnabled = isAdBlockerEnabled(),
+        onboardingCompleted = isOnboardingCompleted(),
     )
 
     private fun emit() {
@@ -112,6 +116,13 @@ class DeviceSettingsStore(context: Context) {
         emit()
     }
 
+    fun isRuleRepoMirrorEnabled(): Boolean = prefs.getBoolean(KEY_RULE_REPO_MIRROR, true)
+
+    fun setRuleRepoMirrorEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_RULE_REPO_MIRROR, enabled).apply()
+        emit()
+    }
+
     fun getDefaultPlaybackSpeed(): Float =
         prefs.getFloat(KEY_PLAYBACK_SPEED, 1.0f).coerceIn(0.5f, 3.0f)
 
@@ -135,13 +146,22 @@ class DeviceSettingsStore(context: Context) {
         emit()
     }
 
+    fun isOnboardingCompleted(): Boolean = prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false)
+
+    fun setOnboardingCompleted(completed: Boolean) {
+        prefs.edit().putBoolean(KEY_ONBOARDING_COMPLETED, completed).apply()
+        emit()
+    }
+
     companion object {
         private const val PREFS_NAME = "kirastream_device_settings"
         private const val KEY_PROFILE_ID = "profile_id"
         private const val KEY_API_BASE_URL = "api_base_url"
         private const val KEY_RULE_REPO_URL = "rule_repo_url"
+        private const val KEY_RULE_REPO_MIRROR = "rule_repo_mirror_enabled"
         private const val KEY_PLAYBACK_SPEED = "playback_speed"
         private const val KEY_DANMAKU_OPACITY = "danmaku_opacity"
         private const val KEY_AD_BLOCKER = "ad_blocker_enabled"
+        private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
     }
 }

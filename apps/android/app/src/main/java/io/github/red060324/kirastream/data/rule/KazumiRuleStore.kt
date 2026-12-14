@@ -18,6 +18,10 @@ class KazumiRuleStore(private val context: Context) {
 
     fun importFromRaw(rawInput: String): Int {
         val incoming = KazumiRuleParser.parseMany(rawInput)
+        return importRules(incoming)
+    }
+
+    fun importRules(incoming: List<KazumiRule>): Int {
         if (incoming.isEmpty()) return 0
 
         val merged = LinkedHashMap<String, KazumiRule>()

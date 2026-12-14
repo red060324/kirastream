@@ -14,6 +14,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -35,6 +36,7 @@ import io.github.red060324.kirastream.ui.calendar.CalendarViewModel
 import io.github.red060324.kirastream.ui.detail.DetailScreen
 import io.github.red060324.kirastream.ui.detail.DetailViewModel
 import io.github.red060324.kirastream.ui.history.HistoryScreen
+import io.github.red060324.kirastream.ui.onboarding.RuleOnboardingScreen
 import io.github.red060324.kirastream.ui.player.PlayerScreen
 import io.github.red060324.kirastream.ui.rules.RuleManagerScreen
 import io.github.red060324.kirastream.ui.search.SearchScreen
@@ -61,6 +63,14 @@ fun KiraNavGraph(
     val currentRoute = backStackEntry?.destination?.route
     val installedRules by ruleStore.rulesFlow.collectAsStateWithLifecycle()
     val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
+
+    val startDestination = remember {
+        if (!settingsStore.isOnboardingCompleted() && ruleStore.getRules().isEmpty()) {
+            "onboarding"
+        } else {
+            "calendar"
+        }
+    }
 
     val showBottomBar = currentRoute == "calendar" ||
         currentRoute == "search" ||
@@ -123,15 +133,35 @@ fun KiraNavGraph(
     ) { innerPadding ->
         NavHost(
             navController = navController,
-            startDestination = "calendar",
+            startDestination = startDestination,
             modifier = Modifier.padding(innerPadding),
         ) {
+            composable("onboarding") {
+                RuleOnboardingScreen(
+                    settingsStore = settingsStore,
+                    ruleStore = ruleStore,
+                    ruleEngine = ruleEngine,
+                    onCompleted = {
+                        navController.navigate("calendar") {
+                            popUpTo("onboarding") { inclusive = true }
+                            launchSingleTop = true
+                        }
+                    },
+                    onOpenRuleManager = {
+                        navController.navigate("calendar") {
+                            popUpTo("onboarding") { inclusive = true }
+                            launchSingleTop = true
+                        }
+                        navController.navigate("rules") { launchSingleTop = true }
+                    },
+                )
+            }
             composable("calendar") {
                 val vm: CalendarViewModel = viewModel(factory = CalendarViewModel.factory(catalogRepository))
                 CalendarScreen(
                     viewModel = vm,
                     installedRulesCount = installedRules.size,
-                    onOpenRuleManager = { navController.navigate("rules") { launchSingleTop = true } },
+                    onOpenOnboarding = { navController.navigate("onboarding") { launchSingleTop = true } },
                     onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
                 )
             }

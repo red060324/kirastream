@@ -27,7 +27,13 @@ class KazumiRuleEngine(
                         vars = mapOf("keyword" to keyword.trim()),
                         rule = rule,
                     )
-                    ApiRuleExtractor.parseSearch(raw, rule.searchApiConfig, rule.name, rule.baseURL)
+                    ApiRuleExtractor.parseSearch(
+                        rawJson = raw,
+                        config = rule.searchApiConfig,
+                        ruleName = rule.name,
+                        baseUrl = rule.baseURL,
+                        resolveAsUrl = rule.chapterMode != "api",
+                    )
                 } else {
                     val encodedKw = URLEncoder.encode(keyword.trim(), StandardCharsets.UTF_8.name())
                     val reqBuilder = Request.Builder()

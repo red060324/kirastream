@@ -89,17 +89,18 @@ object KazumiRuleCatalogParser {
         return null
     }
 
-    fun resolveIndexUrl(repoUrl: String): String {
+    fun resolveIndexUrl(repoUrl: String, useMirror: Boolean = false): String {
         val trimmed = repoUrl.trim()
         if (trimmed.isEmpty()) return ""
-        return if (trimmed.endsWith(".json", ignoreCase = true)) {
+        val rawIndex = if (trimmed.endsWith(".json", ignoreCase = true)) {
             trimmed
         } else {
             "${trimmed.trimEnd('/')}/index.json"
         }
+        return applyMirror(rawIndex, useMirror)
     }
 
-    fun resolveRuleFileUrl(repoUrl: String, ruleName: String): String {
+    fun resolveRuleFileUrl(repoUrl: String, ruleName: String, useMirror: Boolean = false): String {
         val trimmed = repoUrl.trim()
         val baseDir = if (trimmed.endsWith(".json", ignoreCase = true)) {
             trimmed.substringBeforeLast('/')
@@ -108,7 +109,26 @@ object KazumiRuleCatalogParser {
         }
         val encodedName = URLEncoder.encode(ruleName.trim(), StandardCharsets.UTF_8.name())
             .replace("+", "%20")
-        return "$baseDir/$encodedName.json"
+        return applyMirror("$baseDir/$encodedName.json", useMirror)
+    }
+
+    /**
+     * Modeled after Kazumi's rule repository mirror switch: wraps GitHub raw URLs with
+     * the mirror proxy when enabled, or strips the default mirror prefix when disabled.
+     */
+    fun applyMirror(url: String, useMirror: Boolean): String {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return ""
+        val mirrorPrefix = RecommendedKazumiRules.DEFAULT_MIRROR_PREFIX
+        val stripped = if (trimmed.startsWith(mirrorPrefix, ignoreCase = true)) {
+            trimmed.substring(mirrorPrefix.length)
+        } else {
+            trimmed
+        }
+        if (!useMirror) return stripped
+        val isGitHubRaw = stripped.startsWith("https://raw.githubusercontent.com/", ignoreCase = true) ||
+            stripped.startsWith("http://raw.githubusercontent.com/", ignoreCase = true)
+        return if (isGitHubRaw) "$mirrorPrefix$stripped" else trimmed
     }
 
     fun computeStatus(item: RuleCatalogItem, installed: List<KazumiRule>): RuleInstallStatus {
