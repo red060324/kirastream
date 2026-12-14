@@ -39,6 +39,12 @@ class SyncRepositoryImpl(
         }.getOrNull()
     }
 
+    override suspend fun getHistory(profileId: String, limit: Int): List<WatchProgress> {
+        return runCatching {
+            api.getHistory(profileId = profileId, limit = limit).items.map { it.toDomain() }
+        }.getOrDefault(emptyList())
+    }
+
     private fun WatchProgressDto.toDomain() = WatchProgress(
         profileId = profileId,
         episodeId = episodeId,

@@ -69,6 +69,7 @@ fun DetailScreen(
     viewModel: DetailViewModel,
     ruleStore: KazumiRuleStore,
     ruleEngine: KazumiRuleEngine,
+    adBlockerEnabled: Boolean = true,
     onBack: () -> Unit,
     onPlayStream: (episodeId: Long, streamUrl: String, title: String, referer: String?, userAgent: String?) -> Unit,
     onNavigateToRuleManager: () -> Unit,
@@ -307,6 +308,7 @@ fun DetailScreen(
                                                             context = context,
                                                             episodePageUrl = ep.url,
                                                             rule = rule,
+                                                            adBlockerEnabled = adBlockerEnabled,
                                                         )
                                                         if (sniffed != null) {
                                                             sniffStatusMsg = null

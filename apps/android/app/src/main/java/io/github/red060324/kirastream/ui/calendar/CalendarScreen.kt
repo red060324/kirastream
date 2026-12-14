@@ -63,6 +63,8 @@ private val WEEKDAY_LABELS = listOf(
 @Composable
 fun CalendarScreen(
     viewModel: CalendarViewModel,
+    installedRulesCount: Int,
+    onOpenRuleManager: () -> Unit,
     onAnimeClick: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -81,13 +83,42 @@ fun CalendarScreen(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "Go 后端 Singleflight 实时同步 Bangumi",
+                    text = "阿里云 Go 后端 · Redis 多数据源实时同步",
                     style = MaterialTheme.typography.bodySmall,
                     color = KiraTextMuted,
                 )
             }
             IconButton(onClick = { viewModel.refresh() }) {
                 Icon(Icons.Default.Refresh, contentDescription = "刷新放送表")
+            }
+        }
+
+        if (installedRulesCount == 0) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "尚未配置播放规则",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "导入 Kazumi 格式规则仓库后即可在详情页选集观看",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = KiraTextMuted,
+                        )
+                    }
+                    Button(onClick = onOpenRuleManager) {
+                        Text("去配置")
+                    }
+                }
             }
         }
 
