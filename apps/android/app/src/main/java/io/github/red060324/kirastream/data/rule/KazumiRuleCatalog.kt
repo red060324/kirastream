@@ -112,23 +112,64 @@ object KazumiRuleCatalogParser {
         return applyMirror("$baseDir/$encodedName.json", useMirror)
     }
 
-    /**
-     * Modeled after Kazumi's rule repository mirror switch: wraps GitHub raw URLs with
-     * the mirror proxy when enabled, or strips the default mirror prefix when disabled.
-     */
-    fun applyMirror(url: String, useMirror: Boolean): String {
-        val trimmed = url.trim()
-        if (trimmed.isEmpty()) return ""
-        val mirrorPrefix = RecommendedKazumiRules.DEFAULT_MIRROR_PREFIX
-        val stripped = if (trimmed.startsWith(mirrorPrefix, ignoreCase = true)) {
-            trimmed.substring(mirrorPrefix.length)
-        } else {
+    val MIRROR_PREFIXES: List<String> = listOf(
+        "https://gh-proxy.org/",
+        "https://ghfast.top/",
+    )
+
+    fun resolveIndexCandidateUrls(repoUrl: String, useMirror: Boolean = false): List<String> {
+        val trimmed = repoUrl.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val rawIndex = if (trimmed.endsWith(".json", ignoreCase = true)) {
             trimmed
+        } else {
+            "${trimmed.trimEnd('/')}/index.json"
         }
-        if (!useMirror) return stripped
+        return buildCandidateUrls(rawIndex, useMirror)
+    }
+
+    fun resolveRuleFileCandidateUrls(
+        repoUrl: String,
+        ruleName: String,
+        useMirror: Boolean = false,
+    ): List<String> {
+        val trimmed = repoUrl.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val baseDir = if (trimmed.endsWith(".json", ignoreCase = true)) {
+            trimmed.substringBeforeLast('/')
+        } else {
+            trimmed.trimEnd('/')
+        }
+        val encodedName = URLEncoder.encode(ruleName.trim(), StandardCharsets.UTF_8.name())
+            .replace("+", "%20")
+        return buildCandidateUrls("$baseDir/$encodedName.json", useMirror)
+    }
+
+    /**
+     * Modeled after Kazumi's RulesMirror failover: builds an ordered list of candidate URLs
+     * (`gh-proxy.org` -> `ghfast.top` -> direct) for GitHub raw links when mirror acceleration
+     * is enabled, so a single down mirror never blocks rule downloads.
+     */
+    fun buildCandidateUrls(url: String, useMirror: Boolean): List<String> {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        var stripped = trimmed
+        for (prefix in MIRROR_PREFIXES) {
+            if (stripped.startsWith(prefix, ignoreCase = true)) {
+                stripped = stripped.substring(prefix.length)
+                break
+            }
+        }
         val isGitHubRaw = stripped.startsWith("https://raw.githubusercontent.com/", ignoreCase = true) ||
             stripped.startsWith("http://raw.githubusercontent.com/", ignoreCase = true)
-        return if (isGitHubRaw) "$mirrorPrefix$stripped" else trimmed
+        if (!useMirror || !isGitHubRaw) {
+            return listOf(stripped)
+        }
+        return (MIRROR_PREFIXES.map { "$it$stripped" } + stripped).distinct()
+    }
+
+    fun applyMirror(url: String, useMirror: Boolean): String {
+        return buildCandidateUrls(url, useMirror).firstOrNull().orEmpty()
     }
 
     fun computeStatus(item: RuleCatalogItem, installed: List<KazumiRule>): RuleInstallStatus {

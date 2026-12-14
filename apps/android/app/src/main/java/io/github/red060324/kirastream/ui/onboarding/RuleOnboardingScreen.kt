@@ -88,12 +88,12 @@ fun RuleOnboardingScreen(
     var installStatus by remember { mutableStateOf<String?>(null) }
 
     fun fetchRemoteCatalog(targetRepo: String, mirror: Boolean) {
-        val indexUrl = KazumiRuleCatalogParser.resolveIndexUrl(targetRepo, useMirror = mirror)
+        val indexCandidates = KazumiRuleCatalogParser.resolveIndexCandidateUrls(targetRepo, useMirror = mirror)
         isLoadingCatalog = true
         catalogError = null
         installStatus = null
         scope.launch {
-            ruleEngine.fetchRawText(indexUrl)
+            ruleEngine.fetchRawTextWithFallback(indexCandidates)
                 .onSuccess { raw ->
                     val parsed = KazumiRuleCatalogParser.parseIndex(raw)
                     if (parsed.isEmpty()) {
@@ -456,12 +456,12 @@ fun RuleOnboardingScreen(
                             var okCount = 0
                             targets.forEachIndexed { idx, item ->
                                 installStatus = "正在下载并安装 (${idx + 1}/${targets.size})：${item.name}..."
-                                val fileUrl = KazumiRuleCatalogParser.resolveRuleFileUrl(
+                                val fileCandidates = KazumiRuleCatalogParser.resolveRuleFileCandidateUrls(
                                     repoUrl = repoUrlInput,
                                     ruleName = item.name,
                                     useMirror = useMirror,
                                 )
-                                ruleEngine.fetchRawText(fileUrl).onSuccess { raw ->
+                                ruleEngine.fetchRawTextWithFallback(fileCandidates).onSuccess { raw ->
                                     if (ruleStore.importFromRaw(raw) > 0) okCount++
                                 }
                             }
