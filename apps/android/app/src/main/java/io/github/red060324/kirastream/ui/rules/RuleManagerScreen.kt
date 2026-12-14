@@ -26,6 +26,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,6 +68,49 @@ fun RuleManagerScreen(
     val filteredCatalog = remember(catalogItems, filterQuery) {
         val q = filterQuery.trim().lowercase()
         if (q.isEmpty()) catalogItems else catalogItems.filter { it.name.lowercase().contains(q) }
+    }
+
+    val updatableItems = remember(catalogItems, installedRules) {
+        catalogItems.filter { KazumiRuleCatalogParser.computeStatus(it, installedRules) == RuleInstallStatus.UPDATE }
+    }
+
+    fun loadCatalog(url: String, saveUrl: Boolean) {
+        val validationErr = KazumiRuleCatalogParser.validateRepoUrl(url)
+        if (validationErr != null) {
+            statusMsg = validationErr
+            return
+        }
+        val indexUrl = KazumiRuleCatalogParser.resolveIndexUrl(url)
+        if (saveUrl) settingsStore.setRuleRepoUrl(url)
+        statusMsg = "正在拉取规则仓库目录..."
+        scope.launch {
+            ruleEngine.fetchRawText(indexUrl)
+                .onSuccess { raw ->
+                    val parsedIndex = KazumiRuleCatalogParser.parseIndex(raw)
+                    if (parsedIndex.isNotEmpty()) {
+                        catalogItems = parsedIndex
+                        statusMsg = "已加载 ${parsedIndex.size} 条可选规则，按需点击「安装」即可"
+                    } else {
+                        val directCount = ruleStore.importFromRaw(raw)
+                        statusMsg = if (directCount > 0) {
+                            "检测到完整规则 JSON，已直接导入 $directCount 条规则"
+                        } else {
+                            "未识别到有效的 index.json 目录或 Kazumi 规则"
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    statusMsg = "拉取失败：${err.message}"
+                }
+        }
+    }
+
+    // Auto-load persisted rule repository catalog on screen open (Kazumi-style)
+    LaunchedEffect(Unit) {
+        val saved = settingsStore.getRuleRepoUrl()
+        if (saved.isNotBlank() && KazumiRuleCatalogParser.validateRepoUrl(saved) == null) {
+            loadCatalog(saved, saveUrl = false)
+        }
     }
 
     Scaffold(
@@ -122,38 +166,27 @@ fun RuleManagerScreen(
                         label = { Text("规则仓库 URL (https://.../index.json)") },
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = {
-                                val indexUrl = KazumiRuleCatalogParser.resolveIndexUrl(repoUrlInput)
-                                if (!indexUrl.startsWith("http://") && !indexUrl.startsWith("https://")) {
-                                    statusMsg = "请输入合法的 http:// 或 https:// 规则仓库地址"
-                                    return@Button
-                                }
-                                settingsStore.setRuleRepoUrl(repoUrlInput)
-                                statusMsg = "正在拉取规则仓库目录..."
-                                scope.launch {
-                                    ruleEngine.fetchRawText(indexUrl)
-                                        .onSuccess { raw ->
-                                            val parsedIndex = KazumiRuleCatalogParser.parseIndex(raw)
-                                            if (parsedIndex.isNotEmpty()) {
-                                                catalogItems = parsedIndex
-                                                statusMsg = "已加载 ${parsedIndex.size} 条可选规则，按需点击「安装」即可"
-                                            } else {
-                                                val directCount = ruleStore.importFromRaw(raw)
-                                                statusMsg = if (directCount > 0) {
-                                                    "检测到完整规则 JSON，已直接导入 $directCount 条规则"
-                                                } else {
-                                                    "未识别到有效的 index.json 目录或 Kazumi 规则"
-                                                }
+                        Button(onClick = { loadCatalog(repoUrlInput, saveUrl = true) }) {
+                            Text("加载仓库目录")
+                        }
+                        if (updatableItems.isNotEmpty()) {
+                            Button(
+                                onClick = {
+                                    statusMsg = "正在批量更新 ${updatableItems.size} 条规则..."
+                                    scope.launch {
+                                        var okCount = 0
+                                        updatableItems.forEach { item ->
+                                            val fileUrl = KazumiRuleCatalogParser.resolveRuleFileUrl(repoUrlInput, item.name)
+                                            ruleEngine.fetchRawText(fileUrl).onSuccess { raw ->
+                                                if (ruleStore.importFromRaw(raw) > 0) okCount++
                                             }
                                         }
-                                        .onFailure { err ->
-                                            statusMsg = "拉取失败：${err.message}"
-                                        }
-                                }
-                            },
-                        ) {
-                            Text("加载仓库目录")
+                                        statusMsg = "批量更新完成：成功更新 $okCount / ${updatableItems.size} 条规则"
+                                    }
+                                },
+                            ) {
+                                Text("全部更新 (${updatableItems.size})")
+                            }
                         }
                         OutlinedButton(
                             onClick = {

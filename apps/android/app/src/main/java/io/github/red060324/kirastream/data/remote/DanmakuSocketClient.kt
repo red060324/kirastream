@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -32,6 +33,9 @@ class DanmakuSocketClient(
     private val _incoming = MutableSharedFlow<DanmakuItem>(extraBufferCapacity = 64)
     val incoming: SharedFlow<DanmakuItem> = _incoming.asSharedFlow()
 
+    private val _syncEvents = MutableSharedFlow<WsSyncControlDto>(extraBufferCapacity = 32)
+    val syncEvents: SharedFlow<WsSyncControlDto> = _syncEvents.asSharedFlow()
+
     private val _onlineCount = MutableStateFlow(1)
     val onlineCount: StateFlow<Int> = _onlineCount.asStateFlow()
 
@@ -55,6 +59,7 @@ class DanmakuSocketClient(
                     when (frame.type) {
                         "danmaku" -> frame.payload?.toDomain()?.let { _incoming.tryEmit(it) }
                         "room_stats" -> frame.onlineCount?.let { _onlineCount.value = it }
+                        "sync_state" -> frame.sync?.let { _syncEvents.tryEmit(it) }
                     }
                 }
 
@@ -63,6 +68,20 @@ class DanmakuSocketClient(
                 }
             },
         )
+    }
+
+    fun sendSyncControl(action: String, positionMs: Long, sender: String) {
+        val frame = WsDanmakuFrameDto(
+            type = "sync_state",
+            sync = WsSyncControlDto(
+                action = action,
+                positionMs = positionMs.coerceAtLeast(0L),
+                sender = sender,
+            ),
+        )
+        runCatching {
+            webSocket?.send(json.encodeToString(frame))
+        }
     }
 
     fun close() {

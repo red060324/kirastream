@@ -2,6 +2,7 @@ package io.github.red060324.kirastream.data.rule
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -20,25 +21,34 @@ class KazumiRuleEngine(
     suspend fun search(rule: KazumiRule, keyword: String): Result<List<RuleSearchHit>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val encodedKw = URLEncoder.encode(keyword.trim(), StandardCharsets.UTF_8.name())
-                val reqBuilder = Request.Builder()
-                    .header("User-Agent", rule.userAgent.ifBlank { DEFAULT_BROWSER_UA })
-                    .header("Referer", rule.referer.ifBlank { "${rule.baseURL}/" })
-
-                if (rule.usePost && rule.searchURL.contains("?")) {
-                    val endpoint = rule.searchURL.substringBefore("?")
-                    val formBody = rule.searchURL.substringAfter("?").replace("@keyword", encodedKw)
-                    reqBuilder.url(endpoint)
-                        .post(formBody.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+                if (rule.searchMode == "api" && rule.searchApiConfig != null) {
+                    val raw = executeApiRequest(
+                        reqCfg = rule.searchApiConfig.request,
+                        vars = mapOf("keyword" to keyword.trim()),
+                        rule = rule,
+                    )
+                    ApiRuleExtractor.parseSearch(raw, rule.searchApiConfig, rule.name, rule.baseURL)
                 } else {
-                    val targetUrl = rule.searchURL.replace("@keyword", encodedKw)
-                    reqBuilder.url(targetUrl).get()
-                }
+                    val encodedKw = URLEncoder.encode(keyword.trim(), StandardCharsets.UTF_8.name())
+                    val reqBuilder = Request.Builder()
+                        .header("User-Agent", rule.userAgent.ifBlank { DEFAULT_BROWSER_UA })
+                        .header("Referer", rule.referer.ifBlank { "${rule.baseURL}/" })
 
-                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    val html = resp.body?.string().orEmpty()
-                    KazumiHtmlExtractor.parseSearchResults(html, rule)
+                    if (rule.usePost && rule.searchURL.contains("?")) {
+                        val endpoint = rule.searchURL.substringBefore("?")
+                        val formBody = rule.searchURL.substringAfter("?").replace("@keyword", encodedKw)
+                        reqBuilder.url(endpoint)
+                            .post(formBody.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+                    } else {
+                        val targetUrl = rule.searchURL.replace("@keyword", encodedKw)
+                        reqBuilder.url(targetUrl).get()
+                    }
+
+                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                        val html = resp.body?.string().orEmpty()
+                        KazumiHtmlExtractor.parseSearchResults(html, rule)
+                    }
                 }
             }
         }
@@ -46,20 +56,66 @@ class KazumiRuleEngine(
     suspend fun fetchChapterRoads(rule: KazumiRule, detailUrl: String): Result<List<RuleChapterRoad>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val req = Request.Builder()
-                    .url(detailUrl)
-                    .header("User-Agent", rule.userAgent.ifBlank { DEFAULT_BROWSER_UA })
-                    .header("Referer", rule.referer.ifBlank { "${rule.baseURL}/" })
-                    .get()
-                    .build()
+                if (rule.chapterMode == "api" && rule.chapterApiConfig != null) {
+                    val raw = executeApiRequest(
+                        reqCfg = rule.chapterApiConfig.request,
+                        vars = mapOf("source" to detailUrl, "url" to detailUrl),
+                        rule = rule,
+                    )
+                    ApiRuleExtractor.parseChapters(raw, rule.chapterApiConfig, rule.baseURL)
+                } else {
+                    val req = Request.Builder()
+                        .url(detailUrl)
+                        .header("User-Agent", rule.userAgent.ifBlank { DEFAULT_BROWSER_UA })
+                        .header("Referer", rule.referer.ifBlank { "${rule.baseURL}/" })
+                        .get()
+                        .build()
 
-                httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    val html = resp.body?.string().orEmpty()
-                    KazumiHtmlExtractor.parseChapterRoads(html, rule)
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                        val html = resp.body?.string().orEmpty()
+                        KazumiHtmlExtractor.parseChapterRoads(html, rule)
+                    }
                 }
             }
         }
+
+    private fun executeApiRequest(
+        reqCfg: ApiRequestConfig,
+        vars: Map<String, String>,
+        rule: KazumiRule,
+    ): String {
+        val renderedUrl = ApiRuleExtractor.renderTemplate(reqCfg.url, vars, urlEncode = true)
+        val httpUrlBuilder = (renderedUrl.toHttpUrlOrNull() ?: error("无效 API URL: $renderedUrl")).newBuilder()
+        reqCfg.query.forEach { (k, v) ->
+            httpUrlBuilder.addQueryParameter(k, ApiRuleExtractor.renderTemplate(v, vars, urlEncode = false))
+        }
+
+        val reqBuilder = Request.Builder()
+            .url(httpUrlBuilder.build())
+            .header("User-Agent", rule.userAgent.ifBlank { DEFAULT_BROWSER_UA })
+            .header("Referer", rule.referer.ifBlank { "${rule.baseURL}/" })
+        reqCfg.headers.forEach { (k, v) ->
+            reqBuilder.header(k, ApiRuleExtractor.renderTemplate(v, vars, urlEncode = false))
+        }
+
+        if (reqCfg.method.equals("POST", ignoreCase = true)) {
+            val renderedBody = ApiRuleExtractor.renderTemplate(reqCfg.body, vars, urlEncode = false)
+            val mediaType = if (reqCfg.bodyType == "json") {
+                "application/json; charset=utf-8".toMediaType()
+            } else {
+                "application/x-www-form-urlencoded".toMediaType()
+            }
+            reqBuilder.post(renderedBody.toRequestBody(mediaType))
+        } else {
+            reqBuilder.get()
+        }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) error("API HTTP ${resp.code}")
+            return resp.body?.string().orEmpty()
+        }
+    }
 
     suspend fun fetchRawText(url: String): Result<String> =
         withContext(Dispatchers.IO) {

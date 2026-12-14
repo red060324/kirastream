@@ -18,15 +18,23 @@ const (
 	wsClientSendBuf  = 64
 )
 
+type SyncControlPayload struct {
+	Action     string `json:"action"`     // "play" | "pause" | "seek"
+	PositionMs int64  `json:"positionMs"`
+	Sender     string `json:"sender"`
+}
+
 type wsOutboundFrame struct {
 	Type        string              `json:"type"`
 	Payload     *domain.DanmakuItem `json:"payload,omitempty"`
 	OnlineCount *int                `json:"onlineCount,omitempty"`
+	Sync        *SyncControlPayload `json:"sync,omitempty"`
 }
 
 type wsInboundFrame struct {
 	Type    string                   `json:"type"`
 	Payload *domain.SendDanmakuInput `json:"payload,omitempty"`
+	Sync    *SyncControlPayload      `json:"sync,omitempty"`
 }
 
 type wsClient struct {
@@ -127,7 +135,28 @@ func (h *DanmakuHub) broadcastRoomStats(episodeID int64, onlineCount int) {
 	h.broadcastRaw(episodeID, raw)
 }
 
+func (h *DanmakuHub) BroadcastSync(episodeID int64, ctrl SyncControlPayload, exclude *wsClient) {
+	if ctrl.Action != "play" && ctrl.Action != "pause" && ctrl.Action != "seek" {
+		return
+	}
+	if ctrl.PositionMs < 0 {
+		ctrl.PositionMs = 0
+	}
+	raw, err := json.Marshal(wsOutboundFrame{
+		Type: "sync_state",
+		Sync: &ctrl,
+	})
+	if err != nil {
+		return
+	}
+	h.broadcastRawExcept(episodeID, raw, exclude)
+}
+
 func (h *DanmakuHub) broadcastRaw(episodeID int64, raw []byte) {
+	h.broadcastRawExcept(episodeID, raw, nil)
+}
+
+func (h *DanmakuHub) broadcastRawExcept(episodeID int64, raw []byte, exclude *wsClient) {
 	var slow []*wsClient
 
 	// Non-blocking fan-out strictly under RLock guarantees mutual exclusion
@@ -135,6 +164,9 @@ func (h *DanmakuHub) broadcastRaw(episodeID int64, raw []byte) {
 	h.mu.RLock()
 	room := h.rooms[episodeID]
 	for c := range room {
+		if exclude != nil && c == exclude {
+			continue
+		}
 		select {
 		case c.send <- raw:
 		default:
@@ -219,10 +251,17 @@ func (h *DanmakuHub) readPump(client *wsClient, onSend func(domain.SendDanmakuIn
 		if err := json.Unmarshal(data, &frame); err != nil {
 			continue
 		}
-		if frame.Type == "send_danmaku" && frame.Payload != nil && onSend != nil {
-			input := *frame.Payload
-			input.EpisodeID = client.episodeID
-			onSend(input)
+		switch frame.Type {
+		case "send_danmaku":
+			if frame.Payload != nil && onSend != nil {
+				input := *frame.Payload
+				input.EpisodeID = client.episodeID
+				onSend(input)
+			}
+		case "sync_state":
+			if frame.Sync != nil {
+				h.BroadcastSync(client.episodeID, *frame.Sync, client)
+			}
 		}
 	}
 }
