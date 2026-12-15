@@ -11,7 +11,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 import io.github.red060324.kirastream.domain.model.DanmakuHeatmap
-import io.github.red060324.kirastream.ui.theme.KiraIndigo
+import androidx.compose.material3.MaterialTheme
 
 @Composable
 fun DanmakuHeatmapBar(
@@ -20,6 +20,7 @@ fun DanmakuHeatmapBar(
 ) {
     val buckets = heatmap?.buckets.orEmpty()
     val maxCount = (heatmap?.maxCount ?: 0).coerceAtLeast(1)
+    val accentColor = MaterialTheme.colorScheme.primary
 
     Canvas(
         modifier = modifier
@@ -52,12 +53,12 @@ fun DanmakuHeatmapBar(
         drawPath(
             path = fillPath,
             brush = Brush.verticalGradient(
-                colors = listOf(KiraIndigo.copy(alpha = 0.45f), Color.Transparent),
+                colors = listOf(accentColor.copy(alpha = 0.45f), Color.Transparent),
             ),
         )
         drawPath(
             path = linePath,
-            color = KiraIndigo,
+            color = accentColor,
             style = Stroke(width = 2.5f),
         )
     }

@@ -19,7 +19,11 @@ data class DeviceSettings(
     val danmakuAreaFraction: Float,
     val spoilerShieldEnabled: Boolean,
     val adBlockerEnabled: Boolean,
+    val themeMode: String, // "system" | "light" | "dark"
+    val themeSeed: String, // "sky" | "sakura" | "matcha" | "violet" | "teal" | "crimson" | "amber"
+    val useDynamicColor: Boolean,
     val pureBlackDarkTheme: Boolean,
+    val timelineSortMode: String, // "popularity" | "rating" | "air_date"
     val onboardingCompleted: Boolean,
 )
 
@@ -76,7 +80,11 @@ class DeviceSettingsStore(context: Context) {
         danmakuAreaFraction = getDanmakuAreaFraction(),
         spoilerShieldEnabled = isSpoilerShieldEnabled(),
         adBlockerEnabled = isAdBlockerEnabled(),
+        themeMode = getThemeMode(),
+        themeSeed = getThemeSeed(),
+        useDynamicColor = isDynamicColorEnabled(),
         pureBlackDarkTheme = isPureBlackDarkTheme(),
+        timelineSortMode = getTimelineSortMode(),
         onboardingCompleted = isOnboardingCompleted(),
     )
 
@@ -185,10 +193,41 @@ class DeviceSettingsStore(context: Context) {
         emit()
     }
 
+    fun getThemeMode(): String = prefs.getString(KEY_THEME_MODE, "system").orEmpty().ifBlank { "system" }
+
+    fun setThemeMode(mode: String) {
+        val safe = if (mode in setOf("system", "light", "dark")) mode else "system"
+        prefs.edit().putString(KEY_THEME_MODE, safe).apply()
+        emit()
+    }
+
+    fun getThemeSeed(): String = prefs.getString(KEY_THEME_SEED, "sky").orEmpty().ifBlank { "sky" }
+
+    fun setThemeSeed(seed: String) {
+        prefs.edit().putString(KEY_THEME_SEED, seed.trim().ifBlank { "sky" }).apply()
+        emit()
+    }
+
+    fun isDynamicColorEnabled(): Boolean = prefs.getBoolean(KEY_DYNAMIC_COLOR, false)
+
+    fun setDynamicColorEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DYNAMIC_COLOR, enabled).apply()
+        emit()
+    }
+
     fun isPureBlackDarkTheme(): Boolean = prefs.getBoolean(KEY_PURE_BLACK, false)
 
     fun setPureBlackDarkTheme(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_PURE_BLACK, enabled).apply()
+        emit()
+    }
+
+    fun getTimelineSortMode(): String =
+        prefs.getString(KEY_TIMELINE_SORT_MODE, "popularity").orEmpty().ifBlank { "popularity" }
+
+    fun setTimelineSortMode(mode: String) {
+        val safe = if (mode in setOf("popularity", "rating", "air_date")) mode else "popularity"
+        prefs.edit().putString(KEY_TIMELINE_SORT_MODE, safe).apply()
         emit()
     }
 
@@ -212,7 +251,11 @@ class DeviceSettingsStore(context: Context) {
         private const val KEY_DANMAKU_AREA = "danmaku_area_fraction"
         private const val KEY_SPOILER_SHIELD = "spoiler_shield_enabled"
         private const val KEY_AD_BLOCKER = "ad_blocker_enabled"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_THEME_SEED = "theme_seed"
+        private const val KEY_DYNAMIC_COLOR = "use_dynamic_color"
         private const val KEY_PURE_BLACK = "pure_black_dark_theme"
+        private const val KEY_TIMELINE_SORT_MODE = "timeline_sort_mode"
         private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
     }
 }

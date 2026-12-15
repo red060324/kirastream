@@ -24,7 +24,12 @@ class MainActivity : ComponentActivity() {
             val appContainer by app.containerFlow.collectAsStateWithLifecycle()
             val settings by app.settingsStore.settingsFlow.collectAsStateWithLifecycle()
             val pendingRoomCode by pendingWatchRoomFlow.collectAsStateWithLifecycle()
-            KiraStreamTheme(pureBlack = settings.pureBlackDarkTheme) {
+            KiraStreamTheme(
+                themeMode = settings.themeMode,
+                themeSeed = settings.themeSeed,
+                dynamicColor = settings.useDynamicColor,
+                pureBlack = settings.pureBlackDarkTheme,
+            ) {
                 KiraNavGraph(
                     apiBaseUrl = appContainer.apiBaseUrl,
                     catalogRepository = appContainer.catalogRepository,

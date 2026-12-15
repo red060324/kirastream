@@ -1,6 +1,5 @@
 package io.github.red060324.kirastream.ui.calendar
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -8,56 +7,60 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Groups
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil3.compose.AsyncImage
-import io.github.red060324.kirastream.data.local.LocalWatchRecord
 import io.github.red060324.kirastream.domain.model.AnimeSummary
 import io.github.red060324.kirastream.ui.designsystem.KiraAnimeGridCard
 import io.github.red060324.kirastream.ui.designsystem.KiraStateView
+import kotlinx.coroutines.launch
 import java.time.LocalDate
 
 private val WEEKDAY_LABELS = listOf(
@@ -83,12 +86,10 @@ fun extractRoomCodeFromInput(raw: String): String {
     return (g1.ifEmpty { g2 }).uppercase()
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CalendarScreen(
     viewModel: CalendarViewModel,
-    installedRulesCount: Int,
-    recentHistory: List<LocalWatchRecord> = emptyList(),
-    onOpenOnboarding: () -> Unit,
     onJoinWatchParty: (String) -> Unit,
     joinRoomError: String? = null,
     onDismissJoinRoomError: () -> Unit = {},
@@ -97,8 +98,25 @@ fun CalendarScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val todayWeekday = remember { LocalDate.now().dayOfWeek.value }
+    val currentSeason = remember { SeasonSelection.current() }
     var showJoinDialog by remember { mutableStateOf(false) }
+    var showSeasonSheet by remember { mutableStateOf(false) }
     var roomInput by remember { mutableStateOf("") }
+
+    val pagerState = rememberPagerState(
+        initialPage = (state.selectedWeekday - 1).coerceIn(0, 6),
+        pageCount = { 7 },
+    )
+    val weekRowState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(pagerState.currentPage) {
+        val targetWeekday = pagerState.currentPage + 1
+        if (state.selectedWeekday != targetWeekday) {
+            viewModel.selectWeekday(targetWeekday)
+        }
+        weekRowState.animateScrollToItem(pagerState.currentPage)
+    }
 
     if (showJoinDialog) {
         AlertDialog(
@@ -152,7 +170,20 @@ fun CalendarScreen(
         )
     }
 
+    if (showSeasonSheet) {
+        SeasonPickerBottomSheet(
+            selected = state.selectedSeason,
+            current = currentSeason,
+            onSelect = { chosen ->
+                showSeasonSheet = false
+                viewModel.selectSeason(chosen)
+            },
+            onDismiss = { showSeasonSheet = false },
+        )
+    }
+
     Column(modifier = modifier.fillMaxSize()) {
+        // Header: Season selector pill + Watch Party + Refresh
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -160,11 +191,40 @@ fun CalendarScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "新番放送",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { showSeasonSheet = true }
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = state.selectedSeason.displayTitle,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowDown,
+                    contentDescription = "切换放送季度",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (!state.isCurrentSeason) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.clickable { viewModel.resetToCurrentSeason() },
+                    ) {
+                        Text(
+                            text = "回本季",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 FilledTonalButton(
                     onClick = { showJoinDialog = true },
@@ -175,21 +235,59 @@ fun CalendarScreen(
                     Text("一起看", style = MaterialTheme.typography.labelMedium)
                 }
                 IconButton(onClick = { viewModel.refresh() }) {
-                    Icon(Icons.Default.Refresh, contentDescription = "刷新放送表")
+                    Icon(Icons.Default.Refresh, contentDescription = "刷新时间表")
                 }
             }
         }
 
-        LazyRow(
+        // Direct 1-tap inline Sort Bar (no buried options sheet!)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.SwapVert,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "排序",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            TimelineSortMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = state.sortMode == mode,
+                    onClick = { viewModel.selectSortMode(mode) },
+                    label = { Text(mode.label, style = MaterialTheme.typography.labelMedium) },
+                )
+            }
+        }
+
+        // Weekday selector synced with HorizontalPager
+        LazyRow(
+            state = weekRowState,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
         ) {
             items(WEEKDAY_LABELS) { (dayId, label) ->
-                val text = if (dayId == todayWeekday) "$label · 今日" else label
+                val count = state.days.firstOrNull { it.weekday == dayId }?.items?.size ?: 0
+                val dayText = buildString {
+                    append(label)
+                    if (state.isCurrentSeason && dayId == todayWeekday) append(" · 今日")
+                    if (count > 0) append(" ($count)")
+                }
                 FilterChip(
                     selected = state.selectedWeekday == dayId,
-                    onClick = { viewModel.selectWeekday(dayId) },
-                    label = { Text(text) },
+                    onClick = {
+                        viewModel.selectWeekday(dayId)
+                        scope.launch { pagerState.animateScrollToPage(dayId - 1) }
+                    },
+                    label = { Text(dayText) },
                 )
             }
         }
@@ -204,7 +302,7 @@ fun CalendarScreen(
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     KiraStateView(
                         icon = Icons.Rounded.CloudOff,
-                        title = "放送表加载失败",
+                        title = "时间表加载失败",
                         subtitle = state.errorMessage ?: "请检查网络连接后重试",
                         actionLabel = "重新加载",
                         onAction = { viewModel.refresh() },
@@ -212,63 +310,38 @@ fun CalendarScreen(
                 }
             }
             else -> {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    if (installedRulesCount == 0) {
-                        item(span = { GridItemSpan(3) }) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "尚未配置番剧来源规则",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        )
-                                        Text(
-                                            text = "一键安装推荐规则后即可在详情页多源选集观看",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Button(onClick = onOpenOnboarding) {
-                                        Text("去安装")
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (recentHistory.isNotEmpty()) {
-                        item(span = { GridItemSpan(3) }) {
-                            ContinueWatchingStrip(
-                                items = recentHistory.take(8),
-                                onItemClick = { onAnimeClick(it.bgmId) },
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.fillMaxSize(),
+                ) { pageIndex ->
+                    val dayId = pageIndex + 1
+                    val dayItems = state.sortedItemsFor(dayId)
+                    if (dayItems.isEmpty()) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            KiraStateView(
+                                icon = Icons.Rounded.CalendarMonth,
+                                title = "这一天暂无放送",
+                                subtitle = "可左右滑动查看其他星期，或点击顶部切换历史季度",
                             )
                         }
-                    }
-
-                    items(state.activeItems, key = { it.bgmId }) { anime ->
-                        KiraAnimeGridCard(
-                            title = anime.displayTitle,
-                            subtitle = anime.airDate,
-                            coverUrl = anime.coverUrl,
-                            rating = anime.rating,
-                            onClick = { onAnimeClick(anime.bgmId) },
-                        )
+                    } else {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(3),
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            items(dayItems, key = { it.bgmId }) { anime ->
+                                KiraAnimeGridCard(
+                                    title = anime.displayTitle,
+                                    subtitle = anime.airDate,
+                                    coverUrl = anime.coverUrl,
+                                    rating = anime.rating,
+                                    onClick = { onAnimeClick(anime.bgmId) },
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -276,79 +349,95 @@ fun CalendarScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ContinueWatchingStrip(
-    items: List<LocalWatchRecord>,
-    onItemClick: (LocalWatchRecord) -> Unit,
+private fun SeasonPickerBottomSheet(
+    selected: SeasonSelection,
+    current: SeasonSelection,
+    onSelect: (SeasonSelection) -> Unit,
+    onDismiss: () -> Unit,
 ) {
-    Column(modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
-        Text(
-            text = "继续观看",
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(bottom = 8.dp),
-        )
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(items, key = { it.bgmId }) { rec ->
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .width(220.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { onItemClick(rec) },
-                ) {
-                    Column {
+    val years = remember(current.year) { (0 until 15).map { current.year - it } }
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column {
+                    Text(
+                        text = "切换放送季度",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "当前正在查看 ${selected.displayTitle} (${selected.monthRangeLabel})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (selected != current) {
+                    TextButton(onClick = { onSelect(current) }) {
+                        Text("回到本季")
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                contentPadding = PaddingValues(bottom = 28.dp),
+                modifier = Modifier.height(380.dp),
+            ) {
+                items(years, key = { it }) { yr ->
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "${yr}年",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
                         Row(
-                            modifier = Modifier.padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(44.dp)
-                                    .aspectRatio(0.75f)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                            ) {
-                                if (rec.coverUrl.isNotBlank()) {
-                                    AsyncImage(
-                                        model = rec.coverUrl,
-                                        contentDescription = rec.title,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize(),
-                                    )
+                            listOf(1 to "1月冬", 2 to "4月春", 3 to "7月夏", 4 to "10月秋").forEach { (s, label) ->
+                                val candidate = SeasonSelection(yr, s)
+                                val isFuture = yr > current.year || (yr == current.year && s > current.season)
+                                val isSelected = candidate == selected
+                                Surface(
+                                    color = when {
+                                        isSelected -> MaterialTheme.colorScheme.primary
+                                        isFuture -> MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.5f)
+                                        else -> MaterialTheme.colorScheme.surfaceContainer
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable(enabled = !isFuture) { onSelect(candidate) },
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(vertical = 10.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                            color = when {
+                                                isSelected -> MaterialTheme.colorScheme.onPrimary
+                                                isFuture -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                                else -> MaterialTheme.colorScheme.onSurface
+                                            },
+                                        )
+                                    }
                                 }
                             }
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = rec.title,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = rec.episodeTitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                )
-                            }
-                            Icon(
-                                imageVector = Icons.Default.PlayArrow,
-                                contentDescription = "继续观看",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                        if (rec.durationMs > 0L) {
-                            LinearProgressIndicator(
-                                progress = { rec.progressFraction },
-                                modifier = Modifier.fillMaxWidth().height(3.dp),
-                            )
                         }
                     }
                 }

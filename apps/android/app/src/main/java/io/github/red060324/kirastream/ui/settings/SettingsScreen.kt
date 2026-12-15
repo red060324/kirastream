@@ -5,8 +5,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -23,12 +27,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.History
@@ -48,6 +54,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -62,6 +71,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -80,6 +92,8 @@ import io.github.red060324.kirastream.ui.designsystem.KiraPreferenceGroupHeader
 import io.github.red060324.kirastream.ui.designsystem.KiraPreferenceRow
 import io.github.red060324.kirastream.ui.designsystem.KiraSliderPreferenceRow
 import io.github.red060324.kirastream.ui.designsystem.KiraSwitchPreferenceRow
+import io.github.red060324.kirastream.ui.theme.KiraThemeMode
+import io.github.red060324.kirastream.ui.theme.KiraThemePalette
 import kotlinx.coroutines.launch
 
 private const val RELEASES_URL = "https://github.com/red060324/kirastream/releases"
@@ -237,10 +251,17 @@ fun SettingsScreen(
                     (if (settings.spoilerShieldEnabled) " · 防剧透护盾" else ""),
                 onClick = { onOpenSubSettings(SettingsSubRoute.DANMAKU) },
             )
+            val themeModeLabel = KiraThemeMode.fromKey(settings.themeMode).label
+            val themeColorLabel = if (settings.useDynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                "壁纸动态取色"
+            } else {
+                KiraThemePalette.fromKey(settings.themeSeed).label
+            }
             KiraPreferenceRow(
                 icon = Icons.Rounded.Palette,
                 title = "外观设置",
-                subtitle = if (settings.pureBlackDarkTheme) "OLED 纯黑深色主题" else "星夜深色主题",
+                subtitle = "$themeModeLabel · $themeColorLabel" +
+                    if (settings.pureBlackDarkTheme) " · OLED 纯黑" else "",
                 onClick = { onOpenSubSettings(SettingsSubRoute.APPEARANCE) },
             )
 
@@ -452,19 +473,208 @@ fun SettingsDetailSubScreen(
             }
 
             SettingsSubRoute.APPEARANCE -> {
+                val activeMode = KiraThemeMode.fromKey(settings.themeMode)
+                val activePalette = KiraThemePalette.fromKey(settings.themeSeed)
+                val supportsDynamic = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
                         .verticalScroll(rememberScrollState()),
                 ) {
-                    KiraPreferenceGroupHeader("深色主题")
+                    // Live mini theme preview card
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        shape = RoundedCornerShape(22.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "实时预览",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    shape = RoundedCornerShape(999.dp),
+                                ) {
+                                    Text(
+                                        text = "${activeMode.label} · ${if (settings.useDynamicColor && supportsDynamic) "动态配色" else activePalette.label}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(MaterialTheme.colorScheme.primaryContainer),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Palette,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "孤独摇滚！",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                        Text(
+                                            text = "1080P 高清 · 实时弹幕 · 晴空清爽体验",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primary,
+                                        shape = RoundedCornerShape(999.dp),
+                                    ) {
+                                        Text(
+                                            text = "追番",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    KiraPreferenceGroupHeader("主题模式")
+                    SingleChoiceSegmentedButtonRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 8.dp),
+                    ) {
+                        KiraThemeMode.entries.forEachIndexed { idx, mode ->
+                            SegmentedButton(
+                                selected = activeMode == mode,
+                                onClick = { settingsStore.setThemeMode(mode.key) },
+                                shape = SegmentedButtonDefaults.itemShape(
+                                    index = idx,
+                                    count = KiraThemeMode.entries.size,
+                                ),
+                            ) {
+                                Text(mode.label)
+                            }
+                        }
+                    }
+
+                    KiraPreferenceGroupHeader("配色方案")
+                    FlowRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 8.dp)
+                            .alpha(if (settings.useDynamicColor && supportsDynamic) 0.45f else 1f),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        KiraThemePalette.entries.forEach { palette ->
+                            val selected = !settings.useDynamicColor && activePalette == palette
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier
+                                    .width(64.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        if (settings.useDynamicColor) {
+                                            settingsStore.setDynamicColorEnabled(false)
+                                        }
+                                        settingsStore.setThemeSeed(palette.key)
+                                    }
+                                    .padding(vertical = 4.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.swatch)
+                                        .then(
+                                            if (selected) {
+                                                Modifier.border(
+                                                    width = 3.dp,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    shape = CircleShape,
+                                                )
+                                            } else {
+                                                Modifier
+                                            },
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = "已选中",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = palette.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+
+                    KiraSwitchPreferenceRow(
+                        title = "壁纸动态配色 (Material You)",
+                        subtitle = if (supportsDynamic) {
+                            "开启后自动提取系统壁纸色调生成全局浅色/深色主题"
+                        } else {
+                            "需要 Android 12 及以上系统支持"
+                        },
+                        checked = settings.useDynamicColor && supportsDynamic,
+                        onCheckedChange = {
+                            if (supportsDynamic) {
+                                settingsStore.setDynamicColorEnabled(it)
+                            }
+                        },
+                    )
+
+                    KiraPreferenceGroupHeader("深色显示增强")
                     KiraSwitchPreferenceRow(
                         title = "OLED 纯黑背景",
-                        subtitle = "将深色背景切换为 #000000 纯黑，在 OLED 屏幕上更省电且对比度更高",
+                        subtitle = "仅在深色模式下生效，将深色背景进一步压至 #000000 纯黑更省电",
                         checked = settings.pureBlackDarkTheme,
                         onCheckedChange = { settingsStore.setPureBlackDarkTheme(it) },
                     )
+                    Spacer(modifier = Modifier.height(24.dp))
                 }
             }
 
