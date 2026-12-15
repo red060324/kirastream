@@ -4,13 +4,13 @@ import android.webkit.CookieManager
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Bridges OkHttp requests in [KazumiRuleEngine] with Android's system [CookieManager]
- * so cookies obtained inside the in-app verification WebView are immediately shared
- * with rule search & playlist HTTP calls. Falls back gracefully to an in-memory store
- * during local JVM unit tests where Android framework classes are stubbed.
+ * and binds verified User-Agents per host (matching Kazumi's `PluginCookieManager`:
+ * Cloudflare clearance cookies are bound to the exact User-Agent that solved the challenge).
  */
 class WebViewCookieJar : CookieJar {
     private val jvmFallback = ConcurrentHashMap<String, List<Cookie>>()
@@ -41,5 +41,21 @@ class WebViewCookieJar : CookieJar {
                 }
         }
         return jvmFallback[url.host].orEmpty()
+    }
+
+    companion object {
+        private val verifiedHostUa = ConcurrentHashMap<String, String>()
+
+        fun recordVerifiedUserAgent(rawUrl: String, userAgent: String) {
+            val host = rawUrl.toHttpUrlOrNull()?.host?.lowercase() ?: return
+            if (userAgent.isNotBlank()) {
+                verifiedHostUa[host] = userAgent
+            }
+        }
+
+        fun getVerifiedUserAgent(rawUrl: String): String? {
+            val host = rawUrl.toHttpUrlOrNull()?.host?.lowercase() ?: return null
+            return verifiedHostUa[host]
+        }
     }
 }

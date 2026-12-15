@@ -226,9 +226,21 @@ fun PlayerScreen(
     var lastShareText by remember { mutableStateOf<String?>(null) }
     var partyErrorMsg by remember { mutableStateOf<String?>(null) }
     var isBuffering by remember { mutableStateOf(false) }
+    var showDebouncedBuffering by remember { mutableStateOf(false) }
+    var isAutoRetrying by remember { mutableStateOf(false) }
     var playerErrorMsg by remember { mutableStateOf<String?>(null) }
     var activeRetryMode by remember { mutableStateOf(PlaybackRetryMode.DEFAULT) }
     var autoFallbackStep by remember { mutableIntStateOf(0) }
+
+    // Debounce transient sub-550ms buffering (seeks, +85s, segment boundaries) so UI never flickers
+    LaunchedEffect(isBuffering) {
+        if (isBuffering) {
+            delay(550L)
+            showDebouncedBuffering = true
+        } else {
+            showDebouncedBuffering = false
+        }
+    }
 
     val socketClient = remember(apiBaseUrl, activeEpisodeId) {
         DanmakuSocketClient(apiBaseUrl, activeEpisodeId)
@@ -245,7 +257,9 @@ fun PlayerScreen(
     val chatListState = rememberLazyListState()
 
     val exoPlayer = remember(context) {
-        ExoPlayer.Builder(context).build()
+        ExoPlayer.Builder(context)
+            .setLoadControl(KiraMediaCache.buildLoadControl())
+            .build()
     }
 
     fun loadStreamWithMode(
@@ -258,7 +272,8 @@ fun PlayerScreen(
     ) {
         if (url.isBlank()) {
             isBuffering = false
-            playerErrorMsg = "未解析到可用视频流地址，请切换其他线路或规则"
+            isAutoRetrying = false
+            playerErrorMsg = "未解析到可用视频流地址，请切换其他线路或换源"
             return
         }
         activeRetryMode = mode
@@ -278,17 +293,15 @@ fun PlayerScreen(
             headers["Cookie"] = cookie
         }
 
-        val httpFactory = DefaultHttpDataSource.Factory().apply {
-            setAllowCrossProtocolRedirects(true)
-            setConnectTimeoutMs(12_000)
-            setReadTimeoutMs(15_000)
-            setUserAgent(ua.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA })
-            if (headers.isNotEmpty()) {
-                setDefaultRequestProperties(headers)
-            }
-        }
-        val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
-        val useHls = mode.forceHls || isHlsHint || url.contains("m3u8", ignoreCase = true)
+        val dataSourceFactory = KiraMediaCache.buildDataSourceFactory(
+            context = context,
+            userAgent = ua.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA },
+            headers = headers,
+        )
+        val useHls = mode.forceHls ||
+            isHlsHint ||
+            url.startsWith("file:", ignoreCase = true) ||
+            url.contains("m3u8", ignoreCase = true)
         val itemBuilder = MediaItem.Builder().setUri(url)
         if (useHls) {
             itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -296,6 +309,7 @@ fun PlayerScreen(
         val mediaItem = itemBuilder.build()
         val mediaSource = if (useHls) {
             HlsMediaSource.Factory(dataSourceFactory)
+                .setExtractorFactory(KiraMediaCache.buildHlsExtractorFactory())
                 .setAllowChunklessPreparation(true)
                 .createMediaSource(mediaItem)
         } else {
@@ -311,6 +325,7 @@ fun PlayerScreen(
     // Kazumi-style in-player episode resolution: sniffing runs right here so episode/road switching is seamless
     LaunchedEffect(rule?.name, selectedRoadIndex, selectedEpisodeIndex, resolveNonce) {
         autoFallbackStep = 0
+        isAutoRetrying = false
         val ep = activeEpisodeObj
         if (rule != null && ep != null) {
             isSniffing = true
@@ -436,6 +451,7 @@ fun PlayerScreen(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
+                    isAutoRetrying = false
                     playerErrorMsg = null
                     if (!hasAppliedInitialResume &&
                         payload.initialPositionMs > 3_000L &&
@@ -469,17 +485,15 @@ fun PlayerScreen(
                     outcome = "${error.errorCodeName}: ${cause?.message ?: error.message}",
                     rawBody = "Referer=$resolvedReferer",
                 )
-                // Automatic 2-step smart fallback before showing error:
-                // Step 0 -> if 403/401/400, try toggling Referer (page referer if empty, else no referer)
-                // Step 1 -> if unrecognized format, try forcing HLS
+                // Silent automatic 2-step smart fallback (no extra overlapping toast popups!):
                 if (autoFallbackStep == 0 && (httpCode == 403 || httpCode == 401 || httpCode == 400)) {
                     autoFallbackStep = 1
+                    isAutoRetrying = true
                     val nextMode = if (resolvedReferer.isBlank()) {
                         PlaybackRetryMode.WITH_PAGE_REFERER
                     } else {
                         PlaybackRetryMode.NO_REFERER
                     }
-                    gestureHudText = "HTTP $httpCode，自动切换「${nextMode.label}」重连..."
                     loadStreamWithMode(resolvedStreamUrl, resolvedReferer, resolvedUserAgent, resolvedCookie, resolvedIsHls, nextMode)
                     return
                 }
@@ -487,16 +501,27 @@ fun PlayerScreen(
                     error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
                 ) {
                     autoFallbackStep = 2
-                    gestureHudText = "自动尝试 HLS 流解析..."
+                    isAutoRetrying = true
                     loadStreamWithMode(resolvedStreamUrl, resolvedReferer, resolvedUserAgent, resolvedCookie, true, PlaybackRetryMode.FORCE_HLS)
                     return
                 }
 
-                playerErrorMsg = buildString {
-                    if (httpCode > 0) append("HTTP $httpCode · ")
-                    append(error.errorCodeName)
-                    val msg = cause?.message ?: error.message
-                    if (!msg.isNullOrBlank()) append("\n$msg")
+                isAutoRetrying = false
+                playerErrorMsg = when {
+                    httpCode == 403 || httpCode == 401 ->
+                        "视频源防盗链受限 (HTTP $httpCode)，请尝试切换下方其他线路或返回换源"
+                    httpCode >= 500 ->
+                        "目标片源服务器暂时不可用 (HTTP $httpCode)，请切换线路或换源"
+                    httpCode > 0 ->
+                        "视频流请求异常 (HTTP $httpCode)，请重试或切换其他线路"
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                        error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+                        "连接视频源超时，请重试或切换其他线路"
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                        error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ->
+                        "当前线路视频格式解析失败，请切换其他线路或换源"
+                    else ->
+                        "视频播放失败，请重试或切换其他线路"
                 }
             }
 
@@ -766,6 +791,7 @@ fun PlayerScreen(
                         PlayerView(ctx).apply {
                             player = exoPlayer
                             useController = true
+                            setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                         }
                     },
                     update = { view ->
@@ -783,19 +809,23 @@ fun PlayerScreen(
                     opacity = danmakuOpacity,
                     modifier = Modifier.fillMaxSize(),
                 )
-                if (isSniffing || (isBuffering && playerErrorMsg == null)) {
-                    Column(
+                if (isSniffing || isAutoRetrying || (showDebouncedBuffering && playerErrorMsg == null)) {
+                    Row(
                         modifier = Modifier
                             .align(Alignment.Center)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xBB090B10))
-                            .padding(horizontal = 18.dp, vertical = 12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(Color(0xA6090B10))
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(28.dp))
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(20.dp),
+                        )
                         Text(
-                            text = if (isSniffing) sniffingHint else "正在缓冲视频流...",
+                            text = if (isSniffing) sniffingHint else "缓冲中…",
                             color = Color.White,
                             style = MaterialTheme.typography.labelMedium,
                         )
@@ -805,75 +835,34 @@ fun PlayerScreen(
                     Column(
                         modifier = Modifier
                             .align(Alignment.Center)
-                            .padding(14.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xE610131C))
-                            .padding(14.dp),
+                            .padding(16.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xEB10131C))
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
-                            text = "视频流加载失败",
-                            color = Color.White,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
                             text = err,
-                            color = Color(0xFFFCA5A5),
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 3,
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2,
                         )
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
-                                onClick = {
-                                    if (resolvedStreamUrl.isBlank()) {
-                                        resolveNonce++
-                                    } else {
-                                        loadStreamWithMode(
-                                            resolvedStreamUrl,
-                                            resolvedReferer,
-                                            resolvedUserAgent,
-                                            resolvedCookie,
-                                            resolvedIsHls,
-                                            PlaybackRetryMode.DEFAULT,
-                                        )
-                                    }
-                                },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                onClick = { resolveNonce++ },
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                             ) {
-                                Text("重新解析", style = MaterialTheme.typography.labelSmall)
+                                Text("重试", style = MaterialTheme.typography.labelMedium)
                             }
-                            if (resolvedStreamUrl.isNotBlank()) {
+                            if (roads.size > 1) {
                                 OutlinedButton(
                                     onClick = {
-                                        loadStreamWithMode(
-                                            resolvedStreamUrl,
-                                            resolvedReferer,
-                                            resolvedUserAgent,
-                                            resolvedCookie,
-                                            resolvedIsHls,
-                                            PlaybackRetryMode.WITH_PAGE_REFERER,
-                                        )
+                                        selectedRoadIndex = (selectedRoadIndex + 1) % roads.size
                                     },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                 ) {
-                                    Text("带Referer", color = Color.White, style = MaterialTheme.typography.labelSmall)
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        loadStreamWithMode(
-                                            resolvedStreamUrl,
-                                            resolvedReferer,
-                                            resolvedUserAgent,
-                                            resolvedCookie,
-                                            true,
-                                            PlaybackRetryMode.FORCE_HLS,
-                                        )
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                ) {
-                                    Text("强制HLS", color = Color.White, style = MaterialTheme.typography.labelSmall)
+                                    Text("切换下一线路", color = Color.White, style = MaterialTheme.typography.labelMedium)
                                 }
                             }
                         }
@@ -882,12 +871,13 @@ fun PlayerScreen(
                 gestureHudText?.let { hud ->
                     Box(
                         modifier = Modifier
-                            .align(Alignment.Center)
-                            .clip(RoundedCornerShape(10.dp))
+                            .align(Alignment.TopCenter)
+                            .padding(top = 14.dp)
+                            .clip(RoundedCornerShape(16.dp))
                             .background(Color(0xB3000000))
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
                     ) {
-                        Text(hud, color = Color.White, style = MaterialTheme.typography.titleSmall)
+                        Text(hud, color = Color.White, style = MaterialTheme.typography.labelMedium)
                     }
                 }
                 if (isFullscreen) {

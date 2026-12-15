@@ -8,6 +8,7 @@ import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -94,6 +95,7 @@ import io.github.red060324.kirastream.data.rule.KazumiRule
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.data.rule.RecommendedKazumiRules
+import io.github.red060324.kirastream.data.rule.WebViewCookieJar
 import io.github.red060324.kirastream.data.rule.RuleSearchHit
 import io.github.red060324.kirastream.domain.model.CatalogFormatters
 import io.github.red060324.kirastream.ui.designsystem.KiraBackdropHeader
@@ -151,6 +153,14 @@ fun DetailScreen(
     var showFavoritePicker by remember { mutableStateOf(false) }
     var summaryExpanded by remember { mutableStateOf(false) }
     var loadingPlaylistMsg by remember { mutableStateOf<String?>(null) }
+    var inlineSheetNotice by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(inlineSheetNotice) {
+        if (inlineSheetNotice != null) {
+            kotlinx.coroutines.delay(3_500L)
+            inlineSheetNotice = null
+        }
+    }
 
     // Secondary per-source dialogs triggered from SourceSheet's ⋮ menu
     var editKeywordTargetRule by remember { mutableStateOf<KazumiRule?>(null) }
@@ -273,12 +283,18 @@ fun DetailScreen(
         val detail = detailData ?: return
         if (loadingPlaylistMsg != null) return
         scope.launch {
-            loadingPlaylistMsg = "正在从「${rule.name}」获取播放列表..."
+            inlineSheetNotice = null
+            loadingPlaylistMsg = "正在获取「${rule.name}」播放列表…"
             ruleEngine.fetchChapterRoads(rule, detailUrl)
                 .onSuccess { roads ->
                     loadingPlaylistMsg = null
                     if (roads.isEmpty()) {
-                        showDiagnosticsDialog = true
+                        val msg = "未能从「${rule.name}」解析到剧集，请尝试其他条目或换源"
+                        if (showSourceSheet) {
+                            inlineSheetNotice = msg
+                        } else {
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        }
                         return@onSuccess
                     }
                     showSourceSheet = false
@@ -303,8 +319,12 @@ fun DetailScreen(
                 }
                 .onFailure {
                     loadingPlaylistMsg = null
-                    diagnosticsFilterRule = rule.name
-                    showDiagnosticsDialog = true
+                    val msg = "未能获取「${rule.name}」播放列表，请重试或选择其他来源"
+                    if (showSourceSheet) {
+                        inlineSheetNotice = msg
+                    } else {
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
                 }
         }
     }
@@ -438,27 +458,37 @@ fun DetailScreen(
         InAppVerificationWebViewDialog(
             rule = rule,
             keyword = kw,
-            onVerifiedAndRetry = {
+            onVerifiedAndRetry = { harvestedHtml ->
                 inAppVerifyRule = null
                 expandedRules[rule.name] = true
-                scope.launch { searchSingleRule(rule, kw, allowFallbackAlias = false) }
+                val harvestedHits = harvestedHtml?.let { ruleEngine.tryParseHarvestedSearch(rule, it) }
+                if (!harvestedHits.isNullOrEmpty()) {
+                    ruleStates[rule.name] = RulePrecheckState(
+                        rule = rule,
+                        keyword = kw,
+                        status = SourceSearchStatus.SUCCESS,
+                        hits = harvestedHits,
+                    )
+                    Toast.makeText(context, "验证成功，已获取 ${harvestedHits.size} 个结果", Toast.LENGTH_SHORT).show()
+                } else {
+                    scope.launch { searchSingleRule(rule, kw, allowFallbackAlias = false) }
+                }
             },
             onDismiss = { inAppVerifyRule = null },
         )
     }
 
-    // Dialog: Loading playlist indicator
-    loadingPlaylistMsg?.let { msg ->
+    // Only show standalone loading indicator when resuming directly from DetailScreen (outside SourceSheet)
+    if (!showSourceSheet && loadingPlaylistMsg != null) {
         AlertDialog(
             onDismissRequest = {},
-            title = { Text("解析选集") },
             text = {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     CircularProgressIndicator(modifier = Modifier.size(22.dp))
-                    Text(msg, style = MaterialTheme.typography.bodyMedium)
+                    Text(loadingPlaylistMsg.orEmpty(), style = MaterialTheme.typography.bodyMedium)
                 }
             },
             confirmButton = {},
@@ -605,6 +635,33 @@ fun DetailScreen(
                 }
 
                 HorizontalDivider(modifier = Modifier.padding(top = 6.dp))
+
+                if (loadingPlaylistMsg != null) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        androidx.compose.material3.LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text(
+                            text = loadingPlaylistMsg.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                        )
+                    }
+                } else if (inlineSheetNotice != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = inlineSheetNotice.orEmpty(),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                }
 
                 LazyColumn(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -1165,7 +1222,7 @@ private fun DetailQuickAction(
 private fun InAppVerificationWebViewDialog(
     rule: KazumiRule,
     keyword: String,
-    onVerifiedAndRetry: () -> Unit,
+    onVerifiedAndRetry: (String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val targetUrl = remember(rule, keyword) {
@@ -1175,24 +1232,30 @@ private fun InAppVerificationWebViewDialog(
             rule.searchURL.replace("@keyword", ApiRuleExtractor.encodeUriComponent(keyword))
         }
     }
+    val verifyUa = remember(rule) {
+        rule.userAgent.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA }
+    }
+    var heldWebView by remember { mutableStateOf<WebView?>(null) }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("应用内网页验证 · ${rule.name}") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "若站点开启人机验证，请在下方完成验证后点击「验证完成并重搜」（验证 Cookie 将自动同步至规则引擎）：",
+                    text = "若站点开启人机验证，请在下方完成验证后点击「验证完成并重搜」（Cookie 与 UA 将自动绑定同步）：",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 AndroidView(
                     factory = { ctx ->
                         WebView(ctx).apply {
+                            heldWebView = this
                             CookieManager.getInstance().setAcceptCookie(true)
                             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
-                            settings.userAgentString = rule.userAgent.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA }
+                            settings.userAgentString = verifyUa
                             webViewClient = WebViewClient()
                             webChromeClient = WebChromeClient()
                             loadUrl(targetUrl)
@@ -1209,7 +1272,19 @@ private fun InAppVerificationWebViewDialog(
             Button(
                 onClick = {
                     runCatching { CookieManager.getInstance().flush() }
-                    onVerifiedAndRetry()
+                    WebViewCookieJar.recordVerifiedUserAgent(targetUrl, verifyUa)
+                    WebViewCookieJar.recordVerifiedUserAgent(rule.baseURL, verifyUa)
+                    val wv = heldWebView
+                    if (wv != null) {
+                        wv.evaluateJavascript("(function(){return document.documentElement?document.documentElement.outerHTML:'';})()") { rawJsonStr ->
+                            val decodedHtml = runCatching {
+                                kotlinx.serialization.json.Json.decodeFromString<String>(rawJsonStr ?: "\"\"")
+                            }.getOrNull()
+                            onVerifiedAndRetry(decodedHtml)
+                        }
+                    } else {
+                        onVerifiedAndRetry(null)
+                    }
                 },
             ) {
                 Text("验证完成并重搜")
