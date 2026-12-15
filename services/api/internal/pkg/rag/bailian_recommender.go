@@ -66,7 +66,7 @@ func NewBailianRecommender(
 		model = DefaultDashScopeChatModel
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 14 * time.Second}
+		httpClient = &http.Client{Timeout: 20 * time.Second}
 	}
 	return &BailianRecommender{
 		endpoint:   strings.TrimRight(strings.TrimSpace(endpoint), "/"),
@@ -188,18 +188,27 @@ func (b *BailianRecommender) Recommend(ctx context.Context, query string, topK i
 }
 
 func (b *BailianRecommender) callChatLLM(ctx context.Context, query string, topK int, seedHints []string) ([]bailianLLMRec, error) {
-	sysPrompt := `你是资深二次元番剧导视专家。请深入理解用户的找番需求（包括情绪氛围、题材、节奏、年代、以及“不刀/不胃痛/男主智商在线”等排除条件），从整个日本与华语动画片库中精选最契合的真实动画番剧（不同系列，不要重复推荐同一部番的多季）。
-严格只输出合法 JSON 对象，格式如下（不要包含 markdown 代码块）：
-{"recommendations":[{"titleCn":"官方简体中文译名","titleOrig":"日文或原名","tags":["标签1","标签2","标签3","标签4"],"summary":"50字内精炼剧情简介","reason":"45字内一针见血解释为什么这部番完美契合用户的描述与排雷要求","score":0.95}]}`
+	askCount := topK
+	if askCount > 5 {
+		askCount = 5
+	}
+	sysPrompt := `你是资深二次元番剧导视专家。请理解用户的找番需求（情绪氛围、题材、节奏及“不刀/不胃痛/智商在线”等排雷条件），从真实动画片库精选最契合的番剧（不同系列，勿推同系列多季）。
+严格输出紧凑单行 JSON（不要换行缩进，不要代码块）：
+{"recommendations":[{"titleCn":"官方简中名","titleOrig":"日文原名","tags":["标签1","标签2","标签3"],"summary":"35字内剧情简介","reason":"35字内一针见血解释为何契合用户描述","score":0.95}]}`
 
-	userContent := fmt.Sprintf("用户找番描述：%s\n需要推荐数量：%d", query, topK+2)
+	userContent := fmt.Sprintf("用户找番描述：%s\n推荐数量：%d", query, askCount)
 	if len(seedHints) > 0 {
-		userContent += "\n可选参考高分库（仅作参考，若全网有更贴合的真实番剧请自由推荐全网番剧）：" + strings.Join(seedHints, "；")
+		if len(seedHints) > 5 {
+			seedHints = seedHints[:5]
+		}
+		userContent += "\n可选参考（若全网有更贴合的真实番剧请自由推荐）：" + strings.Join(seedHints, "；")
 	}
 
 	payload, _ := json.Marshal(map[string]any{
-		"model":       b.model,
-		"temperature": 0.35,
+		"model":           b.model,
+		"temperature":     0.3,
+		"enable_thinking": false,
+		"max_tokens":      650,
 		"response_format": map[string]string{
 			"type": "json_object",
 		},
@@ -258,23 +267,8 @@ func (b *BailianRecommender) groundSingle(ctx context.Context, rec bailianLLMRec
 	var baseTags []string
 	var baseSummary string
 
-	// 1) Try 0ms in-memory HybridIndex match first
-	if b.index != nil {
-		if indexed, ok := b.index.FindByTitle(titleCn); ok {
-			anime = indexed.Anime
-			baseTags = indexed.Tags
-			baseSummary = indexed.Summary
-		} else if titleOrig != "" {
-			if indexed, ok := b.index.FindByTitle(titleOrig); ok {
-				anime = indexed.Anime
-				baseTags = indexed.Tags
-				baseSummary = indexed.Summary
-			}
-		}
-	}
-
-	// 2) Otherwise ground against live Bangumi Catalog / 4,000+ bangumi-data Chinese dataset!
-	if anime.BgmID <= 0 && b.resolver != nil {
+	// 1) Ground against live Bangumi Catalog / warmed-up 4,000+ bangumi-data Chinese dataset first for authentic TV subject ID & cover
+	if b.resolver != nil {
 		lookupCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		defer cancel()
 		keyword := titleCn
@@ -290,8 +284,30 @@ func (b *BailianRecommender) groundSingle(ctx context.Context, rec bailianLLMRec
 		}
 	}
 
+	// 2) Enrich or fallback with 0ms in-memory HybridIndex metadata
+	if b.index != nil {
+		if indexed, ok := b.index.FindByTitle(titleCn); ok {
+			if anime.BgmID <= 0 {
+				anime = indexed.Anime
+			}
+			baseTags = indexed.Tags
+			baseSummary = indexed.Summary
+		} else if titleOrig != "" {
+			if indexed, ok := b.index.FindByTitle(titleOrig); ok {
+				if anime.BgmID <= 0 {
+					anime = indexed.Anime
+				}
+				baseTags = indexed.Tags
+				baseSummary = indexed.Summary
+			}
+		}
+	}
+
 	if anime.BgmID <= 0 {
 		return nil
+	}
+	if strings.TrimSpace(anime.CoverURL) == "" {
+		anime.CoverURL = bgmSubjectCover(anime.BgmID)
 	}
 
 	tags := rec.Tags
