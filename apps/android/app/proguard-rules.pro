@@ -6,8 +6,17 @@
 -keepclassmembers class io.github.red060324.kirastream.data.remote.** {
     *** Companion;
 }
--keepclasseswithmembers class io.github.red060324.kirastream.data.remote.** {
+-keep,includedescriptorclasses class io.github.red060324.kirastream.data.rule.**$$serializer { *; }
+-keepclassmembers class io.github.red060324.kirastream.data.rule.** {
+    *** Companion;
+}
+-keepclasseswithmembers class io.github.red060324.kirastream.data.** {
     kotlinx.serialization.KSerializer serializer(...);
+}
+
+# Keep WebView @JavascriptInterface callbacks (critical for WebViewStreamSniffer in Release builds)
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
 }
 
 # Retrofit & OkHttp

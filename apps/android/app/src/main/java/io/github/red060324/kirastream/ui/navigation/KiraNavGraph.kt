@@ -84,17 +84,10 @@ fun KiraNavGraph(
         currentRoute == "history" ||
         currentRoute == "settings"
 
-    val navigateToPlayer: (Long, String, String, String?, String?, String?) -> Unit =
-        { epId, url, title, referer, ua, roomCode ->
-            val encodedUrl = Uri.encode(url)
-            val encodedTitle = Uri.encode(title)
-            val encodedReferer = Uri.encode(referer.orEmpty())
-            val encodedUa = Uri.encode(ua.orEmpty())
-            val encodedRoom = Uri.encode(roomCode.orEmpty())
-            navController.navigate(
-                "player?epId=$epId&url=$encodedUrl&title=$encodedTitle&referer=$encodedReferer&ua=$encodedUa&room=$encodedRoom",
-            )
-        }
+    val launchPlayback: (PlaybackLaunchPayload) -> Unit = { payload ->
+        val sessionId = PlaybackSessionStore.put(payload)
+        navController.navigate("player/$sessionId")
+    }
 
     fun joinWatchPartyByCode(rawCode: String) {
         val code = rawCode.trim().uppercase()
@@ -102,13 +95,15 @@ fun KiraNavGraph(
         scope.launch {
             WatchPartyClient.fetchRoom(apiBaseUrl, code)
                 .onSuccess { room ->
-                    navigateToPlayer(
-                        room.episodeId.takeIf { it > 0L } ?: 1L,
-                        room.streamUrl,
-                        room.title.ifBlank { "一起看 · $code" },
-                        room.referer.ifBlank { null },
-                        room.userAgent.ifBlank { null },
-                        room.roomCode,
+                    launchPlayback(
+                        PlaybackLaunchPayload(
+                            episodeId = room.episodeId.takeIf { it > 0L } ?: 1L,
+                            title = room.title.ifBlank { "一起看 · $code" },
+                            streamUrl = room.streamUrl,
+                            referer = room.referer.ifBlank { null },
+                            userAgent = room.userAgent.ifBlank { null },
+                            watchRoomCode = room.roomCode,
+                        ),
                     )
                 }
                 .onFailure { err ->
@@ -253,44 +248,30 @@ fun KiraNavGraph(
                     ruleEngine = ruleEngine,
                     adBlockerEnabled = settings.adBlockerEnabled,
                     onBack = { navController.popBackStack() },
-                    onPlayStream = { epId, url, title, referer, ua ->
-                        navigateToPlayer(epId, url, title, referer, ua, null)
-                    },
+                    onLaunchPlayback = { payload -> launchPlayback(payload) },
                     onNavigateToRuleManager = {
                         navController.navigate("rules") { launchSingleTop = true }
                     },
                 )
             }
             composable(
-                route = "player?epId={epId}&url={url}&title={title}&referer={referer}&ua={ua}&room={room}",
+                route = "player/{sessionId}",
                 arguments = listOf(
-                    navArgument("epId") { type = NavType.LongType; defaultValue = 1L },
-                    navArgument("url") { type = NavType.StringType; defaultValue = "" },
-                    navArgument("title") { type = NavType.StringType; defaultValue = "KiraStream 播放" },
-                    navArgument("referer") { type = NavType.StringType; defaultValue = "" },
-                    navArgument("ua") { type = NavType.StringType; defaultValue = "" },
-                    navArgument("room") { type = NavType.StringType; defaultValue = "" },
+                    navArgument("sessionId") { type = NavType.StringType },
                 ),
             ) { entry ->
-                val epId = entry.arguments?.getLong("epId") ?: 1L
-                val url = entry.arguments?.getString("url").orEmpty()
-                val title = entry.arguments?.getString("title") ?: "KiraStream 播放"
-                val referer = entry.arguments?.getString("referer")?.ifBlank { null }
-                val ua = entry.arguments?.getString("ua")?.ifBlank { null }
-                val room = entry.arguments?.getString("room")?.ifBlank { null }
+                val sessionId = entry.arguments?.getString("sessionId").orEmpty()
+                val payload = remember(sessionId) { PlaybackSessionStore.get(sessionId) ?: PlaybackLaunchPayload() }
                 PlayerScreen(
-                    episodeId = epId,
-                    streamUrl = url,
-                    title = title,
-                    refererHeader = referer,
-                    userAgentHeader = ua,
-                    initialWatchRoomCode = room,
+                    payload = payload,
+                    adBlockerEnabled = settings.adBlockerEnabled,
                     defaultPlaybackSpeed = settings.defaultPlaybackSpeed,
                     danmakuOpacity = settings.danmakuOpacity,
                     apiBaseUrl = apiBaseUrl,
                     profileId = settings.profileId,
                     danmakuRepository = danmakuRepository,
                     syncRepository = syncRepository,
+                    ruleEngine = ruleEngine,
                     onJoinAnotherRoom = { newCode -> joinWatchPartyByCode(newCode) },
                     onBack = { navController.popBackStack() },
                 )

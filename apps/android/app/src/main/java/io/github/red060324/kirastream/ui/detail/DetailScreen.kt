@@ -67,13 +67,14 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import io.github.red060324.kirastream.data.rule.ApiRuleExtractor
+import io.github.red060324.kirastream.data.rule.KazumiRule
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.data.rule.RecommendedKazumiRules
 import io.github.red060324.kirastream.data.rule.RuleChapterRoad
 import io.github.red060324.kirastream.data.rule.RuleSearchHit
-import io.github.red060324.kirastream.data.rule.WebViewStreamSniffer
 import io.github.red060324.kirastream.domain.model.CatalogFormatters
+import io.github.red060324.kirastream.ui.navigation.PlaybackLaunchPayload
 import io.github.red060324.kirastream.ui.theme.KiraAmber
 import io.github.red060324.kirastream.ui.theme.KiraSurface
 import io.github.red060324.kirastream.ui.theme.KiraTextMuted
@@ -87,7 +88,7 @@ fun DetailScreen(
     ruleEngine: KazumiRuleEngine,
     adBlockerEnabled: Boolean = true,
     onBack: () -> Unit,
-    onPlayStream: (episodeId: Long, streamUrl: String, title: String, referer: String?, userAgent: String?) -> Unit,
+    onLaunchPlayback: (PlaybackLaunchPayload) -> Unit,
     onNavigateToRuleManager: () -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -564,28 +565,17 @@ fun DetailScreen(
                                                 onClick = {
                                                     val rule = activeRule ?: return@OutlinedButton
                                                     val epId = detail.anime.bgmId * 100L + (epIdx + 1L)
-                                                    sniffStatusMsg = "正在解析「${ep.title}」视频流 (最长 15s)..."
-                                                    scope.launch {
-                                                        val sniffed = WebViewStreamSniffer.sniff(
-                                                            context = context,
-                                                            episodePageUrl = ep.url,
+                                                    onLaunchPlayback(
+                                                        PlaybackLaunchPayload(
+                                                            bgmId = detail.anime.bgmId,
+                                                            episodeId = epId,
+                                                            title = detail.anime.displayTitle,
                                                             rule = rule,
-                                                            adBlockerEnabled = adBlockerEnabled,
-                                                            ruleEngine = ruleEngine,
-                                                        )
-                                                        if (sniffed != null) {
-                                                            sniffStatusMsg = null
-                                                            onPlayStream(
-                                                                epId,
-                                                                sniffed.streamUrl,
-                                                                "${detail.anime.displayTitle} · ${ep.title}",
-                                                                sniffed.referer,
-                                                                sniffed.userAgent,
-                                                            )
-                                                        } else {
-                                                            sniffStatusMsg = "未能嗅探到 .m3u8/.mp4 流，可点右上角「诊断」查看原因或切换其他线路"
-                                                        }
-                                                    }
+                                                            roads = roads,
+                                                            initialRoadIndex = selectedRoadIndex,
+                                                            initialEpisodeIndex = epIdx,
+                                                        ),
+                                                    )
                                                 },
                                             ) {
                                                 Text(ep.title)
