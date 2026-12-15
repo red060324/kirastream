@@ -1,5 +1,7 @@
 package io.github.red060324.kirastream.data.local
 
+import io.github.red060324.kirastream.data.rule.KazumiHtmlExtractor
+import io.github.red060324.kirastream.data.rule.RecommendedKazumiRules
 import io.github.red060324.kirastream.data.update.AppUpdater
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -67,5 +69,18 @@ class LocalLibraryAndUpdaterTest {
         val mirrors = AppUpdater.buildMirrorCandidates(apkUrl, useMirror = true)
         assertEquals(3, mirrors.size)
         assertTrue(mirrors[0].startsWith("https://gh-proxy.org/"))
+    }
+
+    @Test
+    fun `KazumiHtmlExtractor distinguishes player wrappers from direct streams and upgrades same-host https`() {
+        val wrapperUrl = "https://pl.example.org/addons/aplyer/atom.php?key=0&url=https%3A%2F%2Fcdn.example.org%2F01%2Fplaylist.m3u8"
+        assertFalse(KazumiHtmlExtractor.isDirectMediaStreamUrl(wrapperUrl))
+        assertTrue(KazumiHtmlExtractor.isDirectMediaStreamUrl("https://cdn.example.org/01/playlist.m3u8?token=abc"))
+
+        val upgraded = KazumiHtmlExtractor.resolveUrl("https://www.example.org", "http://www.example.org/detail/20220121")
+        assertEquals("https://www.example.org/detail/20220121", upgraded)
+
+        val candidates = RecommendedKazumiRules.deriveSearchCandidates("孤独摇滚！", "ぼっち・ざ・ろっく！")
+        assertTrue(candidates.contains("孤独摇滚"))
     }
 }

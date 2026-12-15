@@ -3,13 +3,17 @@ package io.github.red060324.kirastream.data.rule
 import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
+import android.net.http.SslError
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.SslErrorHandler
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -27,14 +31,45 @@ data class SniffedMediaStream(
 )
 
 /**
+ * Top-level public JS bridge class kept explicitly in ProGuard/R8 so Android WebView reflection
+ * always exposes `@JavascriptInterface` methods in minified Release APKs across all frames.
+ */
+class KiraSniffJsBridge(
+    private val episodePageUrl: String,
+    private val onM3u8Callback: (String) -> Unit,
+    private val onVideoCallback: (String) -> Unit,
+    private val onIframeCallback: (String) -> Unit,
+) {
+    @JavascriptInterface
+    fun onM3u8Found(rawUrl: String) {
+        if (rawUrl.isBlank()) return
+        val abs = KazumiHtmlExtractor.resolveUrl(episodePageUrl, rawUrl)
+        onM3u8Callback(abs)
+    }
+
+    @JavascriptInterface
+    fun onVideoFound(rawUrl: String) {
+        if (rawUrl.isBlank()) return
+        val abs = KazumiHtmlExtractor.resolveUrl(episodePageUrl, rawUrl)
+        onVideoCallback(abs)
+    }
+
+    @JavascriptInterface
+    fun onIframeFound(rawUrl: String) {
+        if (rawUrl.isBlank()) return
+        val abs = KazumiHtmlExtractor.resolveUrl(episodePageUrl, rawUrl)
+        onIframeCallback(abs)
+    }
+}
+
+/**
  * Direct Kotlin port of Kazumi's `VideoWebviewAndroidImpl` (`video_webview_android_impl.dart`):
- * 1. Hooks `Response.prototype.text` & `XMLHttpRequest` to detect `#EXTM3U` response bodies
- *    (catching Blob / HLS.js / extensionless m3u8 streams with 100% accuracy).
- * 2. Uses `MutationObserver` on `<video>` & `<source>` elements (ignoring `blob:` and ad URLs).
- * 3. Uses `MutationObserver` on `<iframe>` + Kazumi's `decodeVideoSource` query-param decoder
- *    for legacy iframe-wrapped players (`useLegacyParser == true` or embedded player frames).
- * 4. Preserves Kazumi's exact Referer contract: only sends `rule.referer` when explicitly
- *    configured (empty `rule.referer` means NO Referer header to avoid CDN 403 rejections).
+ * 1. 0ms fast-path for direct `.m3u8`/`.mp4` URLs and query-encoded player URLs (`decodeVideoSource`).
+ * 2. Injects `KAZUMI_BLOB_AND_VIDEO_HOOK_SCRIPT` at `DOCUMENT_START` across ALL frames (`*`, both main
+ *    document and cross-origin child `<iframe>`s) via `WebViewCompat.addDocumentStartJavaScript`,
+ *    preserving `window.parent.MacPlayer` for MacCMS sites (`mgnacg`, `DM84`, `moonci`, `AGE`).
+ * 3. Hooks `Response.prototype.text` & `XMLHttpRequest` for `#EXTM3U` bodies, observes `<video>`,
+ *    `<source>`, `<iframe>`, and decrypted `window.MacPlayer.PlayUrl`.
  */
 object WebViewStreamSniffer {
     private val blockedStaticRegex = Regex(
@@ -58,17 +93,17 @@ object WebViewStreamSniffer {
                    l.indexOf('prestrain.html') >= 0 || l.indexOf('prestrain%2ehtml') >= 0;
           }
           function reportM3u8(u) {
-            if (u && typeof u === 'string' && u.indexOf('http') >= 0 && !isAd(u) && window.KiraSniff) {
+            if (u && typeof u === 'string' && (u.indexOf('http') === 0 || u.indexOf('//') === 0 || u.indexOf('/') === 0) && !isAd(u) && window.KiraSniff) {
               window.KiraSniff.onM3u8Found(u);
             }
           }
           function reportVideo(u) {
-            if (u && typeof u === 'string' && u.indexOf('http') >= 0 && u.indexOf('blob:') !== 0 && !isAd(u) && window.KiraSniff) {
+            if (u && typeof u === 'string' && u.indexOf('blob:') !== 0 && (u.indexOf('http') === 0 || u.indexOf('//') === 0) && !isAd(u) && window.KiraSniff) {
               window.KiraSniff.onVideoFound(u);
             }
           }
           function reportIframe(u) {
-            if (u && typeof u === 'string' && (u.indexOf('http') >= 0 || u.indexOf('//') === 0) && !isAd(u) && window.KiraSniff) {
+            if (u && typeof u === 'string' && (u.indexOf('http') >= 0 || u.indexOf('//') === 0 || u.indexOf('/') === 0) && !isAd(u) && window.KiraSniff) {
               window.KiraSniff.onIframeFound(u);
             }
           }
@@ -81,7 +116,7 @@ object WebViewStreamSniffer {
               return origRespText.call(this).then(function(text) {
                 try {
                   if (typeof text === 'string' && text.trim().indexOf('#EXTM3U') === 0) {
-                    reportM3u8(respUrl);
+                    reportM3u8(respUrl || window.location.href);
                   }
                 } catch(e) {}
                 return text;
@@ -96,9 +131,11 @@ object WebViewStreamSniffer {
               var targetUrl = url;
               this.addEventListener('load', function() {
                 try {
-                  var content = this.responseText;
-                  if (typeof content === 'string' && content.trim().indexOf('#EXTM3U') === 0) {
-                    reportM3u8(this.responseURL || targetUrl);
+                  if (!this.responseType || this.responseType === '' || this.responseType === 'text') {
+                    var content = this.responseText;
+                    if (typeof content === 'string' && content.trim().indexOf('#EXTM3U') === 0) {
+                      reportM3u8(this.responseURL || targetUrl);
+                    }
                   }
                 } catch(e) {}
               });
@@ -106,63 +143,83 @@ object WebViewStreamSniffer {
             };
           }
 
-          // 3. Kazumi VideoTagParser + IframeParser via MutationObserver
+          // 3. Kazumi VideoTagParser + MacCMS PlayUrl + IframeParser
           function processVideo(video) {
-            var src = video.getAttribute('src') || video.currentSrc || video.src || '';
-            if (src && src.indexOf('http') >= 0 && src.indexOf('blob:') !== 0 && !isAd(src)) {
-              reportVideo(video.src || src);
+            var src = video.currentSrc || video.src || video.getAttribute('src') || '';
+            if (src && src.indexOf('http') === 0 && src.indexOf('blob:') !== 0 && !isAd(src)) {
+              reportVideo(src);
               return true;
             }
             var sources = video.getElementsByTagName('source');
             for (var i = 0; i < sources.length; i++) {
-              var s = sources[i].getAttribute('src') || sources[i].src || '';
-              if (s && s.indexOf('http') >= 0 && s.indexOf('blob:') !== 0 && !isAd(s)) {
-                reportVideo(sources[i].src || s);
+              var s = sources[i].src || sources[i].getAttribute('src') || '';
+              if (s && s.indexOf('http') === 0 && s.indexOf('blob:') !== 0 && !isAd(s)) {
+                reportVideo(s);
                 return true;
               }
             }
             return false;
           }
           function scanAll() {
+            try {
+              if (window.MacPlayer && typeof window.MacPlayer.PlayUrl === 'string') {
+                var mp = window.MacPlayer.PlayUrl.trim();
+                if ((mp.indexOf('http://') === 0 || mp.indexOf('https://') === 0) &&
+                    (mp.indexOf('.m3u8') > 0 || mp.indexOf('.mp4') > 0)) {
+                  reportVideo(mp);
+                  return;
+                }
+              }
+            } catch(e) {}
             var videos = document.querySelectorAll('video');
             for (var i = 0; i < videos.length; i++) {
               if (processVideo(videos[i])) return;
             }
             var iframes = document.querySelectorAll('iframe');
             for (var j = 0; j < iframes.length; j++) {
-              var isrc = iframes[j].getAttribute('src') || iframes[j].src || '';
+              var isrc = iframes[j].src || iframes[j].getAttribute('src') || '';
               if (isrc) reportIframe(isrc);
             }
           }
           scanAll();
-          if (document.documentElement && window.MutationObserver) {
-            var obs = new MutationObserver(function() { scanAll(); });
-            obs.observe(document.documentElement, {
-              childList: true,
-              subtree: true,
-              attributes: true,
-              attributeFilter: ['src']
-            });
+          function attachObserver() {
+            if (document.documentElement && window.MutationObserver && !window.__kiraObsAttached) {
+              window.__kiraObsAttached = true;
+              var obs = new MutationObserver(function() { scanAll(); });
+              obs.observe(document.documentElement, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['src']
+              });
+            }
           }
-          setInterval(scanAll, 1000);
+          attachObserver();
+          document.addEventListener('DOMContentLoaded', function() { attachObserver(); scanAll(); });
+          setInterval(scanAll, 600);
         })();
     """
 
     /**
      * Port of Kazumi's `decodeVideoSource(iframeUrl)` (`lib/utils/media.dart`):
-     * scans all query parameters of an iframe/player URL for embedded `.m3u8` / `.mp4` streams.
+     * parses query parameters FIRST before whole-URL decoding so embedded `&` tokens stay intact.
      */
     fun decodeVideoSource(iframeUrl: String): String? {
-        val decoded = runCatching { URLDecoder.decode(iframeUrl, StandardCharsets.UTF_8.name()) }
-            .getOrDefault(iframeUrl)
-        val uri = runCatching { Uri.parse(decoded) }.getOrNull() ?: return null
-        for (paramName in uri.queryParameterNames) {
-            val value = uri.getQueryParameter(paramName).orEmpty()
-            val match = decodeMediaParamRegex.find(value)
-            if (match != null) {
-                return value.trim()
+        val rawUri = runCatching { Uri.parse(iframeUrl) }.getOrNull()
+        if (rawUri != null && !rawUri.isOpaque) {
+            for (paramName in runCatching { rawUri.queryParameterNames }.getOrDefault(emptySet())) {
+                val value = runCatching { rawUri.getQueryParameter(paramName) }.getOrNull().orEmpty().trim()
+                if (KazumiHtmlExtractor.isDirectMediaStreamUrl(value)) {
+                    return value
+                }
+                val match = decodeMediaParamRegex.find(value)
+                if (match != null) {
+                    return match.value.trim()
+                }
             }
         }
+        val decoded = runCatching { URLDecoder.decode(iframeUrl, StandardCharsets.UTF_8.name()) }
+            .getOrDefault(iframeUrl)
         val directMatch = decodeMediaParamRegex.find(decoded)
         if (directMatch != null && directMatch.value != iframeUrl) {
             return directMatch.value.trim()
@@ -180,14 +237,14 @@ object WebViewStreamSniffer {
         ruleEngine: KazumiRuleEngine? = null,
     ): SniffedMediaStream? {
         val startMs = System.currentTimeMillis()
-        // Kazumi contract: only send Referer if rule explicitly specifies one!
         val ruleReferer = rule.referer.trim()
         val resolvedUa = rule.userAgent.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA }
 
+        // 0ms Fast-Path #1: Direct .m3u8 / .mp4 media URL
         if (KazumiHtmlExtractor.isDirectMediaStreamUrl(episodePageUrl)) {
             val isHls = episodePageUrl.contains("m3u8", ignoreCase = true)
             ruleEngine?.recordDiagnostic(
-                stage = "嗅探",
+                stage = "嗅探(直连)",
                 ruleName = rule.name,
                 method = "DIRECT",
                 url = episodePageUrl,
@@ -203,6 +260,28 @@ object WebViewStreamSniffer {
                 isHls = isHls,
             )
         }
+
+        // 0ms Fast-Path #2: Player wrapper URL with direct stream in query parameter (e.g. giriGiriLove atom.php?url=...m3u8)
+        decodeVideoSource(episodePageUrl)?.let { decodedStream ->
+            val isHls = decodedStream.contains("m3u8", ignoreCase = true)
+            ruleEngine?.recordDiagnostic(
+                stage = "嗅探(参数秒解)",
+                ruleName = rule.name,
+                method = "DECODE",
+                url = episodePageUrl,
+                statusCode = 200,
+                durationMs = System.currentTimeMillis() - startMs,
+                outcome = "0ms 参数秒解 (${if (isHls) "HLS" else "MP4"})",
+                rawBody = decodedStream,
+            )
+            return SniffedMediaStream(
+                streamUrl = decodedStream,
+                referer = ruleReferer,
+                userAgent = resolvedUa,
+                isHls = isHls,
+            )
+        }
+
         if (!rule.useWebview) {
             return null
         }
@@ -210,7 +289,6 @@ object WebViewStreamSniffer {
         return withContext(Dispatchers.Main) {
             val resultDeferred = CompletableDeferred<SniffedMediaStream>()
             val webView = WebView(context.applicationContext)
-            val visitedIframes = mutableSetOf<String>()
 
             fun completeStream(streamUrl: String, forceHls: Boolean = false) {
                 if (resultDeferred.isCompleted) return
@@ -248,61 +326,46 @@ object WebViewStreamSniffer {
                 }
             }
 
-            val jsBridge = object {
-                @JavascriptInterface
-                fun onM3u8Found(rawUrl: String) {
-                    if (resultDeferred.isCompleted || rawUrl.isBlank()) return
-                    val abs = KazumiHtmlExtractor.resolveUrl(episodePageUrl, rawUrl)
-                    completeStream(abs, forceHls = true)
-                }
-
-                @JavascriptInterface
-                fun onVideoFound(rawUrl: String) {
-                    if (resultDeferred.isCompleted || rawUrl.isBlank()) return
-                    val abs = KazumiHtmlExtractor.resolveUrl(episodePageUrl, rawUrl)
-                    completeStream(abs, forceHls = abs.contains("m3u8", ignoreCase = true))
-                }
-
-                @JavascriptInterface
-                fun onIframeFound(rawUrl: String) {
-                    if (resultDeferred.isCompleted || rawUrl.isBlank()) return
-                    val abs = KazumiHtmlExtractor.resolveUrl(episodePageUrl, rawUrl)
-                    // First try Kazumi's decodeVideoSource on iframe query params
+            val jsBridge = KiraSniffJsBridge(
+                episodePageUrl = episodePageUrl,
+                onM3u8Callback = { abs -> completeStream(abs, forceHls = true) },
+                onVideoCallback = { abs -> completeStream(abs, forceHls = abs.contains("m3u8", ignoreCase = true)) },
+                onIframeCallback = { abs ->
+                    // Never destroy parent window (breaks MacCMS parent.MacPlayer); only decode embedded stream params
                     decodeVideoSource(abs)?.let { decoded ->
                         completeStream(decoded)
-                        return
                     }
-                    // Otherwise follow genuine player <iframe> at most 2 hops
-                    if (!resultDeferred.isCompleted &&
-                        (abs.startsWith("http://") || abs.startsWith("https://")) &&
-                        !blockedStaticRegex.containsMatchIn(abs) &&
-                        visitedIframes.size < 2 &&
-                        visitedIframes.add(abs) &&
-                        abs != episodePageUrl
-                    ) {
-                        webView.post {
-                            if (!resultDeferred.isCompleted) {
-                                webView.loadUrl(abs, mapOf("Referer" to episodePageUrl))
-                            }
-                        }
-                    }
-                }
-            }
+                },
+            )
 
             try {
+                CookieManager.getInstance().setAcceptCookie(true)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
                 webView.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
                     allowFileAccess = false
                     allowContentAccess = false
-                    mediaPlaybackRequiresUserGesture = true
-                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    mediaPlaybackRequiresUserGesture = false
+                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                     blockNetworkImage = true
                     loadsImagesAutomatically = false
                     javaScriptCanOpenWindowsAutomatically = false
                     userAgentString = resolvedUa
                 }
                 webView.addJavascriptInterface(jsBridge, "KiraSniff")
+
+                // Inject into ALL frames (main page + cross-origin player iframes) at DOCUMENT_START!
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                    runCatching {
+                        WebViewCompat.addDocumentStartJavaScript(
+                            webView,
+                            KAZUMI_BLOB_AND_VIDEO_HOOK_SCRIPT,
+                            setOf("*"),
+                        )
+                    }
+                }
 
                 webView.webViewClient = object : WebViewClient() {
                     override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
@@ -317,6 +380,17 @@ object WebViewStreamSniffer {
                         if (!resultDeferred.isCompleted) {
                             view?.evaluateJavascript(KAZUMI_BLOB_AND_VIDEO_HOOK_SCRIPT, null)
                         }
+                    }
+
+                    @SuppressLint("WebViewClientOnReceivedSslError")
+                    override fun onReceivedSslError(
+                        view: WebView?,
+                        handler: SslErrorHandler?,
+                        error: SslError?,
+                    ) {
+                        // Match Kazumi VideoWebviewAndroidImpl: third-party anime player iframes often
+                        // have incomplete intermediate CA chains; proceed only inside isolated headless sniffer.
+                        handler?.proceed()
                     }
 
                     override fun shouldInterceptRequest(
