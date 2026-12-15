@@ -10,6 +10,7 @@ import io.github.red060324.kirastream.domain.model.CalendarDay
 import io.github.red060324.kirastream.domain.model.CatalogError
 import io.github.red060324.kirastream.domain.model.CatalogResult
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
+import io.github.red060324.kirastream.domain.repository.PopularPage
 import retrofit2.HttpException
 import java.io.IOException
 
@@ -39,6 +40,30 @@ class CatalogRepositoryImpl(
                 val stale = ttlCache?.getCalendar(allowStale = true)?.takeIf { it.isNotEmpty() }
                 if (stale != null) CatalogResult.Success(stale) else remote
             }
+        }
+    }
+
+    override suspend fun getSeasonCalendar(year: Int, season: Int): CatalogResult<List<CalendarDay>> {
+        return runNormalized {
+            api.getCalendar(year = year, season = season).days.map { dayDto ->
+                val d = dayDto.toDomain()
+                d.copy(items = d.items.map { it.withAcceleratedCover() })
+            }
+        }
+    }
+
+    override suspend fun getPopular(
+        sort: String,
+        tag: String,
+        limit: Int,
+        offset: Int,
+    ): CatalogResult<PopularPage> {
+        return runNormalized {
+            val dto = api.getPopular(sort = sort, tag = tag, limit = limit, offset = offset)
+            PopularPage(
+                items = dto.items.map { it.toDomain().withAcceleratedCover() },
+                hasMore = dto.hasMore,
+            )
         }
     }
 

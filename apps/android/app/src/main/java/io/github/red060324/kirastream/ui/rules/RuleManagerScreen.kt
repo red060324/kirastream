@@ -47,8 +47,6 @@ import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.data.rule.RecommendedKazumiRules
 import io.github.red060324.kirastream.data.rule.RuleCatalogItem
 import io.github.red060324.kirastream.data.rule.RuleInstallStatus
-import io.github.red060324.kirastream.ui.theme.KiraSurface
-import io.github.red060324.kirastream.ui.theme.KiraTextMuted
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -151,7 +149,7 @@ fun RuleManagerScreen(
         ) {
             // 1. Kazumi-style Remote Rule Repository Browser (index.json + mirror toggle)
             Card(
-                colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
@@ -172,7 +170,7 @@ fun RuleManagerScreen(
                     Text(
                         text = "填入任意 Kazumi 格式规则仓库地址（默认指向你的 kirastream-rules 自有仓库），开启镜像后自动多线路容灾拉取。",
                         style = MaterialTheme.typography.bodySmall,
-                        color = KiraTextMuted,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     OutlinedTextField(
                         value = repoUrlInput,
@@ -195,7 +193,7 @@ fun RuleManagerScreen(
                             Text(
                                 text = "自动为 GitHub Raw 地址启用镜像代理",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = KiraTextMuted,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                         Switch(
@@ -331,13 +329,13 @@ fun RuleManagerScreen(
                                             }
                                         },
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (meta != null) MaterialTheme.colorScheme.primary else KiraTextMuted,
+                                        color = if (meta != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     if (meta != null) {
                                         Text(
                                             text = meta.summary,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = KiraTextMuted,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
                                 }
@@ -384,7 +382,7 @@ fun RuleManagerScreen(
 
             // 2. Installed Local Rules Management
             Card(
-                colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
@@ -417,7 +415,7 @@ fun RuleManagerScreen(
                         Text(
                             text = "暂无已安装规则。建议精选 4~6 条活跃规则，避免聚合检索变慢。",
                             style = MaterialTheme.typography.bodySmall,
-                            color = KiraTextMuted,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     } else {
                         installedRules.forEach { rule ->
@@ -435,7 +433,7 @@ fun RuleManagerScreen(
                                     Text(
                                         text = "${rule.baseURL} · ${if (rule.useWebview) "WebView 嗅探" else "直链"}",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = KiraTextMuted,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
                                 IconButton(onClick = { ruleStore.removeRule(rule.name) }) {

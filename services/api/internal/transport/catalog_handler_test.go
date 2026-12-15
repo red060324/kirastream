@@ -20,6 +20,19 @@ func (stubCatalogUC) GetCalendar(_ context.Context) ([]domain.CalendarDay, bool,
 	}, true, nil
 }
 
+func (stubCatalogUC) GetSeasonCalendar(_ context.Context, year, season int) ([]domain.CalendarDay, bool, error) {
+	if year < 1990 || season < 1 || season > 4 {
+		return nil, false, domain.ErrInvalidParam
+	}
+	return []domain.CalendarDay{
+		{Weekday: 6, WeekdayCn: "星期六", Items: []domain.AnimeSummary{{BgmID: 2, TitleCn: "往季热门番"}}},
+	}, false, nil
+}
+
+func (stubCatalogUC) GetPopular(_ context.Context, sortMode, tag string, limit, offset int) ([]domain.AnimeSummary, error) {
+	return []domain.AnimeSummary{{BgmID: 328609, TitleCn: "孤独摇滚！"}}, nil
+}
+
 func (stubCatalogUC) SyncCalendar(_ context.Context) (int, time.Time, error) {
 	return 12, time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC), nil
 }
@@ -79,6 +92,36 @@ func TestCatalogHandler_RoutesAndStatusCodes(t *testing.T) {
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/catalog/search", nil))
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400, got %d", rec.Code)
+		}
+	})
+
+	t.Run("GET popular returns 200 with items", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/catalog/popular?sort=heat&tag=%E6%97%A5%E5%B8%B8&limit=24&offset=0", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+		var resp transport.PopularResponse
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		if len(resp.Items) != 1 || resp.Items[0].BgmID != 328609 {
+			t.Fatalf("unexpected popular response: %+v", resp)
+		}
+	})
+
+	t.Run("GET calendar with historical year and season returns 200", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/catalog/calendar?year=2026&season=3", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+		var resp transport.CalendarResponse
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode failed: %v", err)
+		}
+		if resp.Source != "bangumi_season" || len(resp.Days) != 1 {
+			t.Fatalf("unexpected season calendar response: %+v", resp)
 		}
 	})
 }

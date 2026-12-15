@@ -5,6 +5,7 @@ import io.github.red060324.kirastream.data.remote.AnimeSummaryDto
 import io.github.red060324.kirastream.data.remote.CalendarDayDto
 import io.github.red060324.kirastream.data.remote.CalendarResponseDto
 import io.github.red060324.kirastream.data.remote.CatalogApi
+import io.github.red060324.kirastream.data.remote.PopularResponseDto
 import io.github.red060324.kirastream.data.remote.SearchResponseDto
 import io.github.red060324.kirastream.data.repository.CatalogRepositoryImpl
 import io.github.red060324.kirastream.domain.model.CatalogError
@@ -23,7 +24,7 @@ private class FakeCatalogApi(
     private val throwNotFound: Boolean = false,
     private val throwNetwork: Boolean = false,
 ) : CatalogApi {
-    override suspend fun getCalendar(): CalendarResponseDto {
+    override suspend fun getCalendar(year: Int?, season: Int?): CalendarResponseDto {
         if (throwNetwork) throw IOException("timeout")
         return CalendarResponseDto(
             days = listOf(
@@ -33,6 +34,18 @@ private class FakeCatalogApi(
                     items = listOf(AnimeSummaryDto(bgmId = 100L, title = "Demo", titleCn = "演示番", rating = 8.9)),
                 ),
             ),
+        )
+    }
+
+    override suspend fun getPopular(sort: String, tag: String, limit: Int, offset: Int): PopularResponseDto {
+        if (throwNetwork) throw IOException("timeout")
+        return PopularResponseDto(
+            sort = sort,
+            tag = tag,
+            items = listOf(AnimeSummaryDto(bgmId = 328609L, title = "Bocchi", titleCn = "孤独摇滚！", rating = 8.4, ratingCount = 41976)),
+            limit = limit,
+            offset = offset,
+            hasMore = true,
         )
     }
 
@@ -89,5 +102,19 @@ class CatalogRepositoryTest {
         val days = (result as CatalogResult.Success).data
         assertEquals(1, days.size)
         assertEquals("演示番", days[0].items[0].displayTitle)
+    }
+
+    @Test
+    fun getPopular_and_getSeasonCalendar_mapSuccessfully() = runTest {
+        val repo = CatalogRepositoryImpl(FakeCatalogApi())
+        val pop = repo.getPopular(sort = "heat", tag = "日常", limit = 24, offset = 0)
+        assertTrue(pop is CatalogResult.Success)
+        val page = (pop as CatalogResult.Success).data
+        assertTrue(page.hasMore)
+        assertEquals("孤独摇滚！", page.items[0].displayTitle)
+
+        val season = repo.getSeasonCalendar(year = 2026, season = 3)
+        assertTrue(season is CatalogResult.Success)
+        assertEquals(1, (season as CatalogResult.Success).data.size)
     }
 }

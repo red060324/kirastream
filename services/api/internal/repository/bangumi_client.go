@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -109,6 +110,22 @@ type bgmSearchResponse struct {
 	List    []bgmCalendarSubject `json:"list"`
 }
 
+type bgmV0SearchSubject struct {
+	ID     int64      `json:"id"`
+	Name   string     `json:"name"`
+	NameCn string     `json:"name_cn"`
+	Date   string     `json:"date"`
+	Image  string     `json:"image"`
+	Images *bgmImages `json:"images"`
+	Rating *bgmRating `json:"rating"`
+	Score  float64    `json:"score"`
+}
+
+type bgmV0SearchResponse struct {
+	Total int                  `json:"total"`
+	Data  []bgmV0SearchSubject `json:"data"`
+}
+
 func (c *BangumiClient) FetchCalendar(ctx context.Context) ([]domain.CalendarDay, error) {
 	var raw []bgmCalendarDay
 	if err := c.getJSON(ctx, "/calendar", &raw); err != nil {
@@ -122,6 +139,9 @@ func (c *BangumiClient) FetchCalendar(ctx context.Context) ([]domain.CalendarDay
 			items = append(items, toAnimeSummary(item, d.Weekday.ID))
 		}
 		sort.Slice(items, func(i, j int) bool {
+			if items[i].RatingCount != items[j].RatingCount {
+				return items[i].RatingCount > items[j].RatingCount
+			}
 			return items[i].Rating > items[j].Rating
 		})
 		days = append(days, domain.CalendarDay{
@@ -134,6 +154,164 @@ func (c *BangumiClient) FetchCalendar(ctx context.Context) ([]domain.CalendarDay
 		return days[i].Weekday < days[j].Weekday
 	})
 	return days, nil
+}
+
+// FetchPopular queries Bangumi v0 search subjects for trending/top-rated/tag-filtered anime feeds.
+func (c *BangumiClient) FetchPopular(ctx context.Context, sortMode, tag string, limit, offset int) ([]domain.AnimeSummary, int, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 24
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	bgmSort := "heat"
+	rankFilter := []string{">=0", "<=99999"}
+	tags := make([]string, 0, 2)
+	cleanTag := strings.TrimSpace(tag)
+	if cleanTag != "" {
+		tags = append(tags, cleanTag)
+	} else {
+		tags = append(tags, "日本")
+	}
+
+	filter := map[string]any{
+		"type": []int{2},
+		"tag":  tags,
+		"nsfw": false,
+	}
+
+	switch strings.ToLower(strings.TrimSpace(sortMode)) {
+	case "rank":
+		bgmSort = "rank"
+		rankFilter = []string{">0", "<=99999"}
+	case "recent":
+		bgmSort = "heat"
+		cutoff := time.Now().AddDate(-1, 0, 0).Format("2006-01-02")
+		filter["air_date"] = []string{">=" + cutoff}
+	default:
+		bgmSort = "heat"
+	}
+	filter["rank"] = rankFilter
+
+	payload := map[string]any{
+		"keyword": "",
+		"sort":    bgmSort,
+		"filter":  filter,
+	}
+	var resp bgmV0SearchResponse
+	path := fmt.Sprintf("/v0/search/subjects?limit=%d&offset=%d", limit, offset)
+	if err := c.postJSON(ctx, path, payload, &resp); err != nil {
+		return nil, 0, err
+	}
+
+	items := make([]domain.AnimeSummary, 0, len(resp.Data))
+	for _, s := range resp.Data {
+		items = append(items, toV0AnimeSummary(s))
+	}
+	return items, resp.Total, nil
+}
+
+// FetchSeasonCalendar queries Bangumi v0 search subjects for a specific historical year & season (1=Winter..4=Autumn).
+func (c *BangumiClient) FetchSeasonCalendar(ctx context.Context, year, season int) ([]domain.CalendarDay, error) {
+	startDate, endDate, err := seasonDateRange(year, season)
+	if err != nil {
+		return nil, err
+	}
+
+	payload := map[string]any{
+		"keyword": "",
+		"sort":    "heat",
+		"filter": map[string]any{
+			"type":     []int{2},
+			"tag":      []string{"日本"},
+			"air_date": []string{">=" + startDate, "<" + endDate},
+			"nsfw":     false,
+		},
+	}
+
+	var resp bgmV0SearchResponse
+	if err := c.postJSON(ctx, "/v0/search/subjects?limit=80&offset=0", payload, &resp); err != nil {
+		return nil, err
+	}
+
+	byDay := make(map[int][]domain.AnimeSummary, 7)
+	for _, s := range resp.Data {
+		summary := toV0AnimeSummary(s)
+		wd := summary.AirWeekday
+		if wd < 1 || wd > 7 {
+			wd = 1
+		}
+		byDay[wd] = append(byDay[wd], summary)
+	}
+
+	days := make([]domain.CalendarDay, 0, 7)
+	for wd := 1; wd <= 7; wd++ {
+		items := byDay[wd]
+		if items == nil {
+			items = []domain.AnimeSummary{}
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].RatingCount != items[j].RatingCount {
+				return items[i].RatingCount > items[j].RatingCount
+			}
+			return items[i].Rating > items[j].Rating
+		})
+		days = append(days, domain.CalendarDay{
+			Weekday:   wd,
+			WeekdayCn: weekdayNamesCn[wd],
+			Items:     items,
+		})
+	}
+	return days, nil
+}
+
+func seasonDateRange(year, season int) (string, string, error) {
+	if year < 1990 || year > 2100 {
+		return "", "", fmt.Errorf("%w: year out of range", domain.ErrInvalidParam)
+	}
+	switch season {
+	case 1:
+		return fmt.Sprintf("%04d-01-01", year), fmt.Sprintf("%04d-04-01", year), nil
+	case 2:
+		return fmt.Sprintf("%04d-04-01", year), fmt.Sprintf("%04d-07-01", year), nil
+	case 3:
+		return fmt.Sprintf("%04d-07-01", year), fmt.Sprintf("%04d-10-01", year), nil
+	case 4:
+		return fmt.Sprintf("%04d-10-01", year), fmt.Sprintf("%04d-01-01", year+1), nil
+	default:
+		return "", "", fmt.Errorf("%w: season must be 1..4", domain.ErrInvalidParam)
+	}
+}
+
+func toV0AnimeSummary(s bgmV0SearchSubject) domain.AnimeSummary {
+	var score float64
+	var total int
+	if s.Rating != nil {
+		score = s.Rating.Score
+		total = s.Rating.Total
+	}
+	if score == 0 && s.Score > 0 {
+		score = s.Score
+	}
+	cover := pickCoverURL(s.Images)
+	if cover == "" && strings.TrimSpace(s.Image) != "" {
+		cover = NormalizeCoverURL(s.Image)
+	}
+	wd := 1
+	if t, err := time.Parse("2006-01-02", strings.TrimSpace(s.Date)); err == nil {
+		wd = goWeekdayToISO(t.Weekday())
+	}
+	return domain.AnimeSummary{
+		BgmID:       s.ID,
+		Title:       s.Name,
+		TitleCn:     pickDisplayTitle(s.NameCn, s.Name),
+		CoverURL:    cover,
+		AirWeekday:  wd,
+		AirDate:     strings.TrimSpace(s.Date),
+		Rating:      score,
+		RatingCount: total,
+	}
 }
 
 func (c *BangumiClient) FetchAnimeDetail(ctx context.Context, bgmID int64) (*domain.AnimeDetail, error) {
@@ -260,6 +438,40 @@ func (c *BangumiClient) getJSON(ctx context.Context, path string, out any) error
 		return fmt.Errorf("%w: build request: %v", domain.ErrUpstreamUnavailable, err)
 	}
 	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %v", domain.ErrUpstreamUnavailable, err)
+	}
+	defer resp.Body.Close()
+
+	switch {
+	case resp.StatusCode == http.StatusNotFound:
+		return domain.ErrNotFound
+	case resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests:
+		return fmt.Errorf("%w: upstream status %d", domain.ErrUpstreamUnavailable, resp.StatusCode)
+	case resp.StatusCode < 200 || resp.StatusCode >= 300:
+		return fmt.Errorf("%w: unexpected status %d", domain.ErrUpstreamUnavailable, resp.StatusCode)
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("%w: decode response: %v", domain.ErrUpstreamUnavailable, err)
+	}
+	return nil
+}
+
+func (c *BangumiClient) postJSON(ctx context.Context, path string, body any, out any) error {
+	rawBody, err := json.Marshal(body)
+	if err != nil {
+		return fmt.Errorf("%w: encode request: %v", domain.ErrUpstreamUnavailable, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(rawBody))
+	if err != nil {
+		return fmt.Errorf("%w: build request: %v", domain.ErrUpstreamUnavailable, err)
+	}
+	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.httpClient.Do(req)

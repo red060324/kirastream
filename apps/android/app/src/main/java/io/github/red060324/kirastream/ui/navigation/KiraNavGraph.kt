@@ -2,13 +2,13 @@ package io.github.red060324.kirastream.ui.navigation
 
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -46,6 +46,7 @@ import io.github.red060324.kirastream.domain.repository.DanmakuRepository
 import io.github.red060324.kirastream.domain.repository.SyncRepository
 import io.github.red060324.kirastream.ui.calendar.CalendarScreen
 import io.github.red060324.kirastream.ui.calendar.CalendarViewModel
+import io.github.red060324.kirastream.ui.calendar.TimelineSortMode
 import io.github.red060324.kirastream.ui.designsystem.KiraOtaUpdateDialog
 import io.github.red060324.kirastream.ui.detail.DetailScreen
 import io.github.red060324.kirastream.ui.detail.DetailViewModel
@@ -53,7 +54,10 @@ import io.github.red060324.kirastream.ui.favorites.FavoritesScreen
 import io.github.red060324.kirastream.ui.history.HistoryScreen
 import io.github.red060324.kirastream.ui.onboarding.RuleOnboardingScreen
 import io.github.red060324.kirastream.ui.player.PlayerScreen
+import io.github.red060324.kirastream.ui.popular.PopularScreen
+import io.github.red060324.kirastream.ui.popular.PopularViewModel
 import io.github.red060324.kirastream.ui.rules.RuleManagerScreen
+import io.github.red060324.kirastream.ui.search.SearchMode
 import io.github.red060324.kirastream.ui.search.SearchScreen
 import io.github.red060324.kirastream.ui.search.SearchViewModel
 import io.github.red060324.kirastream.ui.settings.SettingsDetailSubScreen
@@ -95,7 +99,7 @@ fun KiraNavGraph(
         if (!settingsStore.isOnboardingCompleted() && ruleStore.getRules().isEmpty()) {
             "onboarding"
         } else {
-            "calendar"
+            "popular"
         }
     }
 
@@ -122,8 +126,8 @@ fun KiraNavGraph(
         onDismiss = { appUpdater.dismiss() },
     )
 
-    val showBottomBar = currentRoute == "calendar" ||
-        currentRoute == "search" ||
+    val showBottomBar = currentRoute == "popular" ||
+        currentRoute == "calendar" ||
         currentRoute == "favorites" ||
         currentRoute == "settings"
 
@@ -178,26 +182,26 @@ fun KiraNavGraph(
             if (showBottomBar) {
                 NavigationBar {
                     NavigationBarItem(
+                        selected = currentRoute == "popular",
+                        onClick = { selectTopLevelTab("popular") },
+                        icon = {
+                            Icon(
+                                if (currentRoute == "popular") Icons.Filled.Home else Icons.Outlined.Home,
+                                contentDescription = "推荐",
+                            )
+                        },
+                        label = { Text("推荐") },
+                    )
+                    NavigationBarItem(
                         selected = currentRoute == "calendar",
                         onClick = { selectTopLevelTab("calendar") },
                         icon = {
                             Icon(
                                 if (currentRoute == "calendar") Icons.Filled.CalendarMonth else Icons.Outlined.CalendarMonth,
-                                contentDescription = "放送",
+                                contentDescription = "时间表",
                             )
                         },
-                        label = { Text("放送") },
-                    )
-                    NavigationBarItem(
-                        selected = currentRoute == "search",
-                        onClick = { selectTopLevelTab("search") },
-                        icon = {
-                            Icon(
-                                if (currentRoute == "search") Icons.Filled.AutoAwesome else Icons.Outlined.AutoAwesome,
-                                contentDescription = "找番",
-                            )
-                        },
-                        label = { Text("找番") },
+                        label = { Text("时间表") },
                     )
                     NavigationBarItem(
                         selected = currentRoute == "favorites",
@@ -236,13 +240,13 @@ fun KiraNavGraph(
                     ruleStore = ruleStore,
                     ruleEngine = ruleEngine,
                     onCompleted = {
-                        navController.navigate("calendar") {
+                        navController.navigate("popular") {
                             popUpTo("onboarding") { inclusive = true }
                             launchSingleTop = true
                         }
                     },
                     onOpenRuleManager = {
-                        navController.navigate("calendar") {
+                        navController.navigate("popular") {
                             popUpTo("onboarding") { inclusive = true }
                             launchSingleTop = true
                         }
@@ -250,27 +254,49 @@ fun KiraNavGraph(
                     },
                 )
             }
-            composable("calendar") {
-                val vm: CalendarViewModel = viewModel(factory = CalendarViewModel.factory(catalogRepository))
-                CalendarScreen(
+            composable("popular") {
+                val vm: PopularViewModel = viewModel(factory = PopularViewModel.factory(catalogRepository))
+                PopularScreen(
                     viewModel = vm,
                     installedRulesCount = installedRules.size,
                     recentHistory = historyRecords,
                     onOpenOnboarding = { navController.navigate("onboarding") { launchSingleTop = true } },
+                    onOpenKeywordSearch = { navController.navigate("search/keyword") { launchSingleTop = true } },
+                    onOpenAiSearch = { navController.navigate("search/ai") { launchSingleTop = true } },
+                    onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
+                )
+            }
+            composable("calendar") {
+                val vm: CalendarViewModel = viewModel(
+                    factory = CalendarViewModel.factory(
+                        repository = catalogRepository,
+                        initialSortMode = TimelineSortMode.fromKey(settings.timelineSortMode),
+                        onPersistSortMode = { mode -> settingsStore.setTimelineSortMode(mode.key) },
+                    ),
+                )
+                CalendarScreen(
+                    viewModel = vm,
                     onJoinWatchParty = { code -> joinWatchPartyByCode(code) },
                     joinRoomError = joinRoomError,
                     onDismissJoinRoomError = { joinRoomError = null },
                     onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
                 )
             }
-            composable("search") {
+            composable(
+                route = "search/{mode}",
+                arguments = listOf(navArgument("mode") { type = NavType.StringType }),
+            ) { entry ->
+                val rawMode = entry.arguments?.getString("mode").orEmpty()
+                val startMode = if (rawMode == "keyword") SearchMode.KEYWORD else SearchMode.AI_SEMANTIC
                 val vm: SearchViewModel = viewModel(
                     factory = SearchViewModel.factory(catalogRepository, aiRepository),
                 )
                 SearchScreen(
                     viewModel = vm,
+                    initialMode = startMode,
                     prefillAiPrompt = pendingAiSearchPrompt,
                     onConsumePrefillPrompt = { pendingAiSearchPrompt = null },
+                    onBack = { navController.popBackStack() },
                     onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
                 )
             }
@@ -345,7 +371,7 @@ fun KiraNavGraph(
                     },
                     onFindSimilarWithAi = { aiPrompt ->
                         pendingAiSearchPrompt = aiPrompt
-                        selectTopLevelTab("search")
+                        navController.navigate("search/ai") { launchSingleTop = true }
                     },
                 )
             }

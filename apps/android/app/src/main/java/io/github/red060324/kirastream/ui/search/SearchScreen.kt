@@ -26,15 +26,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -66,16 +72,33 @@ private val AI_INSPIRATION_PROMPTS = listOf(
     "多线叙事伏笔精妙、结局神反转的冷门佳作",
 )
 
-@OptIn(ExperimentalLayoutApi::class)
+private val AI_QUICK_MODIFIERS = listOf(
+    "零刀子",
+    "智商在线",
+    "作画炸裂",
+    "已完结",
+    "节奏轻快",
+    "近五年高分",
+)
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun SearchScreen(
     viewModel: SearchViewModel,
+    initialMode: SearchMode? = null,
     prefillAiPrompt: String? = null,
     onConsumePrefillPrompt: () -> Unit = {},
+    onBack: (() -> Unit)? = null,
     onAnimeClick: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+
+    LaunchedEffect(initialMode) {
+        if (initialMode != null) {
+            viewModel.setMode(initialMode)
+        }
+    }
 
     LaunchedEffect(prefillAiPrompt) {
         val p = prefillAiPrompt?.trim()
@@ -86,29 +109,56 @@ fun SearchScreen(
     }
 
     Column(modifier = modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-        Text(
-            text = "找番",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(top = 12.dp, bottom = 8.dp),
-        )
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(
-                selected = state.mode == SearchMode.AI_SEMANTIC,
-                onClick = { viewModel.setMode(SearchMode.AI_SEMANTIC) },
-                leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                label = { Text("AI 语义导视") },
-            )
-            FilterChip(
-                selected = state.mode == SearchMode.KEYWORD,
-                onClick = { viewModel.setMode(SearchMode.KEYWORD) },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                label = { Text("精确搜番名") },
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 10.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (onBack != null) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                }
+            }
+            Text(
+                text = "搜索与 AI 找番",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
             )
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+            SegmentedButton(
+                selected = state.mode == SearchMode.AI_SEMANTIC,
+                onClick = { viewModel.setMode(SearchMode.AI_SEMANTIC) },
+                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                icon = {
+                    Icon(
+                        imageVector = Icons.Default.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                },
+            ) {
+                Text("AI 语义导视")
+            }
+            SegmentedButton(
+                selected = state.mode == SearchMode.KEYWORD,
+                onClick = { viewModel.setMode(SearchMode.KEYWORD) },
+                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                icon = {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                },
+            ) {
+                Text("精确搜番名")
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -209,9 +259,33 @@ fun SearchScreen(
             }
             else -> {
                 // Calm inspiration state for AI semantic discovery
-                Column(modifier = Modifier.padding(top = 8.dp)) {
+                Column(modifier = Modifier.padding(top = 6.dp)) {
+                    if (state.mode == SearchMode.AI_SEMANTIC) {
+                        Text(
+                            text = "点选氛围 / 排雷条件快速拼装",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            AI_QUICK_MODIFIERS.forEach { tag ->
+                                AssistChip(
+                                    onClick = {
+                                        val next = if (state.query.isBlank()) tag else "${state.query.trim()}，$tag"
+                                        viewModel.onQueryChange(next)
+                                    },
+                                    label = { Text("+ $tag", style = MaterialTheme.typography.labelMedium) },
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(14.dp))
+                    }
                     Text(
-                        text = "试试这样问 AI 导视",
+                        text = if (state.mode == SearchMode.AI_SEMANTIC) "试试这样问 AI 导视" else "热门搜索示例",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,

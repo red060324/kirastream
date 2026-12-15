@@ -12,7 +12,18 @@ import java.util.concurrent.TimeUnit
 
 interface CatalogApi {
     @GET("api/v1/catalog/calendar")
-    suspend fun getCalendar(): CalendarResponseDto
+    suspend fun getCalendar(
+        @Query("year") year: Int? = null,
+        @Query("season") season: Int? = null,
+    ): CalendarResponseDto
+
+    @GET("api/v1/catalog/popular")
+    suspend fun getPopular(
+        @Query("sort") sort: String = "heat",
+        @Query("tag") tag: String = "",
+        @Query("limit") limit: Int = 24,
+        @Query("offset") offset: Int = 0,
+    ): PopularResponseDto
 
     @GET("api/v1/catalog/animes/{bgmId}")
     suspend fun getAnimeDetail(@Path("bgmId") bgmId: Long): AnimeDetailResponseDto

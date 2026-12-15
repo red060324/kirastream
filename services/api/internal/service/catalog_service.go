@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/red060324/kirastream/services/api/internal/domain"
@@ -34,18 +35,34 @@ type CatalogCacheStore interface {
 	SetSearch(key string, items []domain.AnimeSummary, ttl time.Duration)
 }
 
+type PopularUpstreamProvider interface {
+	FetchPopular(ctx context.Context, sortMode, tag string, limit, offset int) ([]domain.AnimeSummary, int, error)
+}
+
+type SeasonCalendarUpstreamProvider interface {
+	FetchSeasonCalendar(ctx context.Context, year, season int) ([]domain.CalendarDay, error)
+}
+
+type seasonCacheItem struct {
+	days      []domain.CalendarDay
+	expiresAt time.Time
+}
+
 type CatalogService struct {
-	upstream   UpstreamCatalogProvider
-	store      CatalogCacheStore
-	sfCalendar singleflight.Group[[]domain.CalendarDay]
-	sfDetail   singleflight.Group[*domain.AnimeDetail]
-	sfSearch   singleflight.Group[[]domain.AnimeSummary]
+	upstream    UpstreamCatalogProvider
+	store       CatalogCacheStore
+	sfCalendar  singleflight.Group[[]domain.CalendarDay]
+	sfDetail    singleflight.Group[*domain.AnimeDetail]
+	sfSearch    singleflight.Group[[]domain.AnimeSummary]
+	seasonMu    sync.RWMutex
+	seasonCache map[string]seasonCacheItem
 }
 
 func NewCatalogService(upstream UpstreamCatalogProvider, store CatalogCacheStore) *CatalogService {
 	return &CatalogService{
-		upstream: upstream,
-		store:    store,
+		upstream:    upstream,
+		store:       store,
+		seasonCache: make(map[string]seasonCacheItem),
 	}
 }
 
@@ -147,4 +164,79 @@ func (s *CatalogService) SearchAnimes(ctx context.Context, rawQuery string, limi
 		return nil, err
 	}
 	return items, nil
+}
+
+func (s *CatalogService) GetPopular(ctx context.Context, sortMode, tag string, limit, offset int) ([]domain.AnimeSummary, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 24
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	cleanSort := strings.ToLower(strings.TrimSpace(sortMode))
+	if cleanSort == "" {
+		cleanSort = "heat"
+	}
+	cleanTag := strings.TrimSpace(tag)
+	cacheKey := fmt.Sprintf("popular:%s:%s:%d:%d", cleanSort, strings.ToLower(cleanTag), limit, offset)
+	if cached, ok := s.store.GetSearch(cacheKey); ok {
+		return cached, nil
+	}
+
+	pp, ok := s.upstream.(PopularUpstreamProvider)
+	if !ok {
+		return nil, fmt.Errorf("%w: popular feed not supported by upstream", domain.ErrUpstreamUnavailable)
+	}
+
+	items, err, _ := s.sfSearch.Do(cacheKey, func() ([]domain.AnimeSummary, error) {
+		fetched, _, err := pp.FetchPopular(ctx, cleanSort, cleanTag, limit, offset)
+		if err != nil {
+			return nil, err
+		}
+		s.store.SetSearch(cacheKey, fetched, 15*time.Minute)
+		return fetched, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (s *CatalogService) GetSeasonCalendar(ctx context.Context, year, season int) ([]domain.CalendarDay, bool, error) {
+	if year < 1990 || year > 2100 || season < 1 || season > 4 {
+		return nil, false, fmt.Errorf("%w: invalid year or season", domain.ErrInvalidParam)
+	}
+	key := fmt.Sprintf("season:%04d:%d", year, season)
+	s.seasonMu.RLock()
+	cached, exists := s.seasonCache[key]
+	s.seasonMu.RUnlock()
+	if exists && time.Now().Before(cached.expiresAt) {
+		return cached.days, true, nil
+	}
+
+	sp, ok := s.upstream.(SeasonCalendarUpstreamProvider)
+	if !ok {
+		return nil, false, fmt.Errorf("%w: season calendar not supported by upstream", domain.ErrUpstreamUnavailable)
+	}
+
+	days, err, _ := s.sfCalendar.Do(key, func() ([]domain.CalendarDay, error) {
+		fetched, err := sp.FetchSeasonCalendar(ctx, year, season)
+		if err != nil {
+			if exists {
+				return cached.days, nil
+			}
+			return nil, err
+		}
+		s.seasonMu.Lock()
+		s.seasonCache[key] = seasonCacheItem{
+			days:      fetched,
+			expiresAt: time.Now().Add(repository.CalendarCacheTTL),
+		}
+		s.seasonMu.Unlock()
+		return fetched, nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return days, false, nil
 }

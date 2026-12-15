@@ -13,9 +13,20 @@ import (
 
 type CatalogUsecase interface {
 	GetCalendar(ctx context.Context) ([]domain.CalendarDay, bool, error)
+	GetSeasonCalendar(ctx context.Context, year, season int) ([]domain.CalendarDay, bool, error)
+	GetPopular(ctx context.Context, sortMode, tag string, limit, offset int) ([]domain.AnimeSummary, error)
 	SyncCalendar(ctx context.Context) (int, time.Time, error)
 	GetAnimeDetail(ctx context.Context, bgmID int64) (*domain.AnimeDetail, error)
 	SearchAnimes(ctx context.Context, rawQuery string, limit int) ([]domain.AnimeSummary, error)
+}
+
+type PopularResponse struct {
+	Sort    string                `json:"sort"`
+	Tag     string                `json:"tag"`
+	Items   []domain.AnimeSummary `json:"items"`
+	Limit   int                   `json:"limit"`
+	Offset  int                   `json:"offset"`
+	HasMore bool                  `json:"hasMore"`
 }
 
 type ErrorResponse struct {
@@ -50,12 +61,38 @@ func NewCatalogHandler(uc CatalogUsecase) *CatalogHandler {
 
 func (h *CatalogHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/catalog/calendar", h.handleCalendar)
+	mux.HandleFunc("GET /api/v1/catalog/popular", h.handlePopular)
 	mux.HandleFunc("GET /api/v1/catalog/animes/{bgmId}", h.handleAnimeDetail)
 	mux.HandleFunc("GET /api/v1/catalog/search", h.handleSearch)
 	mux.HandleFunc("POST /api/v1/catalog/sync", h.handleSync)
 }
 
 func (h *CatalogHandler) handleCalendar(w http.ResponseWriter, r *http.Request) {
+	rawYear := r.URL.Query().Get("year")
+	rawSeason := r.URL.Query().Get("season")
+	if rawYear != "" && rawSeason != "" {
+		year, errY := strconv.Atoi(rawYear)
+		season, errS := strconv.Atoi(rawSeason)
+		if errY != nil || errS != nil {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{
+				Code:    "INVALID_PARAM",
+				Message: "year and season must be integers",
+			})
+			return
+		}
+		days, cached, err := h.uc.GetSeasonCalendar(r.Context(), year, season)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, CalendarResponse{
+			Days:   days,
+			Source: "bangumi_season",
+			Cached: cached,
+		})
+		return
+	}
+
 	days, cached, err := h.uc.GetCalendar(r.Context())
 	if err != nil {
 		writeDomainError(w, err)
@@ -65,6 +102,40 @@ func (h *CatalogHandler) handleCalendar(w http.ResponseWriter, r *http.Request) 
 		Days:   days,
 		Source: "bangumi",
 		Cached: cached,
+	})
+}
+
+func (h *CatalogHandler) handlePopular(w http.ResponseWriter, r *http.Request) {
+	sortMode := r.URL.Query().Get("sort")
+	if sortMode == "" {
+		sortMode = "heat"
+	}
+	tag := r.URL.Query().Get("tag")
+	limit := 24
+	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil {
+			limit = parsed
+		}
+	}
+	offset := 0
+	if rawOffset := r.URL.Query().Get("offset"); rawOffset != "" {
+		if parsed, err := strconv.Atoi(rawOffset); err == nil && parsed >= 0 {
+			offset = parsed
+		}
+	}
+
+	items, err := h.uc.GetPopular(r.Context(), sortMode, tag, limit, offset)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, PopularResponse{
+		Sort:    sortMode,
+		Tag:     tag,
+		Items:   items,
+		Limit:   limit,
+		Offset:  offset,
+		HasMore: len(items) >= limit,
 	})
 }
 

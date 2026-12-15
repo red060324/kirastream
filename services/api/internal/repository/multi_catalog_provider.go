@@ -107,6 +107,56 @@ func (m *MultiCatalogProvider) SearchAnimes(ctx context.Context, keyword string,
 	return []domain.AnimeSummary{}, nil
 }
 
+type popularProvider interface {
+	FetchPopular(ctx context.Context, sortMode, tag string, limit, offset int) ([]domain.AnimeSummary, int, error)
+}
+
+type seasonCalendarProvider interface {
+	FetchSeasonCalendar(ctx context.Context, year, season int) ([]domain.CalendarDay, error)
+}
+
+func (m *MultiCatalogProvider) FetchPopular(ctx context.Context, sortMode, tag string, limit, offset int) ([]domain.AnimeSummary, int, error) {
+	var lastErr error
+	for _, p := range m.providers {
+		pp, ok := p.(popularProvider)
+		if !ok {
+			continue
+		}
+		items, total, err := pp.FetchPopular(ctx, sortMode, tag, limit, offset)
+		if err == nil && len(items) > 0 {
+			return items, total, nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+	}
+	if lastErr != nil {
+		return nil, 0, lastErr
+	}
+	return []domain.AnimeSummary{}, 0, nil
+}
+
+func (m *MultiCatalogProvider) FetchSeasonCalendar(ctx context.Context, year, season int) ([]domain.CalendarDay, error) {
+	var lastErr error
+	for _, p := range m.providers {
+		sp, ok := p.(seasonCalendarProvider)
+		if !ok {
+			continue
+		}
+		days, err := sp.FetchSeasonCalendar(ctx, year, season)
+		if err == nil && len(days) > 0 {
+			return days, nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+	}
+	if lastErr == nil {
+		lastErr = domain.ErrUpstreamUnavailable
+	}
+	return nil, lastErr
+}
+
 // AniListMeta holds cover, rating, description, genres, and episode counts cached from AniList.
 type AniListMeta struct {
 	ID          int64

@@ -50,8 +50,6 @@ import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.data.rule.RecommendedKazumiRules
 import io.github.red060324.kirastream.data.rule.RuleCatalogItem
-import io.github.red060324.kirastream.ui.theme.KiraSurface
-import io.github.red060324.kirastream.ui.theme.KiraTextMuted
 import kotlinx.coroutines.launch
 
 /**
@@ -153,7 +151,7 @@ fun RuleOnboardingScreen(
             if (currentStep == 1) {
                 // Step 1: Mirror & Rule Repository Configuration (Kazumi mirror_settings_step)
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
@@ -178,7 +176,7 @@ fun RuleOnboardingScreen(
                         Text(
                             text = "KiraStream 客户端保持纯净，不内置第三方片源。配置兼容 Kazumi 的远程规则仓库（index.json）后，即可按需拉取最新活跃规则。",
                             style = MaterialTheme.typography.bodySmall,
-                            color = KiraTextMuted,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         OutlinedTextField(
                             value = repoUrlInput,
@@ -211,7 +209,7 @@ fun RuleOnboardingScreen(
                 }
 
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
@@ -230,7 +228,7 @@ fun RuleOnboardingScreen(
                             Text(
                                 text = "国内网络建议开启，自动通过镜像代理拉取 GitHub Raw 规则索引与 JSON 文件",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = KiraTextMuted,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                         Switch(
@@ -269,7 +267,7 @@ fun RuleOnboardingScreen(
             } else {
                 // Step 2: Live Remote Catalog Selection & Batch Install
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
@@ -294,7 +292,7 @@ fun RuleOnboardingScreen(
                         Text(
                             text = "已从远程仓库实时拉取目录，推荐主力源已置顶并默认勾选（建议精选 4~6 条，避免聚合检索变慢）。",
                             style = MaterialTheme.typography.bodySmall,
-                            color = KiraTextMuted,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         if (catalogItems.isNotEmpty()) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -333,14 +331,14 @@ fun RuleOnboardingScreen(
                                 Text(
                                     text = if (useMirror) "正在通过镜像拉取规则目录..." else "正在拉取规则目录...",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = KiraTextMuted,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                         }
                     }
                     catalogError != null -> {
                         Card(
-                            colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(
@@ -374,7 +372,7 @@ fun RuleOnboardingScreen(
                             val checked = item.name in selectedNames
                             val meta = RecommendedKazumiRules.findMeta(item.name)
                             Card(
-                                colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable(enabled = !isInstalling) {
@@ -416,7 +414,7 @@ fun RuleOnboardingScreen(
                                             Text(
                                                 text = "v${item.version}",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = KiraTextMuted,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                         }
                                         if (meta != null) {
@@ -429,7 +427,7 @@ fun RuleOnboardingScreen(
                                             Text(
                                                 text = "作者：${item.author}",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = KiraTextMuted,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                         }
                                     }

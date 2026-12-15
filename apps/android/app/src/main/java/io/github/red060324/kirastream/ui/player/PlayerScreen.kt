@@ -115,9 +115,6 @@ import io.github.red060324.kirastream.ui.player.danmaku.DanmakuOverlay
 import io.github.red060324.kirastream.ui.player.danmaku.DanmakuTrackScheduler
 import io.github.red060324.kirastream.ui.player.danmaku.ScheduledDanmaku
 import io.github.red060324.kirastream.ui.theme.KiraAmber
-import io.github.red060324.kirastream.ui.theme.KiraIndigoLight
-import io.github.red060324.kirastream.ui.theme.KiraSurface
-import io.github.red060324.kirastream.ui.theme.KiraTextMuted
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -1066,7 +1063,7 @@ fun PlayerScreen(
                         PlayerPanelTab.WATCH_PARTY -> {
                             if (connectedRoomCode == null) {
                                 Card(
-                                    colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Column(
@@ -1081,7 +1078,7 @@ fun PlayerScreen(
                                         Text(
                                             text = "创建私密房间后一键分享链接给好友，好友点击链接（或输入 6 位房间号）即可直接进入当前剧集，与你同步进度并实时聊天。",
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = KiraTextMuted,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                         partyErrorMsg?.let { err ->
                                             Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
@@ -1147,7 +1144,7 @@ fun PlayerScreen(
                                 }
                             } else {
                                 Card(
-                                    colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Row(
@@ -1168,7 +1165,7 @@ fun PlayerScreen(
                                                 Text(
                                                     text = "成员：${partyMembers.joinToString("、")}",
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = KiraTextMuted,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1,
                                                 )
                                             }
@@ -1197,7 +1194,7 @@ fun PlayerScreen(
                                         .weight(1f)
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(12.dp))
-                                        .background(KiraSurface)
+                                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
                                         .padding(horizontal = 12.dp, vertical = 8.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
@@ -1206,7 +1203,7 @@ fun PlayerScreen(
                                             Text(
                                                 text = "✦ ${msg.content}",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = KiraTextMuted,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                         } else {
                                             Row(verticalAlignment = Alignment.Top) {
@@ -1214,7 +1211,7 @@ fun PlayerScreen(
                                                     text = "${msg.sender}：",
                                                     style = MaterialTheme.typography.bodySmall,
                                                     fontWeight = FontWeight.SemiBold,
-                                                    color = if (msg.sender == myNickname) KiraAmber else KiraIndigoLight,
+                                                    color = if (msg.sender == myNickname) KiraAmber else MaterialTheme.colorScheme.primary,
                                                 )
                                                 Text(
                                                     text = msg.content,

@@ -67,6 +67,16 @@ data class SearchResponseDto(
     val total: Int = 0,
 )
 
+@Serializable
+data class PopularResponseDto(
+    val sort: String = "heat",
+    val tag: String = "",
+    val items: List<AnimeSummaryDto> = emptyList(),
+    val limit: Int = 24,
+    val offset: Int = 0,
+    val hasMore: Boolean = false,
+)
+
 fun AnimeSummaryDto.toDomain(): AnimeSummary = AnimeSummary(
     bgmId = bgmId,
     title = title,
