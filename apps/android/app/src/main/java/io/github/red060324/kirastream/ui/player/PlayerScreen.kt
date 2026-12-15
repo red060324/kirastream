@@ -682,7 +682,29 @@ fun PlayerScreen(
         topBar = {
             if (!isFullscreen) {
                 TopAppBar(
-                    title = { Text(displayTitle, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    title = {
+                        Column {
+                            Text(
+                                text = payload.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val subInfo = listOfNotNull(
+                                activeEpisodeObj?.title,
+                                rule?.name,
+                            ).filter { it.isNotBlank() }.joinToString(" · ")
+                            if (subInfo.isNotBlank()) {
+                                Text(
+                                    text = subInfo,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    },
                     navigationIcon = {
                         IconButton(onClick = onBack) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")

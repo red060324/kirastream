@@ -267,4 +267,57 @@ class KazumiRuleEngineTest {
         assertEquals(1, hits.size)
         assertEquals("9981", hits[0].detailUrl)
     }
+
+    @Test
+    fun `KazumiHtmlExtractor scopes multi-branch union XPaths to road container and filters non-navigable hrefs`() {
+        val dm84StyleRule = KazumiRule(
+            name = "DM84Style",
+            baseURL = "https://dm84.top/",
+            searchURL = "https://dm84.top/s----------.html?wd=@keyword",
+            searchList = "//ul[@class='v_list']/li",
+            searchName = "//a[@class='title']",
+            searchResult = "//a[@class='title']",
+            chapterRoads = "//div[@id='play_list']/ul",
+            chapterResult = "//a[text()='1']/parent::li/a | //a[text()='1']/parent::li/following-sibling::li/a | //a[text()='1']/parent::li/preceding-sibling::li/a | //li/a",
+        )
+
+        val html = """
+            <html><body>
+              <ul class="top_nav">
+                <li><a href="/">首页</a></li>
+                <li><a href="/guoman/">国漫</a></li>
+                <li><a href="/riman/">日漫</a></li>
+              </ul>
+              <div id="play_list">
+                <ul class="empty_road">
+                  <li><a href="javascript:void(0)">查看更多</a></li>
+                </ul>
+                <ul class="play_ul">
+                  <li><a href="/p/4925-1-1.html">1</a></li>
+                  <li><a href="/p/4925-1-2.html">2</a></li>
+                  <li><a href="/p/4925-1-3.html">3</a></li>
+                  <li><a href="javascript:showMore()">查看更多</a></li>
+                  <li><a href="#more">展开</a></li>
+                  <li><a>无链接占位</a></li>
+                </ul>
+              </div>
+              <ul class="footer_links">
+                <li><a href="javascript:;">查看更多</a></li>
+              </ul>
+            </body></html>
+        """.trimIndent()
+
+        val roads = KazumiHtmlExtractor.parseChapterRoads(html, dm84StyleRule)
+        assertEquals(1, roads.size)
+        assertEquals("线路 1", roads[0].name)
+        assertEquals(listOf("1", "2", "3"), roads[0].episodes.map { it.title })
+        assertEquals(
+            listOf(
+                "https://dm84.top/p/4925-1-1.html",
+                "https://dm84.top/p/4925-1-2.html",
+                "https://dm84.top/p/4925-1-3.html",
+            ),
+            roads[0].episodes.map { it.url },
+        )
+    }
 }
