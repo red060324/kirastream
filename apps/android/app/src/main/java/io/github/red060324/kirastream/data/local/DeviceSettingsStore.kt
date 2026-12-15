@@ -13,8 +13,13 @@ data class DeviceSettings(
     val ruleRepoUrl: String,
     val ruleRepoMirrorEnabled: Boolean,
     val defaultPlaybackSpeed: Float,
+    val autoPlayNext: Boolean,
+    val danmakuEnabled: Boolean,
     val danmakuOpacity: Float,
+    val danmakuAreaFraction: Float,
+    val spoilerShieldEnabled: Boolean,
     val adBlockerEnabled: Boolean,
+    val pureBlackDarkTheme: Boolean,
     val onboardingCompleted: Boolean,
 )
 
@@ -65,8 +70,13 @@ class DeviceSettingsStore(context: Context) {
         ruleRepoUrl = getRuleRepoUrl(),
         ruleRepoMirrorEnabled = isRuleRepoMirrorEnabled(),
         defaultPlaybackSpeed = getDefaultPlaybackSpeed(),
+        autoPlayNext = isAutoPlayNextEnabled(),
+        danmakuEnabled = isDanmakuEnabled(),
         danmakuOpacity = getDanmakuOpacity(),
+        danmakuAreaFraction = getDanmakuAreaFraction(),
+        spoilerShieldEnabled = isSpoilerShieldEnabled(),
         adBlockerEnabled = isAdBlockerEnabled(),
+        pureBlackDarkTheme = isPureBlackDarkTheme(),
         onboardingCompleted = isOnboardingCompleted(),
     )
 
@@ -131,6 +141,20 @@ class DeviceSettingsStore(context: Context) {
         emit()
     }
 
+    fun isAutoPlayNextEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_PLAY_NEXT, true)
+
+    fun setAutoPlayNextEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_PLAY_NEXT, enabled).apply()
+        emit()
+    }
+
+    fun isDanmakuEnabled(): Boolean = prefs.getBoolean(KEY_DANMAKU_ENABLED, true)
+
+    fun setDanmakuEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DANMAKU_ENABLED, enabled).apply()
+        emit()
+    }
+
     fun getDanmakuOpacity(): Float =
         prefs.getFloat(KEY_DANMAKU_OPACITY, 0.9f).coerceIn(0.3f, 1.0f)
 
@@ -139,10 +163,32 @@ class DeviceSettingsStore(context: Context) {
         emit()
     }
 
+    fun getDanmakuAreaFraction(): Float =
+        prefs.getFloat(KEY_DANMAKU_AREA, 0.5f).coerceIn(0.25f, 1.0f)
+
+    fun setDanmakuAreaFraction(fraction: Float) {
+        prefs.edit().putFloat(KEY_DANMAKU_AREA, fraction.coerceIn(0.25f, 1.0f)).apply()
+        emit()
+    }
+
+    fun isSpoilerShieldEnabled(): Boolean = prefs.getBoolean(KEY_SPOILER_SHIELD, true)
+
+    fun setSpoilerShieldEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SPOILER_SHIELD, enabled).apply()
+        emit()
+    }
+
     fun isAdBlockerEnabled(): Boolean = prefs.getBoolean(KEY_AD_BLOCKER, true)
 
     fun setAdBlockerEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AD_BLOCKER, enabled).apply()
+        emit()
+    }
+
+    fun isPureBlackDarkTheme(): Boolean = prefs.getBoolean(KEY_PURE_BLACK, false)
+
+    fun setPureBlackDarkTheme(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_PURE_BLACK, enabled).apply()
         emit()
     }
 
@@ -160,8 +206,13 @@ class DeviceSettingsStore(context: Context) {
         private const val KEY_RULE_REPO_URL = "rule_repo_url"
         private const val KEY_RULE_REPO_MIRROR = "rule_repo_mirror_enabled"
         private const val KEY_PLAYBACK_SPEED = "playback_speed"
+        private const val KEY_AUTO_PLAY_NEXT = "auto_play_next"
+        private const val KEY_DANMAKU_ENABLED = "danmaku_enabled"
         private const val KEY_DANMAKU_OPACITY = "danmaku_opacity"
+        private const val KEY_DANMAKU_AREA = "danmaku_area_fraction"
+        private const val KEY_SPOILER_SHIELD = "spoiler_shield_enabled"
         private const val KEY_AD_BLOCKER = "ad_blocker_enabled"
+        private const val KEY_PURE_BLACK = "pure_black_dark_theme"
         private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
     }
 }

@@ -9,6 +9,8 @@ data class PlaybackLaunchPayload(
     val bgmId: Long = 0L,
     val episodeId: Long = 1L,
     val title: String = "KiraStream 播放",
+    val coverUrl: String = "",
+    val detailUrl: String = "",
     val streamUrl: String = "",
     val referer: String? = null,
     val userAgent: String? = null,
@@ -18,6 +20,7 @@ data class PlaybackLaunchPayload(
     val roads: List<RuleChapterRoad> = emptyList(),
     val initialRoadIndex: Int = 0,
     val initialEpisodeIndex: Int = 0,
+    val initialPositionMs: Long = 0L,
     val watchRoomCode: String? = null,
 )
 

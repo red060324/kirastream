@@ -22,8 +22,9 @@ class MainActivity : ComponentActivity() {
         val app = application as KiraStreamApp
         setContent {
             val appContainer by app.containerFlow.collectAsStateWithLifecycle()
+            val settings by app.settingsStore.settingsFlow.collectAsStateWithLifecycle()
             val pendingRoomCode by pendingWatchRoomFlow.collectAsStateWithLifecycle()
-            KiraStreamTheme {
+            KiraStreamTheme(pureBlack = settings.pureBlackDarkTheme) {
                 KiraNavGraph(
                     apiBaseUrl = appContainer.apiBaseUrl,
                     catalogRepository = appContainer.catalogRepository,
@@ -32,7 +33,10 @@ class MainActivity : ComponentActivity() {
                     aiRepository = appContainer.aiRepository,
                     settingsStore = app.settingsStore,
                     ruleStore = app.ruleStore,
+                    libraryStore = app.libraryStore,
+                    catalogTtlCache = app.catalogTtlCache,
                     ruleEngine = app.ruleEngine,
+                    appUpdater = app.appUpdater,
                     pendingWatchRoomCode = pendingRoomCode,
                     onConsumeWatchRoomCode = { pendingWatchRoomFlow.value = null },
                     onApiBaseUrlChanged = { app.reloadContainer() },

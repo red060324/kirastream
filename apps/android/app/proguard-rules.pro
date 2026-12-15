@@ -2,14 +2,11 @@
 -keepattributes *Annotation*, InnerClasses, Signature, Exceptions, RuntimeVisibleAnnotations
 -dontnote kotlinx.serialization.AnnotationsKt
 
--keep,includedescriptorclasses class io.github.red060324.kirastream.data.remote.**$$serializer { *; }
--keepclassmembers class io.github.red060324.kirastream.data.remote.** {
+-keep,includedescriptorclasses class io.github.red060324.kirastream.data.**$$serializer { *; }
+-keepclassmembers class io.github.red060324.kirastream.data.** {
     *** Companion;
 }
--keep,includedescriptorclasses class io.github.red060324.kirastream.data.rule.**$$serializer { *; }
--keepclassmembers class io.github.red060324.kirastream.data.rule.** {
-    *** Companion;
-}
+-keep class io.github.red060324.kirastream.data.local.FavoriteStatus { *; }
 -keepclasseswithmembers class io.github.red060324.kirastream.data.** {
     kotlinx.serialization.KSerializer serializer(...);
 }

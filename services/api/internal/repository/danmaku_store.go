@@ -67,6 +67,27 @@ func (s *MemoryDanmakuStore) ListByBucket(episodeID int64, bucket int) []domain.
 	return out
 }
 
+func (s *MemoryDanmakuStore) ListEpisode(episodeID int64) []domain.DanmakuItem {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	epBuckets, ok := s.episodes[episodeID]
+	if !ok {
+		return []domain.DanmakuItem{}
+	}
+	out := make([]domain.DanmakuItem, 0, 64)
+	for _, items := range epBuckets {
+		out = append(out, items...)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TimeMs == out[j].TimeMs {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].TimeMs < out[j].TimeMs
+	})
+	return out
+}
+
 func (s *MemoryDanmakuStore) ComputeHeatmap(episodeID int64, durationSec int) domain.DanmakuHeatmap {
 	if durationSec <= 0 {
 		durationSec = 1440 // Default 24-minute anime episode.

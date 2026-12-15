@@ -17,7 +17,7 @@ import kotlinx.coroutines.launch
 enum class SearchMode { KEYWORD, AI_SEMANTIC }
 
 data class SearchUiState(
-    val mode: SearchMode = SearchMode.KEYWORD,
+    val mode: SearchMode = SearchMode.AI_SEMANTIC,
     val query: String = "",
     val isLoading: Boolean = false,
     val items: List<AnimeSummary> = emptyList(),
@@ -42,11 +42,22 @@ class SearchViewModel(
         _uiState.update { it.copy(query = newQuery, errorMessage = null) }
     }
 
+    fun runAiPrompt(prompt: String) {
+        _uiState.update {
+            it.copy(
+                mode = SearchMode.AI_SEMANTIC,
+                query = prompt,
+                errorMessage = null,
+            )
+        }
+        submitSearch()
+    }
+
     fun submitSearch() {
         val current = _uiState.value
         val trimmed = current.query.trim()
         if (trimmed.isEmpty()) {
-            _uiState.update { it.copy(errorMessage = "请输入搜索关键词或自然语言描述") }
+            _uiState.update { it.copy(errorMessage = "请输入搜索关键词或自然语言找番描述") }
             return
         }
         viewModelScope.launch {
@@ -60,7 +71,7 @@ class SearchViewModel(
                         it.copy(isLoading = false, errorMessage = res.error.message)
                     }
                 }
-                SearchMode.AI_SEMANTIC -> when (val res = aiRepository.recommend(trimmed)) {
+                SearchMode.AI_SEMANTIC -> when (val res = aiRepository.recommend(trimmed, topK = 6)) {
                     is CatalogResult.Success -> _uiState.update {
                         it.copy(isLoading = false, aiHits = res.data, items = emptyList(), errorMessage = null)
                     }

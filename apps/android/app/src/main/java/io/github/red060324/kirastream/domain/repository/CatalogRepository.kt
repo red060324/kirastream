@@ -6,7 +6,7 @@ import io.github.red060324.kirastream.domain.model.CalendarDay
 import io.github.red060324.kirastream.domain.model.CatalogResult
 
 interface CatalogRepository {
-    suspend fun getCalendar(): CatalogResult<List<CalendarDay>>
-    suspend fun getAnimeDetail(bgmId: Long): CatalogResult<AnimeDetail>
+    suspend fun getCalendar(forceRefresh: Boolean = false): CatalogResult<List<CalendarDay>>
+    suspend fun getAnimeDetail(bgmId: Long, forceRefresh: Boolean = false): CatalogResult<AnimeDetail>
     suspend fun searchAnimes(query: String, limit: Int = 20): CatalogResult<List<AnimeSummary>>
 }

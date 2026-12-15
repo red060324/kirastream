@@ -23,6 +23,8 @@ coverage.html
 !.env.example
 *.jks
 *.keystore
+local.properties
+.gradle/
 rules.local.json
 apps/android/app/src/main/assets/rules.local.json
 

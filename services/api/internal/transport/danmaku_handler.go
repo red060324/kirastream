@@ -14,6 +14,10 @@ type DanmakuUsecase interface {
 	GetHeatmap(episodeID int64, durationSec int) (domain.DanmakuHeatmap, error)
 }
 
+type fullEpisodeDanmakuUsecase interface {
+	ListEpisode(episodeID int64) ([]domain.DanmakuItem, error)
+}
+
 type DanmakuBucketResponse struct {
 	EpisodeID    int64                `json:"episodeId"`
 	Bucket       int                  `json:"bucket"`
@@ -41,6 +45,22 @@ func (h *DanmakuHandler) handleListBucket(w http.ResponseWriter, r *http.Request
 	epID, ok := parsePositiveID(w, r.PathValue("episodeId"), "episodeId")
 	if !ok {
 		return
+	}
+	if allParam := r.URL.Query().Get("all"); allParam == "1" || allParam == "true" {
+		if fullUC, ok := h.uc.(fullEpisodeDanmakuUsecase); ok {
+			items, err := fullUC.ListEpisode(epID)
+			if err != nil {
+				writeDomainError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, DanmakuBucketResponse{
+				EpisodeID:    epID,
+				Bucket:       -1,
+				BucketSizeMs: domain.DanmakuBucketSizeMs,
+				Items:        items,
+			})
+			return
+		}
 	}
 	bucket := 0
 	if raw := r.URL.Query().Get("bucket"); raw != "" {

@@ -1,79 +1,132 @@
 package io.github.red060324.kirastream.ui.settings
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil3.imageLoader
 import io.github.red060324.kirastream.BuildConfig
+import io.github.red060324.kirastream.data.local.CatalogTtlCache
 import io.github.red060324.kirastream.data.local.DeviceSettingsStore
-import io.github.red060324.kirastream.data.local.SettingsValidator
+import io.github.red060324.kirastream.data.local.LocalLibraryStore
+import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
-import io.github.red060324.kirastream.ui.theme.KiraSurface
-import io.github.red060324.kirastream.ui.theme.KiraTextMuted
+import io.github.red060324.kirastream.data.update.AppUpdater
+import io.github.red060324.kirastream.data.update.OtaUpdateState
+import io.github.red060324.kirastream.ui.designsystem.KiraPreferenceGroupHeader
+import io.github.red060324.kirastream.ui.designsystem.KiraPreferenceRow
+import io.github.red060324.kirastream.ui.designsystem.KiraSliderPreferenceRow
+import io.github.red060324.kirastream.ui.designsystem.KiraSwitchPreferenceRow
+import kotlinx.coroutines.launch
 
 private const val RELEASES_URL = "https://github.com/red060324/kirastream/releases"
 private val SPEED_OPTIONS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+enum class SettingsSubRoute(val routeKey: String, val title: String) {
+    PLAYER("player", "播放设置"),
+    DANMAKU("danmaku", "弹幕设置"),
+    APPEARANCE("appearance", "外观设置"),
+    STORAGE("storage", "存储管理"),
+    NETWORK("network", "高级网络与诊断"),
+    ABOUT("about", "关于 KiraStream"),
+}
+
+/**
+ * Kazumi & Mihon inspired two-tier "我的" personal space hub:
+ * 1. Expressive Watch Footprint panel at top (watched anime, watched episodes, favorites)
+ * 2. Quick-action pair: Watch History & In-App OTA Update check
+ * 3. Clean single-surface Material 3 grouped navigation rows (zero nested outlined card clutter)
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     settingsStore: DeviceSettingsStore,
     ruleStore: KazumiRuleStore,
+    libraryStore: LocalLibraryStore,
+    appUpdater: AppUpdater,
     onOpenRuleManager: () -> Unit,
-    onApiBaseUrlChanged: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onOpenSubSettings: (SettingsSubRoute) -> Unit,
 ) {
-    val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
     val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
     val installedRules by ruleStore.rulesFlow.collectAsStateWithLifecycle()
-
-    var profileInput by remember { mutableStateOf(settings.profileId) }
-    var profileStatus by remember { mutableStateOf<String?>(null) }
-
-    var apiUrlInput by remember { mutableStateOf(settings.apiBaseUrl) }
-    var apiUrlStatus by remember { mutableStateOf<String?>(null) }
+    val stats by libraryStore.statsFlow.collectAsStateWithLifecycle()
+    val updateState by appUpdater.state.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("我的与设置") },
+                title = {
+                    Text(
+                        text = "我的",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                },
             )
         },
     ) { innerPadding ->
@@ -81,280 +134,554 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .verticalScroll(rememberScrollState()),
         ) {
-            // 1. Kazumi Rule Manager Entry Card (prominently at top, Kazumi-style)
-            Card(
-                colors = CardDefaults.cardColors(containerColor = KiraSurface),
-                modifier = Modifier.fillMaxWidth(),
+            // 1. Expressive Watch Footprint Card (Kazumi _WatchStatsPanel style)
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                shape = RoundedCornerShape(26.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
+                Column(modifier = Modifier.padding(horizontal = 22.dp, vertical = 18.dp)) {
+                    Text(
+                        text = "观看足迹",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
                     Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(Icons.Default.Extension, contentDescription = null)
-                        Text(
-                            text = "规则管理 (已安装 ${installedRules.size} 条)",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
+                        FootprintStatColumn(
+                            value = stats.watchedBangumiCount,
+                            label = "看过番剧",
+                            modifier = Modifier.weight(1f),
+                        )
+                        VerticalDivider(
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.18f),
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .padding(vertical = 4.dp),
+                        )
+                        FootprintStatColumn(
+                            value = stats.watchedEpisodeCount,
+                            label = "观看集数",
+                            modifier = Modifier.weight(1f),
+                        )
+                        VerticalDivider(
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.18f),
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .padding(vertical = 4.dp),
+                        )
+                        FootprintStatColumn(
+                            value = stats.favoriteCount,
+                            label = "追番收藏",
+                            modifier = Modifier.weight(1f),
                         )
                     }
-                    Text(
-                        text = "浏览 Kazumi 规则仓库 (index.json) 点击安装，或从剪贴板导入 JSON / Base64 规则。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = KiraTextMuted,
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("规则仓库镜像加速", style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                text = "国内网络建议开启，自动代理拉取 GitHub Raw 规则索引",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = KiraTextMuted,
-                            )
+                }
+            }
+
+            // 2. Dual Quick Tool Tiles (Kazumi _ToolTile pair: 观看历史 + 检查更新)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                QuickToolTile(
+                    icon = Icons.Rounded.History,
+                    title = "历史记录",
+                    caption = if (stats.watchedBangumiCount == 0) "暂无本地记录" else "${stats.watchedBangumiCount} 部观看足迹",
+                    onClick = onOpenHistory,
+                    modifier = Modifier.weight(1f),
+                )
+                val updateCaption = when (val st = updateState) {
+                    is OtaUpdateState.UpdateAvailable -> "发现新版本 v${st.latestVersion}"
+                    is OtaUpdateState.Checking -> "正在检查更新..."
+                    else -> "当前 v${BuildConfig.VERSION_NAME}"
+                }
+                QuickToolTile(
+                    icon = Icons.Rounded.SystemUpdate,
+                    title = "应用更新",
+                    caption = updateCaption,
+                    onClick = {
+                        scope.launch {
+                            appUpdater.checkForUpdates(settings.apiBaseUrl, silentIfUpToDate = false)
                         }
-                        Switch(
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            // 3. Single-surface Material 3 grouped settings (no nested outlined cards!)
+            KiraPreferenceGroupHeader(title = "内容与偏好")
+            KiraPreferenceRow(
+                icon = Icons.Rounded.Extension,
+                title = "规则设置",
+                subtitle = if (installedRules.isEmpty()) "管理番剧来源（尚未安装规则）" else "已安装 ${installedRules.size} 条番剧来源规则",
+                onClick = onOpenRuleManager,
+            )
+            KiraPreferenceRow(
+                icon = Icons.Rounded.PlayCircle,
+                title = "播放设置",
+                subtitle = "默认 ${settings.defaultPlaybackSpeed}x 倍速 · " +
+                    (if (settings.autoPlayNext) "自动连播" else "单集停播") +
+                    (if (settings.adBlockerEnabled) " · 嗅探加速开启" else ""),
+                onClick = { onOpenSubSettings(SettingsSubRoute.PLAYER) },
+            )
+            KiraPreferenceRow(
+                icon = Icons.Rounded.Subtitles,
+                title = "弹幕设置",
+                subtitle = (if (settings.danmakuEnabled) "默认开启" else "默认关闭") +
+                    " · 不透明度 ${(settings.danmakuOpacity * 100).toInt()}%" +
+                    (if (settings.spoilerShieldEnabled) " · 防剧透护盾" else ""),
+                onClick = { onOpenSubSettings(SettingsSubRoute.DANMAKU) },
+            )
+            KiraPreferenceRow(
+                icon = Icons.Rounded.Palette,
+                title = "外观设置",
+                subtitle = if (settings.pureBlackDarkTheme) "OLED 纯黑深色主题" else "星夜深色主题",
+                onClick = { onOpenSubSettings(SettingsSubRoute.APPEARANCE) },
+            )
+
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+            )
+
+            KiraPreferenceGroupHeader(title = "数据与应用")
+            KiraPreferenceRow(
+                icon = Icons.Rounded.CleaningServices,
+                title = "存储管理",
+                subtitle = "清理图片与番剧临时缓存（保留本地历史与追番）",
+                onClick = { onOpenSubSettings(SettingsSubRoute.STORAGE) },
+            )
+            KiraPreferenceRow(
+                icon = Icons.Rounded.Language,
+                title = "高级网络与诊断",
+                subtitle = "镜像加速开关、规则请求诊断日志与服务端地址",
+                onClick = { onOpenSubSettings(SettingsSubRoute.NETWORK) },
+            )
+            KiraPreferenceRow(
+                icon = Icons.Rounded.Info,
+                title = "关于 KiraStream",
+                subtitle = "v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) · 在线检查更新",
+                onClick = { onOpenSubSettings(SettingsSubRoute.ABOUT) },
+            )
+
+            Spacer(modifier = Modifier.height(28.dp))
+        }
+    }
+}
+
+@Composable
+private fun FootprintStatColumn(
+    value: Int,
+    label: String,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            text = value.toString(),
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.ExtraBold,
+            color = MaterialTheme.colorScheme.onPrimaryContainer,
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+        )
+    }
+}
+
+@Composable
+private fun QuickToolTile(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    caption: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        shape = RoundedCornerShape(22.dp),
+        modifier = modifier
+            .clickable(onClick = onClick),
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(24.dp),
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = caption,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun SettingsDetailSubScreen(
+    subRoute: SettingsSubRoute,
+    settingsStore: DeviceSettingsStore,
+    catalogTtlCache: CatalogTtlCache,
+    ruleEngine: KazumiRuleEngine,
+    appUpdater: AppUpdater,
+    onApiBaseUrlChanged: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
+    val diagnostics by ruleEngine.diagnosticsFlow.collectAsStateWithLifecycle()
+    val updateState by appUpdater.state.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+
+    var apiUrlInput by remember(settings.apiBaseUrl) { mutableStateOf(settings.apiBaseUrl) }
+    var apiUrlStatus by remember { mutableStateOf<String?>(null) }
+    var cacheBytes by remember { mutableLongStateOf(catalogTtlCache.cacheSizeBytes()) }
+    var cacheClearedHint by remember { mutableStateOf<String?>(null) }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(subRoute.title) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+            )
+        },
+    ) { innerPadding ->
+        when (subRoute) {
+            SettingsSubRoute.PLAYER -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    KiraPreferenceGroupHeader("基础播放")
+                    Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
+                        Text("默认播放倍速", style = MaterialTheme.typography.bodyLarge)
+                        Spacer(modifier = Modifier.height(8.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SPEED_OPTIONS.forEach { spd ->
+                                FilterChip(
+                                    selected = settings.defaultPlaybackSpeed == spd,
+                                    onClick = { settingsStore.setDefaultPlaybackSpeed(spd) },
+                                    label = { Text("${spd}x") },
+                                )
+                            }
+                        }
+                    }
+                    KiraSwitchPreferenceRow(
+                        title = "自动连播下一集",
+                        subtitle = "当前分集播放结束后自动解析并切换至下一话",
+                        checked = settings.autoPlayNext,
+                        onCheckedChange = { settingsStore.setAutoPlayNextEnabled(it) },
+                    )
+                    KiraPreferenceGroupHeader("流媒体嗅探")
+                    KiraSwitchPreferenceRow(
+                        title = "嗅探器静态资源与广告拦截",
+                        subtitle = "拦截无关图片、字体与追踪脚本，大幅提升 WebView 嗅探 m3u8 速度",
+                        checked = settings.adBlockerEnabled,
+                        onCheckedChange = { settingsStore.setAdBlockerEnabled(it) },
+                    )
+                }
+            }
+
+            SettingsSubRoute.DANMAKU -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    KiraPreferenceGroupHeader("显示与屏蔽")
+                    KiraSwitchPreferenceRow(
+                        title = "默认开启弹幕",
+                        subtitle = "进入播放器时自动加载并展示实时滚动弹幕",
+                        checked = settings.danmakuEnabled,
+                        onCheckedChange = { settingsStore.setDanmakuEnabled(it) },
+                    )
+                    KiraSwitchPreferenceRow(
+                        title = "智能防剧透护盾",
+                        subtitle = "自动隐藏已被服务端标记为剧透的高危弹幕",
+                        checked = settings.spoilerShieldEnabled,
+                        onCheckedChange = { settingsStore.setSpoilerShieldEnabled(it) },
+                    )
+                    KiraSliderPreferenceRow(
+                        title = "弹幕不透明度",
+                        valueLabel = "${(settings.danmakuOpacity * 100).toInt()}%",
+                        value = settings.danmakuOpacity,
+                        valueRange = 0.3f..1.0f,
+                        onValueChange = { settingsStore.setDanmakuOpacity(it) },
+                    )
+                }
+            }
+
+            SettingsSubRoute.APPEARANCE -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    KiraPreferenceGroupHeader("深色主题")
+                    KiraSwitchPreferenceRow(
+                        title = "OLED 纯黑背景",
+                        subtitle = "将深色背景切换为 #000000 纯黑，在 OLED 屏幕上更省电且对比度更高",
+                        checked = settings.pureBlackDarkTheme,
+                        onCheckedChange = { settingsStore.setPureBlackDarkTheme(it) },
+                    )
+                }
+            }
+
+            SettingsSubRoute.STORAGE -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    KiraPreferenceGroupHeader("临时缓存")
+                    val kb = cacheBytes / 1024
+                    KiraPreferenceRow(
+                        title = "清理番剧目录与图片缓存",
+                        subtitle = "当前目录 TTL 缓存约 ${kb} KB · 清理不会影响本地观看历史、追番收藏和已安装规则",
+                        showChevron = false,
+                        trailing = {
+                            OutlinedButton(
+                                onClick = {
+                                    catalogTtlCache.clear()
+                                    context.imageLoader.memoryCache?.clear()
+                                    cacheBytes = 0L
+                                    cacheClearedHint = "已清理临时缓存，本地观看记录与追番完好保留"
+                                },
+                            ) {
+                                Text("立即清理")
+                            }
+                        },
+                    )
+                    cacheClearedHint?.let { msg ->
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+            }
+
+            SettingsSubRoute.NETWORK -> {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                ) {
+                    item {
+                        KiraPreferenceGroupHeader("访问加速")
+                        KiraSwitchPreferenceRow(
+                            title = "规则仓库与安装包镜像加速",
+                            subtitle = "国内网络建议保持开启，自动通过多镜像拉取规则索引与应用更新包",
                             checked = settings.ruleRepoMirrorEnabled,
                             onCheckedChange = { settingsStore.setRuleRepoMirrorEnabled(it) },
                         )
-                    }
-                    Button(
-                        onClick = onOpenRuleManager,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("进入规则管理中心")
-                    }
-                }
-            }
-
-            // 2. Playback & Danmaku Preferences (Kazumi-style unified settings)
-            Card(
-                colors = CardDefaults.cardColors(containerColor = KiraSurface),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        text = "播放与弹幕偏好",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "默认播放倍速",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = KiraTextMuted,
-                    )
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SPEED_OPTIONS.forEach { spd ->
-                            FilterChip(
-                                selected = settings.defaultPlaybackSpeed == spd,
-                                onClick = { settingsStore.setDefaultPlaybackSpeed(spd) },
-                                label = { Text("${spd}x") },
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+                        KiraPreferenceGroupHeader("高级服务端配置（非调试无需修改）")
+                        Column(
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = apiUrlInput,
+                                onValueChange = { apiUrlInput = it },
+                                singleLine = true,
+                                label = { Text("云端服务地址 (实时弹幕 / 一起看 / 百炼 AI)") },
+                                modifier = Modifier.fillMaxWidth(),
                             )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        val saved = settingsStore.setApiBaseUrl(apiUrlInput)
+                                        if (saved != null) {
+                                            apiUrlInput = saved
+                                            onApiBaseUrlChanged()
+                                            apiUrlStatus = "已保存并生效：$saved"
+                                        } else {
+                                            apiUrlStatus = "地址格式无效，需以 http:// 或 https:// 开头"
+                                        }
+                                    },
+                                ) {
+                                    Text("保存")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val reset = settingsStore.resetApiBaseUrl()
+                                        apiUrlInput = reset
+                                        onApiBaseUrlChanged()
+                                        apiUrlStatus = "已恢复默认地址：$reset"
+                                    },
+                                ) {
+                                    Text("恢复默认")
+                                }
+                            }
+                            apiUrlStatus?.let {
+                                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                            }
                         }
-                    }
-
-                    Text(
-                        text = "弹幕透明度：${(settings.danmakuOpacity * 100).toInt()}%",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = KiraTextMuted,
-                    )
-                    Slider(
-                        value = settings.danmakuOpacity,
-                        onValueChange = { settingsStore.setDanmakuOpacity(it) },
-                        valueRange = 0.3f..1.0f,
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("嗅探器广告与静态资源拦截", style = MaterialTheme.typography.bodyMedium)
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Text(
-                                text = "拦截图片、字体与广告脚本，大幅加快视频流嗅探速度",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = KiraTextMuted,
+                                text = "最近规则请求诊断日志 (${diagnostics.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Row {
+                                if (diagnostics.isNotEmpty()) {
+                                    TextButton(
+                                        onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            val txt = diagnostics.joinToString("\n\n") {
+                                                "[${it.time}] ${it.ruleName} ${it.stage} -> HTTP ${it.statusCode} (${it.durationMs}ms)\n${it.url}\n${it.outcome}"
+                                            }
+                                            cm?.setPrimaryClip(ClipData.newPlainText("KiraStream 诊断", txt))
+                                        },
+                                    ) { Text("复制") }
+                                    TextButton(onClick = { ruleEngine.clearDiagnostics() }) { Text("清空") }
+                                }
+                            }
+                        }
+                    }
+
+                    if (diagnostics.isEmpty()) {
+                        item {
+                            Text(
+                                text = "暂无规则请求记录。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
                             )
                         }
-                        Switch(
-                            checked = settings.adBlockerEnabled,
-                            onCheckedChange = { settingsStore.setAdBlockerEnabled(it) },
-                        )
+                    } else {
+                        items(diagnostics) { log ->
+                            Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
+                                Text(
+                                    text = "[${log.time}] ${log.ruleName} · ${log.stage} (${log.durationMs}ms)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = "HTTP ${log.statusCode} · ${log.outcome}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (log.statusCode in 200..299 && !log.outcome.startsWith("0 条")) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.error
+                                    },
+                                )
+                                Text(
+                                    text = "${log.method} ${log.url}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                modifier = Modifier.padding(horizontal = 20.dp),
+                            )
+                        }
                     }
                 }
             }
 
-            // 3. Multi-device Sync Code
-            Card(
-                colors = CardDefaults.cardColors(containerColor = KiraSurface),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+            SettingsSubRoute.ABOUT -> {
                 Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .verticalScroll(rememberScrollState()),
                 ) {
-                    Text(
-                        text = "多设备进度同步码",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
+                    KiraPreferenceGroupHeader("版本与更新")
+                    KiraPreferenceRow(
+                        icon = Icons.Rounded.Info,
+                        title = "当前版本",
+                        subtitle = "KiraStream v${BuildConfig.VERSION_NAME} (versionCode ${BuildConfig.VERSION_CODE})",
+                        showChevron = false,
                     )
-                    Text(
-                        text = "在多台设备上输入相同的同步码，即可自动同步各番剧播放进度（免注册登录）。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = KiraTextMuted,
-                    )
-                    OutlinedTextField(
-                        value = profileInput,
-                        onValueChange = { profileInput = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        label = { Text("同步码 (3-64 位字母/数字/_/-)") },
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = {
-                                val saved = settingsStore.setProfileId(profileInput)
-                                if (saved != null) {
-                                    profileInput = saved
-                                    profileStatus = "已保存同步码：$saved"
-                                } else {
-                                    profileStatus = "同步码格式无效，需为 3-64 位字母、数字、下划线或短横线。"
-                                }
-                            },
-                        ) {
-                            Text("保存")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                clipboard.setText(AnnotatedString(profileInput.trim()))
-                                profileStatus = "已复制同步码到剪贴板"
-                            },
-                        ) {
-                            Text("复制")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                val fresh = SettingsValidator.generateProfileId()
-                                settingsStore.setProfileId(fresh)
-                                profileInput = fresh
-                                profileStatus = "已生成并保存新同步码：$fresh"
-                            },
-                        ) {
-                            Text("重置")
-                        }
-                    }
-                    profileStatus?.let { msg ->
-                        Text(
-                            text = msg,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                }
-            }
-
-            // 4. Backend API URL
-            Card(
-                colors = CardDefaults.cardColors(containerColor = KiraSurface),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        text = "云端后端地址",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "连接 KiraStream Go 后端（PostgreSQL 弹幕/进度 + Redis 番剧缓存）。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = KiraTextMuted,
-                    )
-                    OutlinedTextField(
-                        value = apiUrlInput,
-                        onValueChange = { apiUrlInput = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        label = { Text("API Base URL (http/https)") },
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = {
-                                val saved = settingsStore.setApiBaseUrl(apiUrlInput)
-                                if (saved != null) {
-                                    apiUrlInput = saved
-                                    onApiBaseUrlChanged()
-                                    apiUrlStatus = "已切换并生效：$saved"
-                                } else {
-                                    apiUrlStatus = "地址格式无效，请以 http:// 或 https:// 开头。"
-                                }
-                            },
-                        ) {
-                            Text("保存并生效")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                val defaultUrl = settingsStore.resetApiBaseUrl()
-                                apiUrlInput = defaultUrl
-                                onApiBaseUrlChanged()
-                                apiUrlStatus = "已恢复默认地址：$defaultUrl"
-                            },
-                        ) {
-                            Text("恢复默认")
-                        }
-                    }
-                    apiUrlStatus?.let { msg ->
-                        Text(
-                            text = msg,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                }
-            }
-
-            // 5. About & Releases
-            Card(
-                colors = CardDefaults.cardColors(containerColor = KiraSurface),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = "关于 KiraStream",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "当前版本：v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(RELEASES_URL))
-                            context.startActivity(intent)
+                    KiraPreferenceRow(
+                        icon = Icons.Rounded.SystemUpdate,
+                        title = "应用内检查并下载更新",
+                        subtitle = when (updateState) {
+                            is OtaUpdateState.Checking -> "正在连接服务器检查最新版本..."
+                            is OtaUpdateState.UpdateAvailable -> "发现新版本 v${(updateState as OtaUpdateState.UpdateAvailable).latestVersion}，点击立即更新"
+                            else -> "支持国内镜像加速下载并在应用内直接覆盖安装"
                         },
-                    ) {
-                        Text("前往 GitHub Releases 检查更新")
-                    }
+                        onClick = {
+                            scope.launch {
+                                appUpdater.checkForUpdates(settings.apiBaseUrl, silentIfUpToDate = false)
+                            }
+                        },
+                    )
+                    KiraPreferenceRow(
+                        icon = Icons.Rounded.BugReport,
+                        title = "GitHub 开源主页与历史发行版",
+                        subtitle = RELEASES_URL,
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(RELEASES_URL)))
+                            }
+                        },
+                    )
                 }
             }
         }

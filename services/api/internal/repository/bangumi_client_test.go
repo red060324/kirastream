@@ -94,3 +94,17 @@ func TestBangumiClient_ErrorNormalization(t *testing.T) {
 		t.Fatalf("unexpected detail: %+v", detail)
 	}
 }
+
+func TestNormalizeCoverURL_UsesRedverseImgProxy(t *testing.T) {
+	got := repository.NormalizeCoverURL("http://lain.bgm.tv/pic/cover/l/13/c5/400602_ZI8Y9.jpg")
+	want := "https://proxy.redverse.top/img/pic/cover/l/13/c5/400602_ZI8Y9.jpg"
+	if got != want {
+		t.Fatalf("NormalizeCoverURL got %q, want %q", got, want)
+	}
+
+	legacy := repository.NormalizeCoverURL("https://wsrv.nl/?url=https%3A%2F%2Flain.bgm.tv%2Fpic%2Fcover%2Fl%2Fe2%2Fe7%2F328609.jpg")
+	wantLegacy := "https://proxy.redverse.top/img/pic/cover/l/e2/e7/328609.jpg"
+	if legacy != wantLegacy {
+		t.Fatalf("NormalizeCoverURL legacy got %q, want %q", legacy, wantLegacy)
+	}
+}

@@ -1,10 +1,16 @@
 package io.github.red060324.kirastream.ui.detail
 
+import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,30 +35,41 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BugReport
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.OpenInBrowser
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SuggestionChip
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,26 +77,45 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import io.github.red060324.kirastream.data.local.FavoriteStatus
+import io.github.red060324.kirastream.data.local.LocalLibraryStore
 import io.github.red060324.kirastream.data.rule.ApiRuleExtractor
 import io.github.red060324.kirastream.data.rule.KazumiRule
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.data.rule.RecommendedKazumiRules
-import io.github.red060324.kirastream.data.rule.RuleChapterRoad
 import io.github.red060324.kirastream.data.rule.RuleSearchHit
 import io.github.red060324.kirastream.domain.model.CatalogFormatters
+import io.github.red060324.kirastream.ui.designsystem.KiraBackdropHeader
+import io.github.red060324.kirastream.ui.designsystem.KiraStateView
 import io.github.red060324.kirastream.ui.navigation.PlaybackLaunchPayload
 import io.github.red060324.kirastream.ui.theme.KiraAmber
-import io.github.red060324.kirastream.ui.theme.KiraSurface
-import io.github.red060324.kirastream.ui.theme.KiraTextMuted
 import kotlinx.coroutines.launch
+
+private enum class SourceSearchStatus {
+    PENDING,
+    SUCCESS,
+    NO_RESULT,
+    ERROR,
+}
+
+private data class RulePrecheckState(
+    val rule: KazumiRule,
+    val keyword: String,
+    val status: SourceSearchStatus = SourceSearchStatus.PENDING,
+    val hits: List<RuleSearchHit> = emptyList(),
+    val errorMsg: String? = null,
+)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -86,32 +123,42 @@ fun DetailScreen(
     viewModel: DetailViewModel,
     ruleStore: KazumiRuleStore,
     ruleEngine: KazumiRuleEngine,
-    adBlockerEnabled: Boolean = true,
+    libraryStore: LocalLibraryStore,
     onBack: () -> Unit,
     onLaunchPlayback: (PlaybackLaunchPayload) -> Unit,
     onNavigateToRuleManager: () -> Unit,
+    onFindSimilarWithAi: (String) -> Unit,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val installedRules by ruleStore.rulesFlow.collectAsStateWithLifecycle()
     val diagnostics by ruleEngine.diagnosticsFlow.collectAsStateWithLifecycle()
+    val favorites by libraryStore.favoritesFlow.collectAsStateWithLifecycle()
+    val watchHistory by libraryStore.historyFlow.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var selectedRuleIndex by remember { mutableIntStateOf(0) }
-    var customQuery by remember { mutableStateOf<String?>(null) }
-    var searchHits by remember { mutableStateOf<List<RuleSearchHit>>(emptyList()) }
-    var selectedHitIndex by remember { mutableIntStateOf(0) }
-    var roads by remember { mutableStateOf<List<RuleChapterRoad>>(emptyList()) }
-    var selectedRoadIndex by remember { mutableIntStateOf(0) }
-    var ruleLoadingMsg by remember { mutableStateOf<String?>(null) }
-    var sniffStatusMsg by remember { mutableStateOf<String?>(null) }
-
-    var showEditQueryDialog by remember { mutableStateOf(false) }
-    var editQueryInput by remember { mutableStateOf("") }
-    var showDiagnosticsDialog by remember { mutableStateOf(false) }
-
-    val activeRule = installedRules.getOrNull(selectedRuleIndex)
     val detailData = state.detail
+    val currentBgmId = detailData?.anime?.bgmId ?: 0L
+    val currentFavoriteStatus = favorites.firstOrNull { it.bgmId == currentBgmId }?.status
+    val savedWatchRecord = watchHistory.firstOrNull { it.bgmId == currentBgmId }
+
+    // Per-rule precheck map (silent background concurrent search across all installed rules!)
+    val ruleStates = remember { mutableStateMapOf<String, RulePrecheckState>() }
+    val expandedRules = remember { mutableStateMapOf<String, Boolean>() }
+    var autoExpandedFirst by remember(currentBgmId) { mutableStateOf(false) }
+
+    var showSourceSheet by remember { mutableStateOf(false) }
+    var showFavoritePicker by remember { mutableStateOf(false) }
+    var summaryExpanded by remember { mutableStateOf(false) }
+    var loadingPlaylistMsg by remember { mutableStateOf<String?>(null) }
+
+    // Secondary per-source dialogs triggered from SourceSheet's ⋮ menu
+    var editKeywordTargetRule by remember { mutableStateOf<KazumiRule?>(null) }
+    var editKeywordInput by remember { mutableStateOf("") }
+    var aliasPickerTargetRule by remember { mutableStateOf<KazumiRule?>(null) }
+    var inAppVerifyRule by remember { mutableStateOf<Pair<KazumiRule, String>?>(null) }
+    var diagnosticsFilterRule by remember { mutableStateOf<String?>(null) }
+    var showDiagnosticsDialog by remember { mutableStateOf(false) }
 
     val candidateKeywords = remember(detailData?.anime?.bgmId, detailData?.aliases) {
         if (detailData == null) {
@@ -125,155 +172,336 @@ fun DetailScreen(
         }
     }
 
-    val effectiveQuery = customQuery
-        ?: candidateKeywords.firstOrNull()
+    val defaultKeyword = candidateKeywords.firstOrNull()
         ?: detailData?.anime?.displayTitle?.trim().orEmpty()
 
-    // Auto-search selected rule with automatic fallback to stripped base title if full title yields 0 hits
-    LaunchedEffect(detailData?.anime?.bgmId, activeRule?.name, customQuery) {
-        val detail = detailData ?: return@LaunchedEffect
-        val rule = activeRule ?: return@LaunchedEffect
-        searchHits = emptyList()
-        roads = emptyList()
-        selectedHitIndex = 0
-        selectedRoadIndex = 0
-
-        val primaryQuery = (customQuery ?: candidateKeywords.firstOrNull() ?: detail.anime.displayTitle).trim()
-        if (primaryQuery.isEmpty()) return@LaunchedEffect
-
-        ruleLoadingMsg = "正在通过「${rule.name}」检索《$primaryQuery》..."
-        val firstRes = ruleEngine.search(rule, primaryQuery)
+    suspend fun searchSingleRule(rule: KazumiRule, query: String, allowFallbackAlias: Boolean) {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) return
+        ruleStates[rule.name] = RulePrecheckState(
+            rule = rule,
+            keyword = cleanQuery,
+            status = SourceSearchStatus.PENDING,
+        )
+        val firstRes = ruleEngine.search(rule, cleanQuery)
         val firstHits = firstRes.getOrNull().orEmpty()
-
         if (firstHits.isNotEmpty()) {
-            searchHits = firstHits
-            ruleLoadingMsg = null
-            return@LaunchedEffect
+            ruleStates[rule.name] = RulePrecheckState(
+                rule = rule,
+                keyword = cleanQuery,
+                status = SourceSearchStatus.SUCCESS,
+                hits = firstHits,
+            )
+            if (!autoExpandedFirst) {
+                autoExpandedFirst = true
+                expandedRules[rule.name] = true
+            }
+            return
         }
 
-        // If user didn't manually lock a custom query and there's a shorter base alias, auto-retry once
-        val fallbackQuery = if (customQuery == null) {
-            candidateKeywords.firstOrNull { it != primaryQuery && it.length >= 2 }
+        val fallback = if (allowFallbackAlias) {
+            candidateKeywords.firstOrNull { it != cleanQuery && it.length >= 2 }
         } else {
             null
         }
-        if (fallbackQuery != null) {
-            ruleLoadingMsg = "《$primaryQuery》无结果，自动尝试简称《$fallbackQuery》..."
-            ruleEngine.search(rule, fallbackQuery)
+        if (fallback != null) {
+            ruleEngine.search(rule, fallback)
                 .onSuccess { secondHits ->
-                    searchHits = secondHits
-                    ruleLoadingMsg = if (secondHits.isEmpty()) {
-                        "「${rule.name}」未检索到相关条目（可点上方简称/改词重搜，或点「诊断」查看原因）"
-                    } else {
-                        null
+                    ruleStates[rule.name] = RulePrecheckState(
+                        rule = rule,
+                        keyword = fallback,
+                        status = if (secondHits.isEmpty()) SourceSearchStatus.NO_RESULT else SourceSearchStatus.SUCCESS,
+                        hits = secondHits,
+                    )
+                    if (secondHits.isNotEmpty() && !autoExpandedFirst) {
+                        autoExpandedFirst = true
+                        expandedRules[rule.name] = true
                     }
                 }
                 .onFailure { err ->
-                    ruleLoadingMsg = "检索失败：${err.message}（点右上角「诊断」查看请求详情）"
+                    ruleStates[rule.name] = RulePrecheckState(
+                        rule = rule,
+                        keyword = fallback,
+                        status = SourceSearchStatus.ERROR,
+                        errorMsg = err.message,
+                    )
                 }
         } else {
             firstRes
                 .onSuccess {
-                    ruleLoadingMsg = "「${rule.name}」未检索到《$primaryQuery》（可改词重搜或点「诊断」排查）"
+                    ruleStates[rule.name] = RulePrecheckState(
+                        rule = rule,
+                        keyword = cleanQuery,
+                        status = SourceSearchStatus.NO_RESULT,
+                    )
                 }
                 .onFailure { err ->
-                    ruleLoadingMsg = "检索失败：${err.message}（点右上角「诊断」查看请求详情）"
+                    ruleStates[rule.name] = RulePrecheckState(
+                        rule = rule,
+                        keyword = cleanQuery,
+                        status = SourceSearchStatus.ERROR,
+                        errorMsg = err.message,
+                    )
                 }
         }
     }
 
-    // Auto-fetch chapter roads when a search hit is selected
-    val activeHit = searchHits.getOrNull(selectedHitIndex)
-    LaunchedEffect(activeRule?.name, activeHit?.detailUrl) {
-        val rule = activeRule ?: return@LaunchedEffect
-        val hit = activeHit ?: return@LaunchedEffect
-        roads = emptyList()
-        selectedRoadIndex = 0
-        ruleLoadingMsg = "正在解析《${hit.title}》选集线路..."
-
-        ruleEngine.fetchChapterRoads(rule, hit.detailUrl)
-            .onSuccess { fetchedRoads ->
-                roads = fetchedRoads
-                ruleLoadingMsg = if (fetchedRoads.isEmpty()) "未解析到可用播放线路（可点「诊断」查看返回结构）" else null
+    // Zero-Wait Silent Concurrent Pre-Check: starts automatically when entering DetailScreen,
+    // without auto-jumping, so clicking "选择播放源" opens SourceSheet instantaneously!
+    LaunchedEffect(currentBgmId, installedRules.map { it.name }) {
+        if (detailData == null || installedRules.isEmpty() || defaultKeyword.isEmpty()) return@LaunchedEffect
+        ruleStates.clear()
+        expandedRules.clear()
+        autoExpandedFirst = false
+        installedRules.forEach { rule ->
+            ruleStates[rule.name] = RulePrecheckState(rule = rule, keyword = defaultKeyword)
+        }
+        installedRules.forEach { rule ->
+            launch {
+                searchSingleRule(rule, defaultKeyword, allowFallbackAlias = true)
             }
-            .onFailure { err ->
-                ruleLoadingMsg = "解析选集失败：${err.message}（可点「诊断」查看原因）"
-            }
+        }
     }
 
-    if (showEditQueryDialog) {
-        AlertDialog(
-            onDismissRequest = { showEditQueryDialog = false },
-            title = { Text("修改检索关键词") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "部分站点对季数后缀或译名敏感，可输入简短核心词（如「芙莉莲」「我推的孩子」）重搜：",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = KiraTextMuted,
-                    )
-                    OutlinedTextField(
-                        value = editQueryInput,
-                        onValueChange = { editQueryInput = it },
-                        singleLine = true,
-                        label = { Text("搜索关键词") },
-                        modifier = Modifier.fillMaxWidth(),
+    fun launchWithRuleAndDetailUrl(
+        rule: KazumiRule,
+        detailUrl: String,
+        preferredRoadIdx: Int = 0,
+        preferredEpIdx: Int = 0,
+        resumePosMs: Long = 0L,
+    ) {
+        val detail = detailData ?: return
+        if (loadingPlaylistMsg != null) return
+        scope.launch {
+            loadingPlaylistMsg = "正在从「${rule.name}」获取播放列表..."
+            ruleEngine.fetchChapterRoads(rule, detailUrl)
+                .onSuccess { roads ->
+                    loadingPlaylistMsg = null
+                    if (roads.isEmpty()) {
+                        showDiagnosticsDialog = true
+                        return@onSuccess
+                    }
+                    showSourceSheet = false
+                    val safeRoad = preferredRoadIdx.coerceIn(0, roads.lastIndex)
+                    val maxEp = (roads[safeRoad].episodes.size - 1).coerceAtLeast(0)
+                    val safeEp = preferredEpIdx.coerceIn(0, maxEp)
+                    val epId = detail.anime.bgmId * 100L + (safeEp + 1L)
+                    onLaunchPlayback(
+                        PlaybackLaunchPayload(
+                            bgmId = detail.anime.bgmId,
+                            episodeId = epId,
+                            title = detail.anime.displayTitle,
+                            coverUrl = detail.anime.coverUrl,
+                            detailUrl = detailUrl,
+                            rule = rule,
+                            roads = roads,
+                            initialRoadIndex = safeRoad,
+                            initialEpisodeIndex = safeEp,
+                            initialPositionMs = resumePosMs,
+                        ),
                     )
                 }
+                .onFailure {
+                    loadingPlaylistMsg = null
+                    diagnosticsFilterRule = rule.name
+                    showDiagnosticsDialog = true
+                }
+        }
+    }
+
+    val pendingCount = installedRules.count { r ->
+        (ruleStates[r.name]?.status ?: SourceSearchStatus.PENDING) == SourceSearchStatus.PENDING
+    }
+    val matchedSourceCount = installedRules.count { r ->
+        ruleStates[r.name]?.status == SourceSearchStatus.SUCCESS &&
+            !ruleStates[r.name]?.hits.isNullOrEmpty()
+    }
+    val totalHitCount = installedRules.sumOf { r -> ruleStates[r.name]?.hits?.size ?: 0 }
+
+    // Dialogs: Favorite Status Picker
+    if (showFavoritePicker && detailData != null) {
+        AlertDialog(
+            onDismissRequest = { showFavoritePicker = false },
+            title = { Text("设置追番状态") },
+            text = {
+                Column {
+                    FavoriteStatus.entries.forEach { st ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    libraryStore.setFavoriteStatus(
+                                        bgmId = detailData.anime.bgmId,
+                                        title = detailData.anime.displayTitle,
+                                        originalTitle = detailData.anime.title,
+                                        coverUrl = detailData.anime.coverUrl,
+                                        rating = detailData.anime.rating,
+                                        status = st,
+                                    )
+                                    showFavoritePicker = false
+                                }
+                                .padding(vertical = 12.dp, horizontal = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(st.label, style = MaterialTheme.typography.bodyLarge)
+                            if (currentFavoriteStatus == st) {
+                                Text("当前", color = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                    }
+                    if (currentFavoriteStatus != null) {
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                        TextButton(
+                            onClick = {
+                                libraryStore.setFavoriteStatus(
+                                    bgmId = detailData.anime.bgmId,
+                                    title = detailData.anime.displayTitle,
+                                    originalTitle = detailData.anime.title,
+                                    coverUrl = detailData.anime.coverUrl,
+                                    rating = detailData.anime.rating,
+                                    status = null,
+                                )
+                                showFavoritePicker = false
+                            },
+                        ) {
+                            Text("取消追番", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+        )
+    }
+
+    // Dialog: Custom keyword per rule
+    editKeywordTargetRule?.let { targetRule ->
+        AlertDialog(
+            onDismissRequest = { editKeywordTargetRule = null },
+            title = { Text("修改「${targetRule.name}」检索词") },
+            text = {
+                OutlinedTextField(
+                    value = editKeywordInput,
+                    onValueChange = { editKeywordInput = it },
+                    singleLine = true,
+                    label = { Text("检索关键词") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        val q = editQueryInput.trim()
+                        val q = editKeywordInput.trim()
+                        editKeywordTargetRule = null
                         if (q.isNotEmpty()) {
-                            customQuery = q
+                            expandedRules[targetRule.name] = true
+                            scope.launch { searchSingleRule(targetRule, q, allowFallbackAlias = false) }
                         }
-                        showEditQueryDialog = false
                     },
-                ) {
-                    Text("重新检索")
-                }
+                ) { Text("重新检索") }
             },
             dismissButton = {
-                TextButton(onClick = { showEditQueryDialog = false }) {
-                    Text("取消")
-                }
+                TextButton(onClick = { editKeywordTargetRule = null }) { Text("取消") }
             },
         )
     }
 
-    if (showDiagnosticsDialog) {
+    // Dialog: Alias picker per rule
+    aliasPickerTargetRule?.let { targetRule ->
         AlertDialog(
-            onDismissRequest = { showDiagnosticsDialog = false },
-            title = { Text("规则请求诊断日志 (${diagnostics.size})") },
+            onDismissRequest = { aliasPickerTargetRule = null },
+            title = { Text("选择别名检索「${targetRule.name}」") },
             text = {
-                if (diagnostics.isEmpty()) {
-                    Text("暂无规则请求记录。", style = MaterialTheme.typography.bodySmall, color = KiraTextMuted)
+                Column {
+                    candidateKeywords.forEach { alias ->
+                        TextButton(
+                            onClick = {
+                                aliasPickerTargetRule = null
+                                expandedRules[targetRule.name] = true
+                                scope.launch { searchSingleRule(targetRule, alias, allowFallbackAlias = false) }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(alias, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { aliasPickerTargetRule = null }) { Text("关闭") }
+            },
+        )
+    }
+
+    // Dialog: In-App Shared-Cookie Verification WebView (replaces broken external browser jump!)
+    inAppVerifyRule?.let { (rule, kw) ->
+        InAppVerificationWebViewDialog(
+            rule = rule,
+            keyword = kw,
+            onVerifiedAndRetry = {
+                inAppVerifyRule = null
+                expandedRules[rule.name] = true
+                scope.launch { searchSingleRule(rule, kw, allowFallbackAlias = false) }
+            },
+            onDismiss = { inAppVerifyRule = null },
+        )
+    }
+
+    // Dialog: Loading playlist indicator
+    loadingPlaylistMsg?.let { msg ->
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("解析选集") },
+            text = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp))
+                    Text(msg, style = MaterialTheme.typography.bodyMedium)
+                }
+            },
+            confirmButton = {},
+        )
+    }
+
+    // Dialog: Rule Request Diagnostics (supports filtering by ruleName!)
+    if (showDiagnosticsDialog) {
+        val shownLogs = if (diagnosticsFilterRule != null) {
+            diagnostics.filter { it.ruleName == diagnosticsFilterRule }
+        } else {
+            diagnostics
+        }
+        AlertDialog(
+            onDismissRequest = {
+                showDiagnosticsDialog = false
+                diagnosticsFilterRule = null
+            },
+            title = {
+                val suffix = diagnosticsFilterRule?.let { " · $it" }.orEmpty()
+                Text("规则诊断日志$suffix (${shownLogs.size})")
+            },
+            text = {
+                if (shownLogs.isEmpty()) {
+                    Text("暂无请求诊断记录。", style = MaterialTheme.typography.bodySmall)
                 } else {
                     LazyColumn(
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 380.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        items(diagnostics) { log ->
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                        items(shownLogs) { log ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                                ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
                                     Text(
                                         text = "[${log.time}] ${log.ruleName} · ${log.stage} (${log.durationMs}ms)",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold,
-                                    )
-                                    Text(
-                                        text = "${log.method} ${log.url}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = KiraTextMuted,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
                                         text = "HTTP ${log.statusCode} -> ${log.outcome}",
@@ -284,12 +512,19 @@ fun DetailScreen(
                                             MaterialTheme.colorScheme.error
                                         },
                                     )
+                                    Text(
+                                        text = "${log.method} ${log.url}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                     if (log.snippet.isNotBlank()) {
                                         Text(
-                                            text = "响应预览: ${log.snippet}",
+                                            text = log.snippet,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = KiraTextMuted,
-                                            maxLines = 3,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
@@ -303,43 +538,358 @@ fun DetailScreen(
                 TextButton(
                     onClick = {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val text = diagnostics.joinToString("\n\n") {
-                            "[${it.time}] ${it.ruleName} ${it.stage}\n${it.method} ${it.url}\nHTTP ${it.statusCode} (${it.durationMs}ms) -> ${it.outcome}\n${it.snippet}"
+                        val text = shownLogs.joinToString("\n\n") {
+                            "[${it.time}] ${it.ruleName} ${it.stage}\n${it.method} ${it.url}\nHTTP ${it.statusCode} -> ${it.outcome}\n${it.snippet}"
                         }
                         cm?.setPrimaryClip(ClipData.newPlainText("KiraStream 规则诊断", text))
                     },
-                ) {
-                    Text("复制日志")
-                }
+                ) { Text("复制日志") }
             },
             dismissButton = {
-                Row {
-                    TextButton(onClick = { ruleEngine.clearDiagnostics() }) {
-                        Text("清空")
-                    }
-                    TextButton(onClick = { showDiagnosticsDialog = false }) {
-                        Text("关闭")
-                    }
-                }
+                TextButton(
+                    onClick = {
+                        showDiagnosticsDialog = false
+                        diagnosticsFilterRule = null
+                    },
+                ) { Text("关闭") }
             },
         )
+    }
+
+    // Kazumi-style ModalBottomSheet SourceSheet (0-wait because silent precheck ran on page entry!)
+    if (showSourceSheet && detailData != null) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showSourceSheet = false },
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .heightIn(min = 320.dp, max = 600.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column {
+                        Text(
+                            text = "选择播放来源",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        val sub = if (pendingCount > 0) {
+                            "并发检索中 ${installedRules.size - pendingCount}/${installedRules.size} · 已找到 $totalHitCount 个条目"
+                        } else {
+                            "${installedRules.size} 个规则 · $matchedSourceCount 个源命中 ($totalHitCount 个条目)"
+                        }
+                        Text(
+                            text = sub,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            diagnosticsFilterRule = null
+                            showDiagnosticsDialog = true
+                        },
+                    ) {
+                        Icon(Icons.Default.BugReport, contentDescription = "全局诊断日志")
+                    }
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(top = 6.dp))
+
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(installedRules, key = { it.name }) { rule ->
+                        val st = ruleStates[rule.name] ?: RulePrecheckState(rule, defaultKeyword)
+                        val isExpanded = expandedRules[rule.name] == true
+                        var menuOpen by remember { mutableStateOf(false) }
+
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { expandedRules[rule.name] = !isExpanded }
+                                        .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = rule.name,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        if (st.keyword != defaultKeyword) {
+                                            Text(
+                                                text = "检索词：${st.keyword}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    val statusText = when (st.status) {
+                                        SourceSearchStatus.PENDING -> "检索中…"
+                                        SourceSearchStatus.SUCCESS -> "${st.hits.size} 个结果"
+                                        SourceSearchStatus.NO_RESULT -> "无结果"
+                                        SourceSearchStatus.ERROR -> "需要验证/失败"
+                                    }
+                                    val statusColor = when (st.status) {
+                                        SourceSearchStatus.SUCCESS -> MaterialTheme.colorScheme.primary
+                                        SourceSearchStatus.ERROR -> MaterialTheme.colorScheme.error
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                    Text(
+                                        text = statusText,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = statusColor,
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Icon(
+                                        imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Box {
+                                        IconButton(onClick = { menuOpen = true }) {
+                                            Icon(
+                                                imageVector = Icons.Default.MoreVert,
+                                                contentDescription = "${rule.name} 更多操作",
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
+                                        DropdownMenu(
+                                            expanded = menuOpen,
+                                            onDismissRequest = { menuOpen = false },
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text("修改此源检索词") },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    editKeywordInput = st.keyword
+                                                    editKeywordTargetRule = rule
+                                                },
+                                            )
+                                            if (candidateKeywords.size > 1) {
+                                                DropdownMenuItem(
+                                                    text = { Text("切换候选别名重搜") },
+                                                    onClick = {
+                                                        menuOpen = false
+                                                        aliasPickerTargetRule = rule
+                                                    },
+                                                )
+                                            }
+                                            DropdownMenuItem(
+                                                text = { Text("App 内置网页过验证") },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    inAppVerifyRule = rule to st.keyword
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("重新检索此来源") },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    scope.launch {
+                                                        searchSingleRule(rule, st.keyword, allowFallbackAlias = false)
+                                                    }
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("查看此源诊断日志") },
+                                                onClick = {
+                                                    menuOpen = false
+                                                    diagnosticsFilterRule = rule.name
+                                                    showDiagnosticsDialog = true
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (isExpanded) {
+                                    HorizontalDivider(
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                    )
+                                    when (st.status) {
+                                        SourceSearchStatus.PENDING -> {
+                                            Row(
+                                                modifier = Modifier.padding(16.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                CircularProgressIndicator(modifier = Modifier.size(18.dp))
+                                                Text("正在检索…", style = MaterialTheme.typography.bodySmall)
+                                            }
+                                        }
+                                        SourceSearchStatus.SUCCESS -> {
+                                            Column(modifier = Modifier.padding(vertical = 6.dp)) {
+                                                st.hits.forEach { hit ->
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .clickable {
+                                                                launchWithRuleAndDetailUrl(
+                                                                    rule = rule,
+                                                                    detailUrl = hit.detailUrl,
+                                                                )
+                                                            }
+                                                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        Text(
+                                                            text = hit.title,
+                                                            style = MaterialTheme.typography.bodyLarge,
+                                                            modifier = Modifier.weight(1f),
+                                                        )
+                                                        Spacer(modifier = Modifier.width(12.dp))
+                                                        Icon(
+                                                            imageVector = Icons.Default.PlayArrow,
+                                                            contentDescription = "播放",
+                                                            tint = MaterialTheme.colorScheme.primary,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        SourceSearchStatus.NO_RESULT, SourceSearchStatus.ERROR -> {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                FilledTonalButton(
+                                                    onClick = {
+                                                        editKeywordInput = st.keyword
+                                                        editKeywordTargetRule = rule
+                                                    },
+                                                ) { Text("修改检索词") }
+                                                TextButton(
+                                                    onClick = { inAppVerifyRule = rule to st.keyword },
+                                                ) { Text("内置网页过验证") }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(state.detail?.anime?.displayTitle ?: "番剧详情", maxLines = 1) },
+                title = {
+                    Text(
+                        text = detailData?.anime?.displayTitle ?: "番剧详情",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
                 },
-                actions = {
-                    IconButton(onClick = { showDiagnosticsDialog = true }) {
-                        Icon(Icons.Default.BugReport, contentDescription = "规则诊断日志")
-                    }
-                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = Color.Transparent,
+                ),
             )
+        },
+        bottomBar = {
+            if (detailData != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    tonalElevation = 3.dp,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (installedRules.isEmpty()) {
+                            Button(
+                                onClick = onNavigateToRuleManager,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("尚未安装规则 · 前往规则管理")
+                            }
+                        } else {
+                            val rememberedRule = savedWatchRecord?.let { rec ->
+                                installedRules.firstOrNull { it.name == rec.ruleName }
+                            }
+                            if (savedWatchRecord != null &&
+                                rememberedRule != null &&
+                                savedWatchRecord.detailUrl.isNotBlank()
+                            ) {
+                                Button(
+                                    onClick = {
+                                        launchWithRuleAndDetailUrl(
+                                            rule = rememberedRule,
+                                            detailUrl = savedWatchRecord.detailUrl,
+                                            preferredRoadIdx = savedWatchRecord.roadIndex,
+                                            preferredEpIdx = savedWatchRecord.episodeIndex,
+                                            resumePosMs = savedWatchRecord.positionMs,
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "继续看 ${savedWatchRecord.episodeTitle} (${rememberedRule.name})",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                FilledTonalButton(onClick = { showSourceSheet = true }) {
+                                    Text("换源 ($matchedSourceCount)")
+                                }
+                            } else {
+                                Button(
+                                    onClick = { showSourceSheet = true },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    val label = when {
+                                        pendingCount > 0 && matchedSourceCount == 0 ->
+                                            "正在预检片源 (${installedRules.size - pendingCount}/${installedRules.size}) · 点击选择"
+                                        matchedSourceCount > 0 ->
+                                            "选择播放源 (已匹配 $matchedSourceCount 个可用源)"
+                                        else ->
+                                            "选择播放源 (手动改词或验证)"
+                                    }
+                                    Text(label)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         },
     ) { innerPadding ->
         when {
@@ -356,256 +906,317 @@ fun DetailScreen(
                     modifier = Modifier.fillMaxSize().padding(innerPadding),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(state.errorMessage ?: "加载失败", color = MaterialTheme.colorScheme.error)
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Button(onClick = { viewModel.load() }) { Text("重试") }
-                    }
+                    KiraStateView(
+                        icon = Icons.Rounded.CloudOff,
+                        title = "加载详情失败",
+                        subtitle = state.errorMessage ?: "",
+                        actionLabel = "重试",
+                        onAction = { viewModel.load() },
+                    )
                 }
             }
-            state.detail != null -> {
-                val detail = state.detail!!
+            detailData != null -> {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(innerPadding)
                         .verticalScroll(rememberScrollState())
-                        .padding(16.dp),
+                        .padding(bottom = innerPadding.calculateBottomPadding() + 16.dp),
                 ) {
-                    Row(modifier = Modifier.fillMaxWidth()) {
-                        AsyncImage(
-                            model = detail.anime.coverUrl,
-                            contentDescription = detail.anime.displayTitle,
-                            contentScale = ContentScale.Crop,
+                    // 1. Immersive Mihon/Kazumi Blurred Backdrop Header
+                    KiraBackdropHeader(coverUrl = detailData.anime.coverUrl) {
+                        Row(
                             modifier = Modifier
-                                .width(120.dp)
-                                .aspectRatio(0.75f)
-                                .clip(RoundedCornerShape(12.dp)),
-                        )
-                        Spacer(modifier = Modifier.width(16.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = detail.anime.displayTitle,
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            if (detail.anime.title.isNotBlank() && detail.anime.title != detail.anime.displayTitle) {
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = detail.anime.title,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = KiraTextMuted,
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(
-                                text = "Bangumi #${detail.anime.bgmId} · 评分 ${CatalogFormatters.formatRating(detail.anime.rating)}",
-                                color = KiraAmber,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            if (detail.anime.airDate.isNotBlank()) {
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = "首播 ${detail.anime.airDate} · 共 ${detail.episodes.size} 话",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = KiraTextMuted,
-                                )
-                            }
-                        }
-                    }
-
-                    // User-configured Rule Multi-Source & Sniffer Card
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = KiraSurface),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                .fillMaxWidth()
+                                .padding(
+                                    top = innerPadding.calculateTopPadding() + 8.dp,
+                                    start = 16.dp,
+                                    end = 16.dp,
+                                    bottom = 16.dp,
+                                ),
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
+                            Box(
+                                modifier = Modifier
+                                    .width(116.dp)
+                                    .aspectRatio(0.72f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                             ) {
+                                AsyncImage(
+                                    model = detailData.anime.coverUrl,
+                                    contentDescription = detailData.anime.displayTitle,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(16.dp))
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "播放线路",
-                                    style = MaterialTheme.typography.titleMedium,
+                                    text = detailData.anime.displayTitle,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                if (detailData.anime.title.isNotBlank() &&
+                                    detailData.anime.title != detailData.anime.displayTitle
+                                ) {
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    Text(
+                                        text = detailData.anime.title,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    text = "★ ${CatalogFormatters.formatRating(detailData.anime.rating)} · Bangumi #${detailData.anime.bgmId}",
+                                    color = KiraAmber,
+                                    style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.SemiBold,
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    if (activeRule != null) {
-                                        TextButton(
-                                            onClick = {
-                                                editQueryInput = effectiveQuery
-                                                showEditQueryDialog = true
-                                            },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                        ) {
-                                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
-                                            Spacer(modifier = Modifier.width(3.dp))
-                                            Text("改词", style = MaterialTheme.typography.labelMedium)
-                                        }
-                                        TextButton(
-                                            onClick = {
-                                                val rule = activeRule
-                                                val url = if (rule.searchMode == "api" || rule.searchURL.isBlank()) {
-                                                    rule.baseURL
-                                                } else {
-                                                    rule.searchURL.replace(
-                                                        "@keyword",
-                                                        ApiRuleExtractor.encodeUriComponent(effectiveQuery),
-                                                    )
-                                                }
-                                                if (url.startsWith("http://") || url.startsWith("https://")) {
-                                                    runCatching {
-                                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                                    }
-                                                }
-                                            },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                        ) {
-                                            Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(14.dp))
-                                            Spacer(modifier = Modifier.width(3.dp))
-                                            Text("浏览器验证", style = MaterialTheme.typography.labelMedium)
-                                        }
-                                    }
-                                    TextButton(
-                                        onClick = { showDiagnosticsDialog = true },
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                    ) {
-                                        Text("诊断", style = MaterialTheme.typography.labelMedium)
-                                    }
-                                }
-                            }
-
-                            if (installedRules.isEmpty()) {
-                                Text(
-                                    text = "尚未配置任何播放规则。前往「规则管理」从你的规则仓库安装或粘贴导入规则后，此处会自动检索多线路选集。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = KiraTextMuted,
-                                )
-                                OutlinedButton(onClick = onNavigateToRuleManager) {
-                                    Text("前往规则管理")
-                                }
-                            } else {
-                                // Rule selector chips
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    installedRules.forEachIndexed { idx, r ->
-                                        FilterChip(
-                                            selected = idx == selectedRuleIndex,
-                                            onClick = { selectedRuleIndex = idx },
-                                            label = { Text(r.name) },
-                                        )
-                                    }
-                                }
-
-                                // Alias / quick keyword switcher chips when multiple clean candidates exist
-                                if (candidateKeywords.size > 1) {
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        candidateKeywords.take(5).forEach { kw ->
-                                            AssistChip(
-                                                onClick = { customQuery = kw },
-                                                label = {
-                                                    Text(
-                                                        text = kw,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        maxLines = 1,
-                                                    )
-                                                },
-                                            )
-                                        }
-                                    }
-                                }
-
-                                if (searchHits.size > 1) {
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        searchHits.take(8).forEachIndexed { idx, hit ->
-                                            FilterChip(
-                                                selected = idx == selectedHitIndex,
-                                                onClick = { selectedHitIndex = idx },
-                                                label = { Text(hit.title, maxLines = 1) },
-                                            )
-                                        }
-                                    }
-                                }
-
-                                ruleLoadingMsg?.let { msg ->
-                                    Text(msg, style = MaterialTheme.typography.bodySmall, color = KiraTextMuted)
-                                }
-
-                                if (roads.isNotEmpty()) {
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        roads.forEachIndexed { idx, road ->
-                                            FilterChip(
-                                                selected = idx == selectedRoadIndex,
-                                                onClick = { selectedRoadIndex = idx },
-                                                label = { Text("${road.name} (${road.episodes.size})") },
-                                            )
-                                        }
-                                    }
-
-                                    sniffStatusMsg?.let { msg ->
-                                        Text(
-                                            text = msg,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.primary,
-                                        )
-                                    }
-
-                                    val currentEpisodes = roads.getOrNull(selectedRoadIndex)?.episodes.orEmpty()
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        currentEpisodes.forEachIndexed { epIdx, ep ->
-                                            OutlinedButton(
-                                                onClick = {
-                                                    val rule = activeRule ?: return@OutlinedButton
-                                                    val epId = detail.anime.bgmId * 100L + (epIdx + 1L)
-                                                    onLaunchPlayback(
-                                                        PlaybackLaunchPayload(
-                                                            bgmId = detail.anime.bgmId,
-                                                            episodeId = epId,
-                                                            title = detail.anime.displayTitle,
-                                                            rule = rule,
-                                                            roads = roads,
-                                                            initialRoadIndex = selectedRoadIndex,
-                                                            initialEpisodeIndex = epIdx,
-                                                        ),
-                                                    )
-                                                },
-                                            ) {
-                                                Text(ep.title)
-                                            }
-                                        }
-                                    }
+                                if (detailData.anime.airDate.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    val epNote = if (detailData.episodes.isNotEmpty()) " · 共 ${detailData.episodes.size} 话" else ""
+                                    Text(
+                                        text = "首播 ${detailData.anime.airDate}$epNote",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
                             }
                         }
                     }
 
-                    if (detail.tags.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(16.dp))
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            detail.tags.forEach { tag ->
-                                AssistChip(onClick = {}, label = { Text(tag) })
-                            }
-                        }
+                    // 2. Mihon-style Clean 4-Action Row (no nested cards!)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                    ) {
+                        DetailQuickAction(
+                            icon = if (currentFavoriteStatus != null) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                            label = currentFavoriteStatus?.label ?: "追番",
+                            highlighted = currentFavoriteStatus != null,
+                            onClick = { showFavoritePicker = true },
+                        )
+                        DetailQuickAction(
+                            icon = Icons.Default.AutoAwesome,
+                            label = "找相似番",
+                            onClick = {
+                                val tagDesc = detailData.tags.take(3).joinToString("、")
+                                val prompt = if (tagDesc.isNotBlank()) {
+                                    "类似《${detailData.anime.displayTitle}》这种${tagDesc}氛围的高分番剧"
+                                } else {
+                                    "和《${detailData.anime.displayTitle}》风格相似的番剧推荐"
+                                }
+                                onFindSimilarWithAi(prompt)
+                            },
+                        )
+                        DetailQuickAction(
+                            icon = Icons.Default.ContentCopy,
+                            label = "复制番名",
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("番名", detailData.anime.displayTitle))
+                            },
+                        )
+                        DetailQuickAction(
+                            icon = Icons.Default.BugReport,
+                            label = "诊断 (${diagnostics.size})",
+                            onClick = {
+                                diagnosticsFilterRule = null
+                                showDiagnosticsDialog = true
+                            },
+                        )
                     }
 
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Text("简介", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = detail.summary.ifBlank { "暂无简介" },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = KiraTextMuted,
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                     )
+
+                    // 3. Expandable Synopsis + Genre Tags
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .animateContentSize(),
+                    ) {
+                        Text(
+                            text = "剧情简介",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        val summaryText = detailData.summary.ifBlank { "暂无剧情简介" }
+                        Text(
+                            text = summaryText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = if (summaryExpanded) Int.MAX_VALUE else 4,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.clickable { summaryExpanded = !summaryExpanded },
+                        )
+                        if (summaryText.length > 90) {
+                            Text(
+                                text = if (summaryExpanded) "收起简介" else "展开全文",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .padding(top = 4.dp)
+                                    .clickable { summaryExpanded = !summaryExpanded },
+                            )
+                        }
+                    }
+
+                    if (detailData.tags.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        FlowRow(
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            detailData.tags.forEach { tag ->
+                                SuggestionChip(
+                                    onClick = { onFindSimilarWithAi("带有「$tag」元素的高分番剧推荐") },
+                                    label = { Text(tag) },
+                                )
+                            }
+                        }
+                    }
+
+                    // 4. Bangumi Official Broadcast Episodes Reference List
+                    if (detailData.episodes.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(18.dp))
+                        Text(
+                            text = "放送章节 (${detailData.episodes.size} 话)",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+                            detailData.episodes.take(24).forEach { ep ->
+                                val epNumText = if (ep.epNumber % 1.0 == 0.0) {
+                                    ep.epNumber.toInt().toString()
+                                } else {
+                                    ep.epNumber.toString()
+                                }
+                                val epTitle = ep.titleCn.ifBlank { ep.title }.ifBlank { "第 $epNumText 话" }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { showSourceSheet = true }
+                                        .padding(vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "第 $epNumText 话 · $epTitle",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (ep.airDate.isNotBlank()) {
+                                        Text(
+                                            text = ep.airDate,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun DetailQuickAction(
+    icon: ImageVector,
+    label: String,
+    highlighted: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val tint = if (highlighted) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(imageVector = icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(text = label, style = MaterialTheme.typography.labelSmall, color = tint)
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun InAppVerificationWebViewDialog(
+    rule: KazumiRule,
+    keyword: String,
+    onVerifiedAndRetry: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val targetUrl = remember(rule, keyword) {
+        if (rule.searchMode == "api" || rule.searchURL.isBlank()) {
+            rule.baseURL
+        } else {
+            rule.searchURL.replace("@keyword", ApiRuleExtractor.encodeUriComponent(keyword))
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("应用内网页验证 · ${rule.name}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "若站点开启人机验证，请在下方完成验证后点击「验证完成并重搜」（验证 Cookie 将自动同步至规则引擎）：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                AndroidView(
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            CookieManager.getInstance().setAcceptCookie(true)
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.userAgentString = rule.userAgent.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA }
+                            webViewClient = WebViewClient()
+                            webChromeClient = WebChromeClient()
+                            loadUrl(targetUrl)
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp)
+                        .clip(RoundedCornerShape(12.dp)),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    runCatching { CookieManager.getInstance().flush() }
+                    onVerifiedAndRetry()
+                },
+            ) {
+                Text("验证完成并重搜")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
 }

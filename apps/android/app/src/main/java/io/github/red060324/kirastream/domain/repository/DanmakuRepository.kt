@@ -7,6 +7,7 @@ import io.github.red060324.kirastream.domain.model.DanmakuMode
 
 interface DanmakuRepository {
     suspend fun getBucket(episodeId: Long, bucket: Int): CatalogResult<List<DanmakuItem>>
+    suspend fun getAllEpisodeDanmakus(episodeId: Long): CatalogResult<List<DanmakuItem>> = getBucket(episodeId, 0)
     suspend fun getHeatmap(episodeId: Long, durationSec: Int = 1440): CatalogResult<DanmakuHeatmap>
     suspend fun sendDanmaku(
         episodeId: Long,

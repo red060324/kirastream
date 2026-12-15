@@ -34,7 +34,7 @@ class CalendarViewModel(
     val uiState: StateFlow<CalendarUiState> = _uiState.asStateFlow()
 
     init {
-        refresh()
+        load(forceRefresh = false)
     }
 
     fun selectWeekday(weekday: Int) {
@@ -42,14 +42,27 @@ class CalendarViewModel(
     }
 
     fun refresh() {
+        load(forceRefresh = true)
+    }
+
+    private fun load(forceRefresh: Boolean) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
-            when (val res = repository.getCalendar()) {
+            _uiState.update {
+                it.copy(
+                    isLoading = it.days.isEmpty(),
+                    errorMessage = null,
+                )
+            }
+            when (val res = repository.getCalendar(forceRefresh = forceRefresh)) {
                 is CatalogResult.Success -> _uiState.update {
                     it.copy(isLoading = false, days = res.data, errorMessage = null)
                 }
                 is CatalogResult.Failure -> _uiState.update {
-                    it.copy(isLoading = false, errorMessage = res.error.message)
+                    if (it.days.isNotEmpty()) {
+                        it.copy(isLoading = false)
+                    } else {
+                        it.copy(isLoading = false, errorMessage = res.error.message)
+                    }
                 }
             }
         }

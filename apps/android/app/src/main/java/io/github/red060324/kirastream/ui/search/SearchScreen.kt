@@ -1,5 +1,6 @@
 package io.github.red060324.kirastream.ui.search
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,10 +10,13 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -24,42 +28,66 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.AssistChip
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SuggestionChip
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import io.github.red060324.kirastream.ui.calendar.AnimePosterCard
-import io.github.red060324.kirastream.ui.theme.KiraIndigoLight
-import io.github.red060324.kirastream.ui.theme.KiraSurface
-import io.github.red060324.kirastream.ui.theme.KiraTextMuted
+import coil3.compose.AsyncImage
+import io.github.red060324.kirastream.domain.model.CatalogFormatters
+import io.github.red060324.kirastream.domain.repository.AiRecommendHit
+import io.github.red060324.kirastream.ui.designsystem.KiraAnimeGridCard
+import io.github.red060324.kirastream.ui.designsystem.KiraStateView
+import io.github.red060324.kirastream.ui.theme.KiraAmber
+
+private val AI_INSPIRATION_PROMPTS = listOf(
+    "慢热治愈的奇幻公路冒险番，节奏舒服不胃痛",
+    "男主智商在线、逻辑严密的时间轮回悬疑神作",
+    "适合吃饭看的爆笑沙雕日常喜剧，全程零刀子",
+    "青春少女组建摇滚乐队，音乐好听情感细腻",
+    "经费燃烧、打戏作画炸裂的近五年高分战斗番",
+    "多线叙事伏笔精妙、结局神反转的冷门佳作",
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SearchScreen(
     viewModel: SearchViewModel,
+    prefillAiPrompt: String? = null,
+    onConsumePrefillPrompt: () -> Unit = {},
     onAnimeClick: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
 
+    LaunchedEffect(prefillAiPrompt) {
+        val p = prefillAiPrompt?.trim()
+        if (!p.isNullOrEmpty()) {
+            onConsumePrefillPrompt()
+            viewModel.runAiPrompt(p)
+        }
+    }
+
     Column(modifier = modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Text(
-            text = "搜索与 AI 语义找番",
+            text = "找番",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(top = 12.dp, bottom = 8.dp),
@@ -67,16 +95,16 @@ fun SearchScreen(
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
-                selected = state.mode == SearchMode.KEYWORD,
-                onClick = { viewModel.setMode(SearchMode.KEYWORD) },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                label = { Text("搜番剧 (Bangumi)") },
-            )
-            FilterChip(
                 selected = state.mode == SearchMode.AI_SEMANTIC,
                 onClick = { viewModel.setMode(SearchMode.AI_SEMANTIC) },
-                leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null) },
-                label = { Text("AI 语义找番") },
+                leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                label = { Text("AI 语义导视") },
+            )
+            FilterChip(
+                selected = state.mode == SearchMode.KEYWORD,
+                onClick = { viewModel.setMode(SearchMode.KEYWORD) },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                label = { Text("精确搜番名") },
             )
         }
 
@@ -92,20 +120,23 @@ fun SearchScreen(
                 onValueChange = viewModel::onQueryChange,
                 modifier = Modifier.weight(1f),
                 singleLine = true,
+                shape = RoundedCornerShape(14.dp),
                 placeholder = {
                     Text(
                         if (state.mode == SearchMode.AI_SEMANTIC) {
-                            "描述想看的氛围：例如 慢热治愈的奇幻公路番..."
+                            "描述想看的剧情、氛围或排雷条件..."
                         } else {
-                            "输入番剧中文或日文关键词..."
+                            "输入番剧中文或日文名..."
                         },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { viewModel.submitSearch() }),
             )
             Button(onClick = { viewModel.submitSearch() }) {
-                Text(if (state.mode == SearchMode.AI_SEMANTIC) "找番" else "搜索")
+                Text(if (state.mode == SearchMode.AI_SEMANTIC) "寻番" else "搜索")
             }
         }
 
@@ -114,14 +145,25 @@ fun SearchScreen(
         when {
             state.isLoading -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator()
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = if (state.mode == SearchMode.AI_SEMANTIC) "百炼大模型正在全网片库为你甄选..." else "正在检索 Bangumi 片库...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
             state.errorMessage != null -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(
-                        text = state.errorMessage ?: "",
-                        color = MaterialTheme.colorScheme.error,
+                    KiraStateView(
+                        icon = Icons.Default.Search,
+                        title = "检索遇到问题",
+                        subtitle = state.errorMessage ?: "",
+                        actionLabel = "重试",
+                        onAction = { viewModel.submitSearch() },
                     )
                 }
             }
@@ -131,62 +173,191 @@ fun SearchScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     items(state.aiHits, key = { it.anime.bgmId }) { hit ->
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onAnimeClick(hit.anime.bgmId) },
-                            shape = RoundedCornerShape(14.dp),
-                            colors = CardDefaults.cardColors(containerColor = KiraSurface),
-                        ) {
-                            Column(modifier = Modifier.padding(14.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text(
-                                        text = hit.anime.displayTitle,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                    Text(
-                                        text = "契合 ${(hit.score * 100).toInt()}%",
-                                        color = KiraIndigoLight,
-                                        style = MaterialTheme.typography.labelMedium,
-                                    )
-                                }
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = hit.summary,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = KiraTextMuted,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    hit.matchedReasons.forEach { reason ->
-                                        AssistChip(onClick = {}, label = { Text(reason) })
-                                    }
-                                }
-                            }
+                        AiRecommendationCard(
+                            hit = hit,
+                            onClick = { onAnimeClick(hit.anime.bgmId) },
+                        )
+                    }
+                }
+            }
+            state.mode == SearchMode.KEYWORD && state.items.isNotEmpty() -> {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    contentPadding = PaddingValues(bottom = 24.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    items(state.items, key = { it.bgmId }) { anime ->
+                        KiraAnimeGridCard(
+                            title = anime.displayTitle,
+                            subtitle = anime.airDate,
+                            coverUrl = anime.coverUrl,
+                            rating = anime.rating,
+                            onClick = { onAnimeClick(anime.bgmId) },
+                        )
+                    }
+                }
+            }
+            state.hasSearched -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    KiraStateView(
+                        icon = Icons.Default.Search,
+                        title = "未找到匹配番剧",
+                        subtitle = "可以换一种说法或缩短关键词再试一次",
+                    )
+                }
+            }
+            else -> {
+                // Calm inspiration state for AI semantic discovery
+                Column(modifier = Modifier.padding(top = 8.dp)) {
+                    Text(
+                        text = "试试这样问 AI 导视",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AI_INSPIRATION_PROMPTS.forEach { prompt ->
+                            SuggestionChip(
+                                onClick = { viewModel.runAiPrompt(prompt) },
+                                label = { Text(prompt, style = MaterialTheme.typography.bodySmall) },
+                            )
                         }
                     }
                 }
             }
-            state.hasSearched && state.items.isEmpty() && state.aiHits.isEmpty() -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("没有找到匹配的番剧", color = KiraTextMuted)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AiRecommendationCard(
+    hit: AiRecommendHit,
+    onClick: () -> Unit,
+) {
+    val primaryReason = hit.matchedReasons.firstOrNull { it.startsWith("✨") }
+        ?: hit.matchedReasons.firstOrNull()
+    val displayTags = hit.tags.ifEmpty {
+        hit.matchedReasons.filterNot { it == primaryReason }
+    }.take(4)
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(86.dp)
+                    .aspectRatio(0.72f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+            ) {
+                if (hit.anime.coverUrl.isNotBlank()) {
+                    AsyncImage(
+                        model = hit.anime.coverUrl,
+                        contentDescription = hit.anime.displayTitle,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
                 }
             }
-            else -> {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(2),
-                    contentPadding = PaddingValues(bottom = 24.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    items(state.items, key = { it.bgmId }) { anime ->
-                        AnimePosterCard(anime = anime, onClick = { onAnimeClick(anime.bgmId) })
+                    Text(
+                        text = hit.anime.displayTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (hit.anime.rating > 0.0) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Star,
+                                contentDescription = null,
+                                tint = KiraAmber,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(modifier = Modifier.width(2.dp))
+                            Text(
+                                text = CatalogFormatters.formatRating(hit.anime.rating),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = KiraAmber,
+                            )
+                        }
+                    }
+                }
+                if (hit.anime.airDate.isNotBlank()) {
+                    Text(
+                        text = "首播 ${hit.anime.airDate}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (!primaryReason.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text(
+                            text = primaryReason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+                if (hit.summary.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = hit.summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (displayTags.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        displayTags.forEach { tag ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                shape = RoundedCornerShape(6.dp),
+                            ) {
+                                Text(
+                                    text = tag,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }

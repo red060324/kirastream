@@ -97,6 +97,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import io.github.red060324.kirastream.data.local.LocalLibraryStore
 import io.github.red060324.kirastream.data.remote.CreateWatchPartyRequestDto
 import io.github.red060324.kirastream.data.remote.DanmakuSocketClient
 import io.github.red060324.kirastream.data.remote.WatchPartyClient
@@ -139,11 +140,15 @@ fun PlayerScreen(
     payload: PlaybackLaunchPayload,
     adBlockerEnabled: Boolean = true,
     defaultPlaybackSpeed: Float = 1.0f,
+    autoPlayNext: Boolean = true,
+    initialDanmakuEnabled: Boolean = true,
     danmakuOpacity: Float = 0.9f,
+    initialSpoilerShield: Boolean = true,
     apiBaseUrl: String,
     profileId: String,
     danmakuRepository: DanmakuRepository,
     syncRepository: SyncRepository,
+    libraryStore: LocalLibraryStore? = null,
     ruleEngine: KazumiRuleEngine? = null,
     onJoinAnotherRoom: (String) -> Unit = {},
     onBack: () -> Unit,
@@ -196,9 +201,10 @@ fun PlayerScreen(
     val scheduledDanmakus = remember { mutableStateListOf<ScheduledDanmaku>() }
     val loadedBuckets = remember { mutableSetOf<Int>() }
     var heatmap by remember { mutableStateOf<DanmakuHeatmap?>(null) }
-    var danmakuVisible by remember { mutableStateOf(true) }
-    var hideSpoilers by remember { mutableStateOf(true) }
+    var danmakuVisible by remember { mutableStateOf(initialDanmakuEnabled) }
+    var hideSpoilers by remember { mutableStateOf(initialSpoilerShield) }
     var isFullscreen by remember { mutableStateOf(false) }
+    var hasAppliedInitialResume by remember(payload) { mutableStateOf(false) }
     var playbackSpeed by remember { mutableFloatStateOf(defaultPlaybackSpeed) }
     var danmakuInput by remember { mutableStateOf("") }
     var currentPositionMs by remember { mutableLongStateOf(0L) }
@@ -431,6 +437,21 @@ fun PlayerScreen(
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     playerErrorMsg = null
+                    if (!hasAppliedInitialResume &&
+                        payload.initialPositionMs > 3_000L &&
+                        selectedEpisodeIndex == payload.initialEpisodeIndex &&
+                        payload.watchRoomCode.isNullOrBlank()
+                    ) {
+                        hasAppliedInitialResume = true
+                        exoPlayer.seekTo(payload.initialPositionMs)
+                        gestureHudText = "已为你续播至上次进度"
+                    }
+                } else if (playbackState == Player.STATE_ENDED) {
+                    val road = roads.getOrNull(selectedRoadIndex)
+                    if (autoPlayNext && road != null && selectedEpisodeIndex + 1 < road.episodes.size) {
+                        selectedEpisodeIndex += 1
+                        gestureHudText = "自动连播下一集..."
+                    }
                 }
             }
 
@@ -509,7 +530,7 @@ fun PlayerScreen(
         }
     }
 
-    // Connect real-time episode danmaku WebSocket & load heatmap for activeEpisodeId
+    // Connect real-time episode danmaku WebSocket, pull full Redis ZSET episode danmakus, & load heatmap
     LaunchedEffect(activeEpisodeId, profileId) {
         scheduledDanmakus.clear()
         loadedBuckets.clear()
@@ -518,6 +539,15 @@ fun PlayerScreen(
             val savedProgress = syncRepository.getProgress(activeEpisodeId, profileId)
             if (savedProgress != null) {
                 syncVersion = savedProgress.version
+            }
+        }
+        launch {
+            val allRes = danmakuRepository.getAllEpisodeDanmakus(activeEpisodeId)
+            if (allRes is CatalogResult.Success && allRes.data.isNotEmpty()) {
+                allRes.data.forEach { item ->
+                    loadedBuckets.add(DanmakuConstants.bucketForPosition(item.timeMs.toLong()))
+                    scheduler.scheduleOne(item)?.let { scheduledDanmakus.add(it) }
+                }
             }
         }
         val hmRes = danmakuRepository.getHeatmap(activeEpisodeId)
@@ -529,22 +559,46 @@ fun PlayerScreen(
         }
     }
 
-    // Periodic 10-second cloud progress sync
+    fun persistLocalWatchSnapshot() {
+        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val dur = exoPlayer.duration.coerceAtLeast(0L)
+        if (pos > 1_000L || payload.bgmId > 0L) {
+            libraryStore?.recordWatchProgress(
+                bgmId = payload.bgmId,
+                title = payload.title,
+                coverUrl = payload.coverUrl,
+                episodeIndex = selectedEpisodeIndex,
+                episodeTitle = activeEpisodeObj?.title ?: "第 ${selectedEpisodeIndex + 1} 话",
+                positionMs = pos,
+                durationMs = dur,
+                ruleName = rule?.name.orEmpty(),
+                detailUrl = payload.detailUrl,
+                roadIndex = selectedRoadIndex,
+            )
+        }
+    }
+
+    // Periodic 5-second local persistence + 10-second cloud progress sync
     LaunchedEffect(exoPlayer, activeEpisodeId, profileId) {
+        var tick = 0
         while (true) {
-            delay(10_000L)
-            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-            val dur = exoPlayer.duration.coerceAtLeast(0L)
-            if (pos > 0L) {
-                val updated = syncRepository.saveProgress(
-                    episodeId = activeEpisodeId,
-                    positionMs = pos,
-                    durationMs = dur,
-                    expectedVersion = syncVersion,
-                    profileId = profileId,
-                )
-                if (updated != null) {
-                    syncVersion = updated.version
+            delay(5_000L)
+            tick++
+            persistLocalWatchSnapshot()
+            if (tick % 2 == 0) {
+                val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                val dur = exoPlayer.duration.coerceAtLeast(0L)
+                if (pos > 0L) {
+                    val updated = syncRepository.saveProgress(
+                        episodeId = activeEpisodeId,
+                        positionMs = pos,
+                        durationMs = dur,
+                        expectedVersion = syncVersion,
+                        profileId = profileId,
+                    )
+                    if (updated != null) {
+                        syncVersion = updated.version
+                    }
                 }
             }
         }
@@ -581,6 +635,7 @@ fun PlayerScreen(
             val inPip = activity?.isInPictureInPictureMode == true
             when (event) {
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    persistLocalWatchSnapshot()
                     if (!inPip) exoPlayer.pause()
                 }
                 else -> Unit
@@ -588,6 +643,7 @@ fun PlayerScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            persistLocalWatchSnapshot()
             lifecycleOwner.lifecycle.removeObserver(observer)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             watchPartyClient.shutdown()
@@ -608,6 +664,19 @@ fun PlayerScreen(
                         }
                     },
                     actions = {
+                        TextButton(
+                            onClick = {
+                                val nextPos = (exoPlayer.currentPosition + 85_000L)
+                                    .let { p -> if (exoPlayer.duration > 0L) p.coerceAtMost(exoPlayer.duration) else p }
+                                exoPlayer.seekTo(nextPos)
+                                if (connectedRoomCode != null) {
+                                    watchPartyClient.sendSync("seek", nextPos)
+                                }
+                                gestureHudText = "已快进 +85s (跳过OP)"
+                            },
+                        ) {
+                            Text("+85s")
+                        }
                         if (hasNextEpisode) {
                             IconButton(onClick = { selectedEpisodeIndex += 1 }) {
                                 Icon(Icons.Default.SkipNext, contentDescription = "下一集")

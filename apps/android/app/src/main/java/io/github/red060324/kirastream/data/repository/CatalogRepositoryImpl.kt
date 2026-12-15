@@ -1,5 +1,7 @@
 package io.github.red060324.kirastream.data.repository
 
+import io.github.red060324.kirastream.data.local.CatalogTtlCache
+import io.github.red060324.kirastream.data.local.CoverUrlNormalizer
 import io.github.red060324.kirastream.data.remote.CatalogApi
 import io.github.red060324.kirastream.data.remote.toDomain
 import io.github.red060324.kirastream.domain.model.AnimeDetail
@@ -13,19 +15,55 @@ import java.io.IOException
 
 class CatalogRepositoryImpl(
     private val api: CatalogApi,
+    private val ttlCache: CatalogTtlCache? = null,
 ) : CatalogRepository {
 
-    override suspend fun getCalendar(): CatalogResult<List<CalendarDay>> =
-        runNormalized {
-            api.getCalendar().days.map { it.toDomain() }
+    override suspend fun getCalendar(forceRefresh: Boolean): CatalogResult<List<CalendarDay>> {
+        if (!forceRefresh) {
+            ttlCache?.getCalendar(allowStale = false)?.takeIf { it.isNotEmpty() }?.let { cached ->
+                return CatalogResult.Success(cached)
+            }
         }
+        val remote = runNormalized {
+            api.getCalendar().days.map { dayDto ->
+                val d = dayDto.toDomain()
+                d.copy(items = d.items.map { it.withAcceleratedCover() })
+            }
+        }
+        return when (remote) {
+            is CatalogResult.Success -> {
+                ttlCache?.putCalendar(remote.data)
+                remote
+            }
+            is CatalogResult.Failure -> {
+                val stale = ttlCache?.getCalendar(allowStale = true)?.takeIf { it.isNotEmpty() }
+                if (stale != null) CatalogResult.Success(stale) else remote
+            }
+        }
+    }
 
-    override suspend fun getAnimeDetail(bgmId: Long): CatalogResult<AnimeDetail> {
+    override suspend fun getAnimeDetail(bgmId: Long, forceRefresh: Boolean): CatalogResult<AnimeDetail> {
         if (bgmId <= 0L) {
             return CatalogResult.Failure(CatalogError.InvalidQuery("无效的番剧 ID"))
         }
-        return runNormalized {
-            api.getAnimeDetail(bgmId).toDomain()
+        if (!forceRefresh) {
+            ttlCache?.getDetail(bgmId, allowStale = false)?.let { cached ->
+                return CatalogResult.Success(cached)
+            }
+        }
+        val remote = runNormalized {
+            val detail = api.getAnimeDetail(bgmId).toDomain()
+            detail.copy(anime = detail.anime.withAcceleratedCover())
+        }
+        return when (remote) {
+            is CatalogResult.Success -> {
+                ttlCache?.putDetail(remote.data)
+                remote
+            }
+            is CatalogResult.Failure -> {
+                val stale = ttlCache?.getDetail(bgmId, allowStale = true)
+                if (stale != null) CatalogResult.Success(stale) else remote
+            }
         }
     }
 
@@ -35,9 +73,14 @@ class CatalogRepositoryImpl(
             return CatalogResult.Failure(CatalogError.InvalidQuery())
         }
         return runNormalized {
-            api.searchAnimes(trimmed, limit.coerceIn(1, 50)).items.map { it.toDomain() }
+            api.searchAnimes(trimmed, limit.coerceIn(1, 50)).items.map {
+                it.toDomain().withAcceleratedCover()
+            }
         }
     }
+
+    private fun AnimeSummary.withAcceleratedCover(): AnimeSummary =
+        copy(coverUrl = CoverUrlNormalizer.normalize(coverUrl))
 
     private suspend inline fun <T> runNormalized(block: () -> T): CatalogResult<T> {
         return try {
@@ -51,7 +94,7 @@ class CatalogRepositoryImpl(
             CatalogResult.Failure(err)
         } catch (e: IOException) {
             CatalogResult.Failure(
-                CatalogError.NetworkUnavailable("网络连接失败：${e.localizedMessage ?: "请检查 Go 后端是否已启动"}"),
+                CatalogError.NetworkUnavailable("网络连接失败：${e.localizedMessage ?: "请检查网络"}"),
             )
         } catch (e: Exception) {
             CatalogResult.Failure(
