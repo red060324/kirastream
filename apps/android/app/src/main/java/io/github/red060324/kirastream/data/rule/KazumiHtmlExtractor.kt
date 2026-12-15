@@ -35,8 +35,9 @@ object KazumiHtmlExtractor {
         ) {
             return false
         }
-        if (ignoredAssetRegex.containsMatchIn(trimmed)) return false
-        return mediaExtRegex.containsMatchIn(trimmed)
+        val pathOnly = trimmed.substringBefore('?').substringBefore('#')
+        if (ignoredAssetRegex.containsMatchIn(pathOnly)) return false
+        return mediaExtRegex.containsMatchIn(pathOnly)
     }
 
     fun parseSearchResults(html: String, rule: KazumiRule): List<RuleSearchHit> {
@@ -101,6 +102,15 @@ object KazumiHtmlExtractor {
         if (trimmed.startsWith("http://", ignoreCase = true) ||
             trimmed.startsWith("https://", ignoreCase = true)
         ) {
+            if (trimmed.startsWith("http://", ignoreCase = true) &&
+                baseUrl.startsWith("https://", ignoreCase = true)
+            ) {
+                val baseHost = runCatching { URI(baseUrl).host }.getOrNull()
+                val targetHost = runCatching { URI(trimmed).host }.getOrNull()
+                if (!baseHost.isNullOrBlank() && baseHost.equals(targetHost, ignoreCase = true)) {
+                    return "https://" + trimmed.substring(7)
+                }
+            }
             return trimmed
         }
         if (trimmed.startsWith("//")) {

@@ -65,9 +65,13 @@ object RecommendedKazumiRules {
                 out.add(noBrackets)
             }
             val stripped = seasonSuffixRegex.replace(noBrackets.ifEmpty { t }, "").trim()
+            val punctStripped = stripped.trimEnd('!', '！', '?', '？', '.', '。', '♪', '☆', '★', '~', '～').trim()
             out.add(t)
             if (stripped.length >= 2) {
                 out.add(stripped)
+            }
+            if (punctStripped.length >= 2) {
+                out.add(punctStripped)
             }
             val firstSeg = (noBrackets.ifEmpty { t })
                 .split(' ', '　', ':', '：', '-', '－', '～', '~')

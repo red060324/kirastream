@@ -117,27 +117,19 @@ fun SettingsScreen(
     val updateState by appUpdater.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = "我的",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                    )
-                },
-            )
-        },
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(rememberScrollState()),
-        ) {
-            // 1. Expressive Watch Footprint Card (Kazumi _WatchStatsPanel style)
-            Surface(
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+    ) {
+        Text(
+            text = "我的",
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 8.dp),
+        )
+        // 1. Expressive Watch Footprint Card (Kazumi _WatchStatsPanel style)
+        Surface(
                 color = MaterialTheme.colorScheme.primaryContainer,
                 shape = RoundedCornerShape(26.dp),
                 modifier = Modifier
@@ -279,7 +271,6 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(28.dp))
         }
-    }
 }
 
 @Composable

@@ -12,6 +12,9 @@
 }
 
 # Keep WebView @JavascriptInterface callbacks (critical for WebViewStreamSniffer in Release builds)
+-keep public class io.github.red060324.kirastream.data.rule.KiraSniffJsBridge {
+    public *;
+}
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
