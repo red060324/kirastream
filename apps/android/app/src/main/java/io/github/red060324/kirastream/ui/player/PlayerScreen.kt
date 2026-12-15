@@ -29,6 +29,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,9 +43,11 @@ import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -59,6 +64,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +78,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -79,22 +86,29 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import io.github.red060324.kirastream.data.remote.CreateWatchPartyRequestDto
 import io.github.red060324.kirastream.data.remote.DanmakuSocketClient
 import io.github.red060324.kirastream.data.remote.WatchPartyClient
+import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
+import io.github.red060324.kirastream.data.rule.WebViewStreamSniffer
 import io.github.red060324.kirastream.domain.model.CatalogResult
 import io.github.red060324.kirastream.domain.model.DanmakuConstants
 import io.github.red060324.kirastream.domain.model.DanmakuHeatmap
 import io.github.red060324.kirastream.domain.repository.DanmakuRepository
 import io.github.red060324.kirastream.domain.repository.SyncRepository
 import io.github.red060324.kirastream.ui.calendar.extractRoomCodeFromInput
+import io.github.red060324.kirastream.ui.navigation.PlaybackLaunchPayload
 import io.github.red060324.kirastream.ui.player.danmaku.DanmakuHeatmapBar
 import io.github.red060324.kirastream.ui.player.danmaku.DanmakuOverlay
 import io.github.red060324.kirastream.ui.player.danmaku.DanmakuTrackScheduler
@@ -109,24 +123,28 @@ import kotlin.math.abs
 
 private val PLAYER_SPEEDS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
-private enum class PlayerPanelTab { DANMAKU, WATCH_PARTY }
+private enum class PlayerPanelTab { EPISODES, DANMAKU, WATCH_PARTY }
+
+private enum class PlaybackRetryMode(val refererMode: String, val forceHls: Boolean, val label: String) {
+    DEFAULT("rule", false, "Kazumi默认"),
+    WITH_PAGE_REFERER("page", false, "带播放页Referer"),
+    NO_REFERER("none", false, "无Referer"),
+    FORCE_HLS("none", true, "强制HLS"),
+}
 
 @OptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun PlayerScreen(
-    episodeId: Long,
-    streamUrl: String,
-    title: String,
-    refererHeader: String? = null,
-    userAgentHeader: String? = null,
-    initialWatchRoomCode: String? = null,
+    payload: PlaybackLaunchPayload,
+    adBlockerEnabled: Boolean = true,
     defaultPlaybackSpeed: Float = 1.0f,
     danmakuOpacity: Float = 0.9f,
     apiBaseUrl: String,
     profileId: String,
     danmakuRepository: DanmakuRepository,
     syncRepository: SyncRepository,
+    ruleEngine: KazumiRuleEngine? = null,
     onJoinAnotherRoom: (String) -> Unit = {},
     onBack: () -> Unit,
 ) {
@@ -142,6 +160,38 @@ fun PlayerScreen(
         "番友_${profileId.takeLast(4).uppercase()}"
     }
 
+    val roads = payload.roads
+    val rule = payload.rule
+    var selectedRoadIndex by remember(payload) {
+        mutableIntStateOf(payload.initialRoadIndex.coerceIn(0, (roads.size - 1).coerceAtLeast(0)))
+    }
+    var selectedEpisodeIndex by remember(payload) {
+        mutableIntStateOf(payload.initialEpisodeIndex.coerceAtLeast(0))
+    }
+    var resolveNonce by remember { mutableIntStateOf(0) }
+
+    val activeRoad = roads.getOrNull(selectedRoadIndex)
+    val activeEpisodeObj = activeRoad?.episodes?.getOrNull(selectedEpisodeIndex)
+    val activeEpisodeId = if (payload.bgmId > 0L && activeEpisodeObj != null) {
+        payload.bgmId * 100L + (selectedEpisodeIndex + 1L)
+    } else {
+        payload.episodeId
+    }
+    val displayTitle = if (activeEpisodeObj != null) {
+        "${payload.title} · ${activeEpisodeObj.title}"
+    } else {
+        payload.title
+    }
+
+    // Active resolved stream state
+    var resolvedStreamUrl by remember(payload) { mutableStateOf(payload.streamUrl) }
+    var resolvedReferer by remember(payload) { mutableStateOf(payload.referer.orEmpty()) }
+    var resolvedUserAgent by remember(payload) { mutableStateOf(payload.userAgent.orEmpty()) }
+    var resolvedCookie by remember(payload) { mutableStateOf(payload.cookie) }
+    var resolvedIsHls by remember(payload) { mutableStateOf(payload.isHls) }
+    var isSniffing by remember(payload) { mutableStateOf(payload.streamUrl.isBlank() && rule != null && activeEpisodeObj != null) }
+    var sniffingHint by remember { mutableStateOf("正在解析视频流...") }
+
     val scheduler = remember { DanmakuTrackScheduler() }
     val scheduledDanmakus = remember { mutableStateListOf<ScheduledDanmaku>() }
     val loadedBuckets = remember { mutableSetOf<Int>() }
@@ -156,18 +206,26 @@ fun PlayerScreen(
     var gestureHudText by remember { mutableStateOf<String?>(null) }
     var suppressSyncUntilMs by remember { mutableLongStateOf(0L) }
 
-    var activeTab by remember(initialWatchRoomCode) {
+    var activeTab by remember(payload) {
         mutableStateOf(
-            if (!initialWatchRoomCode.isNullOrBlank()) PlayerPanelTab.WATCH_PARTY else PlayerPanelTab.DANMAKU,
+            when {
+                !payload.watchRoomCode.isNullOrBlank() -> PlayerPanelTab.WATCH_PARTY
+                roads.isNotEmpty() -> PlayerPanelTab.EPISODES
+                else -> PlayerPanelTab.DANMAKU
+            },
         )
     }
     var joinCodeInput by remember { mutableStateOf("") }
     var chatInput by remember { mutableStateOf("") }
     var lastShareText by remember { mutableStateOf<String?>(null) }
     var partyErrorMsg by remember { mutableStateOf<String?>(null) }
+    var isBuffering by remember { mutableStateOf(false) }
+    var playerErrorMsg by remember { mutableStateOf<String?>(null) }
+    var activeRetryMode by remember { mutableStateOf(PlaybackRetryMode.DEFAULT) }
+    var autoFallbackStep by remember { mutableIntStateOf(0) }
 
-    val socketClient = remember(apiBaseUrl, episodeId) {
-        DanmakuSocketClient(apiBaseUrl, episodeId)
+    val socketClient = remember(apiBaseUrl, activeEpisodeId) {
+        DanmakuSocketClient(apiBaseUrl, activeEpisodeId)
     }
     val watchPartyClient = remember(apiBaseUrl) {
         WatchPartyClient(apiBaseUrl)
@@ -180,28 +238,119 @@ fun PlayerScreen(
     val partyMessages by watchPartyClient.messages.collectAsStateWithLifecycle()
     val chatListState = rememberLazyListState()
 
-    val exoPlayer = remember(streamUrl, refererHeader, userAgentHeader) {
+    val exoPlayer = remember(context) {
+        ExoPlayer.Builder(context).build()
+    }
+
+    fun loadStreamWithMode(
+        url: String,
+        referer: String,
+        ua: String,
+        cookie: String?,
+        isHlsHint: Boolean,
+        mode: PlaybackRetryMode,
+    ) {
+        if (url.isBlank()) {
+            isBuffering = false
+            playerErrorMsg = "未解析到可用视频流地址，请切换其他线路或规则"
+            return
+        }
+        activeRetryMode = mode
+        playerErrorMsg = null
+        isBuffering = true
+
+        val headers = mutableMapOf<String, String>()
+        val finalReferer = when (mode.refererMode) {
+            "rule" -> referer.trim()
+            "page" -> activeEpisodeObj?.url ?: referer.trim()
+            else -> ""
+        }
+        if (finalReferer.isNotEmpty()) {
+            headers["Referer"] = finalReferer
+        }
+        if (!cookie.isNullOrBlank()) {
+            headers["Cookie"] = cookie
+        }
+
         val httpFactory = DefaultHttpDataSource.Factory().apply {
             setAllowCrossProtocolRedirects(true)
-            if (!userAgentHeader.isNullOrBlank()) {
-                setUserAgent(userAgentHeader)
-            }
-            if (!refererHeader.isNullOrBlank()) {
-                setDefaultRequestProperties(mapOf("Referer" to refererHeader))
+            setConnectTimeoutMs(12_000)
+            setReadTimeoutMs(15_000)
+            setUserAgent(ua.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA })
+            if (headers.isNotEmpty()) {
+                setDefaultRequestProperties(headers)
             }
         }
         val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
-        ExoPlayer.Builder(context)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-            .build()
-            .apply {
-                if (streamUrl.isNotBlank()) {
-                    setMediaItem(MediaItem.fromUri(streamUrl))
-                    setPlaybackSpeed(playbackSpeed)
-                    prepare()
-                    playWhenReady = true
-                }
+        val useHls = mode.forceHls || isHlsHint || url.contains("m3u8", ignoreCase = true)
+        val itemBuilder = MediaItem.Builder().setUri(url)
+        if (useHls) {
+            itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+        val mediaItem = itemBuilder.build()
+        val mediaSource = if (useHls) {
+            HlsMediaSource.Factory(dataSourceFactory)
+                .setAllowChunklessPreparation(true)
+                .createMediaSource(mediaItem)
+        } else {
+            DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(mediaItem)
+        }
+        exoPlayer.stop()
+        exoPlayer.setMediaSource(mediaSource)
+        exoPlayer.setPlaybackSpeed(playbackSpeed)
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
+    }
+
+    // Kazumi-style in-player episode resolution: sniffing runs right here so episode/road switching is seamless
+    LaunchedEffect(rule?.name, selectedRoadIndex, selectedEpisodeIndex, resolveNonce) {
+        autoFallbackStep = 0
+        val ep = activeEpisodeObj
+        if (rule != null && ep != null) {
+            isSniffing = true
+            isBuffering = false
+            playerErrorMsg = null
+            sniffingHint = "正在解析「${ep.title}」视频流..."
+            exoPlayer.stop()
+
+            val sniffed = WebViewStreamSniffer.sniff(
+                context = context,
+                episodePageUrl = ep.url,
+                rule = rule,
+                adBlockerEnabled = adBlockerEnabled,
+                ruleEngine = ruleEngine,
+            )
+            isSniffing = false
+            if (sniffed != null) {
+                resolvedStreamUrl = sniffed.streamUrl
+                resolvedReferer = sniffed.referer
+                resolvedUserAgent = sniffed.userAgent
+                resolvedCookie = sniffed.cookie
+                resolvedIsHls = sniffed.isHls
+                loadStreamWithMode(
+                    url = sniffed.streamUrl,
+                    referer = sniffed.referer,
+                    ua = sniffed.userAgent,
+                    cookie = sniffed.cookie,
+                    isHlsHint = sniffed.isHls,
+                    mode = PlaybackRetryMode.DEFAULT,
+                )
+            } else {
+                resolvedStreamUrl = ""
+                playerErrorMsg = "未嗅探到「${ep.title}」视频流（超时 15s），可尝试切换下方线路或重试"
             }
+        } else if (payload.streamUrl.isNotBlank()) {
+            loadStreamWithMode(
+                url = payload.streamUrl,
+                referer = payload.referer.orEmpty(),
+                ua = payload.userAgent.orEmpty(),
+                cookie = payload.cookie,
+                isHlsHint = payload.isHls,
+                mode = PlaybackRetryMode.DEFAULT,
+            )
+        } else {
+            playerErrorMsg = "未获取到有效播放资源"
+        }
     }
 
     fun shareInviteText(text: String) {
@@ -227,12 +376,12 @@ fun PlayerScreen(
     }
 
     // Auto-connect to private Watch Party room if opened via deep link / room code
-    LaunchedEffect(initialWatchRoomCode) {
-        val code = initialWatchRoomCode?.trim()?.uppercase()
+    LaunchedEffect(payload.watchRoomCode) {
+        val code = payload.watchRoomCode?.trim()?.uppercase()
         if (!code.isNullOrEmpty()) {
             val base = apiBaseUrl.trimEnd('/')
             val shareUrl = "$base/api/v1/watch-party/join?room=$code"
-            lastShareText = "来 KiraStream 和我一起看《$title》！\n点击链接直达：$shareUrl\n（或打开 App 输入房间号：$code）"
+            lastShareText = "来 KiraStream 和我一起看《$displayTitle》！\n点击链接直达：$shareUrl\n（或打开 App 输入房间号：$code）"
             watchPartyClient.connectRoom(code, myNickname)
         }
     }
@@ -275,9 +424,61 @@ fun PlayerScreen(
         }
     }
 
-    // Broadcast local play/pause changes when inside a private Watch Party room
-    DisposableEffect(exoPlayer, connectedRoomCode) {
+    // Monitor ExoPlayer buffering, errors (with automatic Referer/HLS fallback), and Watch Party sync
+    DisposableEffect(exoPlayer, connectedRoomCode, resolvedStreamUrl) {
         val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isBuffering = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_READY) {
+                    playerErrorMsg = null
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                isBuffering = false
+                val cause = error.cause
+                val httpCode = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode ?: 0
+                ruleEngine?.recordDiagnostic(
+                    stage = "播放(${activeRetryMode.label})",
+                    ruleName = rule?.name ?: "ExoPlayer",
+                    method = "GET",
+                    url = resolvedStreamUrl,
+                    statusCode = httpCode,
+                    durationMs = 0L,
+                    outcome = "${error.errorCodeName}: ${cause?.message ?: error.message}",
+                    rawBody = "Referer=$resolvedReferer",
+                )
+                // Automatic 2-step smart fallback before showing error:
+                // Step 0 -> if 403/401/400, try toggling Referer (page referer if empty, else no referer)
+                // Step 1 -> if unrecognized format, try forcing HLS
+                if (autoFallbackStep == 0 && (httpCode == 403 || httpCode == 401 || httpCode == 400)) {
+                    autoFallbackStep = 1
+                    val nextMode = if (resolvedReferer.isBlank()) {
+                        PlaybackRetryMode.WITH_PAGE_REFERER
+                    } else {
+                        PlaybackRetryMode.NO_REFERER
+                    }
+                    gestureHudText = "HTTP $httpCode，自动切换「${nextMode.label}」重连..."
+                    loadStreamWithMode(resolvedStreamUrl, resolvedReferer, resolvedUserAgent, resolvedCookie, resolvedIsHls, nextMode)
+                    return
+                }
+                if (autoFallbackStep <= 1 && !activeRetryMode.forceHls && !resolvedIsHls &&
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+                ) {
+                    autoFallbackStep = 2
+                    gestureHudText = "自动尝试 HLS 流解析..."
+                    loadStreamWithMode(resolvedStreamUrl, resolvedReferer, resolvedUserAgent, resolvedCookie, true, PlaybackRetryMode.FORCE_HLS)
+                    return
+                }
+
+                playerErrorMsg = buildString {
+                    if (httpCode > 0) append("HTTP $httpCode · ")
+                    append(error.errorCodeName)
+                    val msg = cause?.message ?: error.message
+                    if (!msg.isNullOrBlank()) append("\n$msg")
+                }
+            }
+
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (connectedRoomCode == null) return
                 val now = System.currentTimeMillis()
@@ -308,19 +509,18 @@ fun PlayerScreen(
         }
     }
 
-    // Connect real-time episode danmaku WebSocket, restore cloud progress (when not joining someone's party) & load heatmap.
-    LaunchedEffect(episodeId, profileId) {
+    // Connect real-time episode danmaku WebSocket & load heatmap for activeEpisodeId
+    LaunchedEffect(activeEpisodeId, profileId) {
+        scheduledDanmakus.clear()
+        loadedBuckets.clear()
         socketClient.connect()
-        if (initialWatchRoomCode.isNullOrBlank()) {
-            val savedProgress = syncRepository.getProgress(episodeId, profileId)
+        if (payload.watchRoomCode.isNullOrBlank()) {
+            val savedProgress = syncRepository.getProgress(activeEpisodeId, profileId)
             if (savedProgress != null) {
                 syncVersion = savedProgress.version
-                if (savedProgress.positionMs > 3_000L) {
-                    exoPlayer.seekTo(savedProgress.positionMs)
-                }
             }
         }
-        val hmRes = danmakuRepository.getHeatmap(episodeId)
+        val hmRes = danmakuRepository.getHeatmap(activeEpisodeId)
         if (hmRes is CatalogResult.Success) {
             heatmap = hmRes.data
         }
@@ -329,15 +529,15 @@ fun PlayerScreen(
         }
     }
 
-    // Periodic 10-second optimistic-lock progress sync to Go cloud backend.
-    LaunchedEffect(exoPlayer, episodeId, profileId) {
+    // Periodic 10-second cloud progress sync
+    LaunchedEffect(exoPlayer, activeEpisodeId, profileId) {
         while (true) {
             delay(10_000L)
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
             val dur = exoPlayer.duration.coerceAtLeast(0L)
             if (pos > 0L) {
                 val updated = syncRepository.saveProgress(
-                    episodeId = episodeId,
+                    episodeId = activeEpisodeId,
                     positionMs = pos,
                     durationMs = dur,
                     expectedVersion = syncVersion,
@@ -351,14 +551,14 @@ fun PlayerScreen(
     }
 
     // 60/120Hz position clock + sharded bucket pre-fetching.
-    LaunchedEffect(exoPlayer, episodeId) {
+    LaunchedEffect(exoPlayer, activeEpisodeId) {
         while (true) {
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
             currentPositionMs = pos
             val bucket = DanmakuConstants.bucketForPosition(pos)
             if (loadedBuckets.add(bucket)) {
                 launch {
-                    val res = danmakuRepository.getBucket(episodeId, bucket)
+                    val res = danmakuRepository.getBucket(activeEpisodeId, bucket)
                     if (res is CatalogResult.Success) {
                         res.data.forEach { item ->
                             scheduler.scheduleOne(item)?.let { scheduledDanmakus.add(it) }
@@ -370,8 +570,13 @@ fun PlayerScreen(
         }
     }
 
+    // Close danmaku socket when switching episodes
+    DisposableEffect(socketClient) {
+        onDispose { socketClient.close() }
+    }
+
     // Lifecycle-safe teardown
-    DisposableEffect(lifecycleOwner, exoPlayer, socketClient, watchPartyClient) {
+    DisposableEffect(lifecycleOwner, exoPlayer, watchPartyClient) {
         val observer = LifecycleEventObserver { _, event ->
             val inPip = activity?.isInPictureInPictureMode == true
             when (event) {
@@ -385,23 +590,29 @@ fun PlayerScreen(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            socketClient.close()
             watchPartyClient.shutdown()
             exoPlayer.release()
         }
     }
 
+    val hasNextEpisode = activeRoad != null && selectedEpisodeIndex + 1 < activeRoad.episodes.size
+
     Scaffold(
         topBar = {
             if (!isFullscreen) {
                 TopAppBar(
-                    title = { Text(title, maxLines = 1) },
+                    title = { Text(displayTitle, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     navigationIcon = {
                         IconButton(onClick = onBack) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                         }
                     },
                     actions = {
+                        if (hasNextEpisode) {
+                            IconButton(onClick = { selectedEpisodeIndex += 1 }) {
+                                Icon(Icons.Default.SkipNext, contentDescription = "下一集")
+                            }
+                        }
                         IconButton(onClick = { toggleFullscreen() }) {
                             Icon(Icons.Default.Fullscreen, contentDescription = "全屏横屏")
                         }
@@ -503,6 +714,102 @@ fun PlayerScreen(
                     opacity = danmakuOpacity,
                     modifier = Modifier.fillMaxSize(),
                 )
+                if (isSniffing || (isBuffering && playerErrorMsg == null)) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xBB090B10))
+                            .padding(horizontal = 18.dp, vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(28.dp))
+                        Text(
+                            text = if (isSniffing) sniffingHint else "正在缓冲视频流...",
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
+                playerErrorMsg?.let { err ->
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(14.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xE610131C))
+                            .padding(14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "视频流加载失败",
+                            color = Color.White,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = err,
+                            color = Color(0xFFFCA5A5),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 3,
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Button(
+                                onClick = {
+                                    if (resolvedStreamUrl.isBlank()) {
+                                        resolveNonce++
+                                    } else {
+                                        loadStreamWithMode(
+                                            resolvedStreamUrl,
+                                            resolvedReferer,
+                                            resolvedUserAgent,
+                                            resolvedCookie,
+                                            resolvedIsHls,
+                                            PlaybackRetryMode.DEFAULT,
+                                        )
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("重新解析", style = MaterialTheme.typography.labelSmall)
+                            }
+                            if (resolvedStreamUrl.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        loadStreamWithMode(
+                                            resolvedStreamUrl,
+                                            resolvedReferer,
+                                            resolvedUserAgent,
+                                            resolvedCookie,
+                                            resolvedIsHls,
+                                            PlaybackRetryMode.WITH_PAGE_REFERER,
+                                        )
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text("带Referer", color = Color.White, style = MaterialTheme.typography.labelSmall)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        loadStreamWithMode(
+                                            resolvedStreamUrl,
+                                            resolvedReferer,
+                                            resolvedUserAgent,
+                                            resolvedCookie,
+                                            true,
+                                            PlaybackRetryMode.FORCE_HLS,
+                                        )
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text("强制HLS", color = Color.White, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                }
                 gestureHudText?.let { hud ->
                     Box(
                         modifier = Modifier
@@ -538,6 +845,13 @@ fun PlayerScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (roads.isNotEmpty()) {
+                            FilterChip(
+                                selected = activeTab == PlayerPanelTab.EPISODES,
+                                onClick = { activeTab = PlayerPanelTab.EPISODES },
+                                label = { Text("选集 (${activeRoad?.episodes?.size ?: 0})") },
+                            )
+                        }
                         FilterChip(
                             selected = activeTab == PlayerPanelTab.DANMAKU,
                             onClick = { activeTab = PlayerPanelTab.DANMAKU },
@@ -552,7 +866,7 @@ fun PlayerScreen(
                                     if (connectedRoomCode != null) {
                                         "一起看 $connectedRoomCode ($partyOnlineCount)"
                                     } else {
-                                        "一起看房间"
+                                        "一起看"
                                     },
                                 )
                             },
@@ -571,213 +885,57 @@ fun PlayerScreen(
                             onClick = { danmakuVisible = !danmakuVisible },
                             label = { Text(if (danmakuVisible) "弹幕开" else "弹幕关") },
                         )
-                        FilterChip(
-                            selected = hideSpoilers,
-                            onClick = { hideSpoilers = !hideSpoilers },
-                            label = { Text(if (hideSpoilers) "防剧透" else "剧透开") },
-                        )
                     }
 
-                    if (activeTab == PlayerPanelTab.DANMAKU) {
-                        DanmakuHeatmapBar(heatmap = heatmap)
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            OutlinedTextField(
-                                value = danmakuInput,
-                                onValueChange = { danmakuInput = it },
-                                modifier = Modifier.weight(1f),
-                                singleLine = true,
-                                placeholder = { Text("发一条实时弹幕一起吐槽...") },
-                            )
-                            IconButton(
-                                onClick = {
-                                    val text = danmakuInput.trim()
-                                    if (text.isEmpty()) return@IconButton
-                                    danmakuInput = ""
-                                    scope.launch {
-                                        danmakuRepository.sendDanmaku(
-                                            episodeId = episodeId,
-                                            timeMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                                            content = text,
+                    when (activeTab) {
+                        PlayerPanelTab.EPISODES -> {
+                            // Kazumi-aligned EpisodeSelectionPanel: Road switcher + Episode Grid
+                            if (roads.size > 1) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    roads.forEachIndexed { idx, r ->
+                                        FilterChip(
+                                            selected = idx == selectedRoadIndex,
+                                            onClick = {
+                                                selectedRoadIndex = idx
+                                                val maxEp = (r.episodes.size - 1).coerceAtLeast(0)
+                                                selectedEpisodeIndex = selectedEpisodeIndex.coerceAtMost(maxEp)
+                                            },
+                                            label = { Text("${r.name} (${r.episodes.size})") },
                                         )
                                     }
-                                },
+                                }
+                            }
+                            val episodes = activeRoad?.episodes.orEmpty()
+                            LazyVerticalGrid(
+                                columns = GridCells.Adaptive(minSize = 86.dp),
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                contentPadding = PaddingValues(bottom = 16.dp),
                             ) {
-                                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "发送弹幕")
+                                itemsIndexed(episodes) { idx, ep ->
+                                    val isCurrent = idx == selectedEpisodeIndex
+                                    if (isCurrent) {
+                                        Button(
+                                            onClick = { resolveNonce++ },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        ) {
+                                            Text(ep.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = { selectedEpisodeIndex = idx },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        ) {
+                                            Text(ep.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                }
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = title,
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                    } else {
-                        // Private Shareable Watch Party Room & Real-Time Chat Panel
-                        if (connectedRoomCode == null) {
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = KiraSurface),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Text(
-                                        text = "异地一起看 · 私密语音/文字聊天房",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                    Text(
-                                        text = "创建私密房间后一键分享链接给好友，好友点击链接（或输入 6 位房间号）即可直接跳转到当前剧集，与你同步播放/暂停/拖动进度并实时聊天。",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = KiraTextMuted,
-                                    )
-                                    partyErrorMsg?.let { err ->
-                                        Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                                    }
-                                    Button(
-                                        onClick = {
-                                            partyErrorMsg = null
-                                            scope.launch {
-                                                watchPartyClient.createRoom(
-                                                    CreateWatchPartyRequestDto(
-                                                        hostName = myNickname,
-                                                        episodeId = episodeId,
-                                                        title = title,
-                                                        streamUrl = streamUrl,
-                                                        referer = refererHeader.orEmpty(),
-                                                        userAgent = userAgentHeader.orEmpty(),
-                                                        positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                                                        isPlaying = exoPlayer.isPlaying,
-                                                    ),
-                                                ).onSuccess { created ->
-                                                    lastShareText = created.shareText
-                                                    watchPartyClient.connectRoom(created.roomCode, myNickname)
-                                                    shareInviteText(created.shareText)
-                                                }.onFailure { err ->
-                                                    partyErrorMsg = err.message ?: "创建房间失败"
-                                                }
-                                            }
-                                        },
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("创建房间并分享邀请链接")
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        OutlinedTextField(
-                                            value = joinCodeInput,
-                                            onValueChange = { joinCodeInput = it },
-                                            modifier = Modifier.weight(1f),
-                                            singleLine = true,
-                                            placeholder = { Text("输入好友房间号或粘贴链接") },
-                                        )
-                                        OutlinedButton(
-                                            onClick = {
-                                                val code = extractRoomCodeFromInput(joinCodeInput)
-                                                if (code.isNotEmpty()) {
-                                                    joinCodeInput = ""
-                                                    onJoinAnotherRoom(code)
-                                                } else {
-                                                    partyErrorMsg = "未识别到有效的 6 位房间号"
-                                                }
-                                            },
-                                        ) {
-                                            Text("加入")
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            // Active Room Header + Real-Time Chat Stream + Chat Input
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = KiraSurface),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "房间号 $connectedRoomCode · 在线 $partyOnlineCount 人",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = KiraAmber,
-                                        )
-                                        if (partyMembers.isNotEmpty()) {
-                                            Text(
-                                                text = "成员：${partyMembers.joinToString("、")}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = KiraTextMuted,
-                                                maxLines = 1,
-                                            )
-                                        }
-                                    }
-                                    Row {
-                                        TextButton(
-                                            onClick = {
-                                                val code = connectedRoomCode ?: return@TextButton
-                                                val text = lastShareText
-                                                    ?: "来 KiraStream 和我一起看《$title》！\n点击链接直达：${apiBaseUrl.trimEnd('/')}/api/v1/watch-party/join?room=$code\n（房间号：$code）"
-                                                shareInviteText(text)
-                                            },
-                                        ) {
-                                            Text("邀请")
-                                        }
-                                        TextButton(onClick = { watchPartyClient.disconnectRoom() }) {
-                                            Text("退出", color = MaterialTheme.colorScheme.error)
-                                        }
-                                    }
-                                }
-                            }
-
-                            LazyColumn(
-                                state = chatListState,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(KiraSurface)
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                items(partyMessages, key = { "${it.id}-${it.createdAt}-${it.content}" }) { msg ->
-                                    if (msg.kind == "system") {
-                                        Text(
-                                            text = "✦ ${msg.content}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = KiraTextMuted,
-                                        )
-                                    } else {
-                                        Row(verticalAlignment = Alignment.Top) {
-                                            Text(
-                                                text = "${msg.sender}：",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = if (msg.sender == myNickname) KiraAmber else KiraIndigoLight,
-                                            )
-                                            Text(
-                                                text = msg.content,
-                                                style = MaterialTheme.typography.bodySmall,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                        PlayerPanelTab.DANMAKU -> {
+                            DanmakuHeatmapBar(heatmap = heatmap)
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -785,21 +943,229 @@ fun PlayerScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 OutlinedTextField(
-                                    value = chatInput,
-                                    onValueChange = { chatInput = it },
+                                    value = danmakuInput,
+                                    onValueChange = { danmakuInput = it },
                                     modifier = Modifier.weight(1f),
                                     singleLine = true,
-                                    placeholder = { Text("在房间里和好友实时聊天...") },
+                                    placeholder = { Text("发一条实时弹幕一起吐槽...") },
                                 )
                                 IconButton(
                                     onClick = {
-                                        val txt = chatInput.trim()
-                                        if (txt.isEmpty()) return@IconButton
-                                        chatInput = ""
-                                        watchPartyClient.sendChat(txt)
+                                        val text = danmakuInput.trim()
+                                        if (text.isEmpty()) return@IconButton
+                                        danmakuInput = ""
+                                        scope.launch {
+                                            danmakuRepository.sendDanmaku(
+                                                episodeId = activeEpisodeId,
+                                                timeMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                                                content = text,
+                                            )
+                                        }
                                     },
                                 ) {
-                                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "发送聊天")
+                                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "发送弹幕")
+                                }
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(
+                                    selected = hideSpoilers,
+                                    onClick = { hideSpoilers = !hideSpoilers },
+                                    label = { Text(if (hideSpoilers) "防剧透护盾：开" else "防剧透护盾：关") },
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = displayTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                        }
+
+                        PlayerPanelTab.WATCH_PARTY -> {
+                            if (connectedRoomCode == null) {
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Text(
+                                            text = "异地一起看 · 私密聊天房",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        Text(
+                                            text = "创建私密房间后一键分享链接给好友，好友点击链接（或输入 6 位房间号）即可直接进入当前剧集，与你同步进度并实时聊天。",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = KiraTextMuted,
+                                        )
+                                        partyErrorMsg?.let { err ->
+                                            Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                                        }
+                                        Button(
+                                            enabled = resolvedStreamUrl.isNotBlank(),
+                                            onClick = {
+                                                partyErrorMsg = null
+                                                scope.launch {
+                                                    watchPartyClient.createRoom(
+                                                        CreateWatchPartyRequestDto(
+                                                            hostName = myNickname,
+                                                            episodeId = activeEpisodeId,
+                                                            title = displayTitle,
+                                                            streamUrl = resolvedStreamUrl,
+                                                            referer = resolvedReferer,
+                                                            userAgent = resolvedUserAgent,
+                                                            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                                                            isPlaying = exoPlayer.isPlaying,
+                                                        ),
+                                                    ).onSuccess { created ->
+                                                        lastShareText = created.shareText
+                                                        watchPartyClient.connectRoom(created.roomCode, myNickname)
+                                                        shareInviteText(created.shareText)
+                                                    }.onFailure { err ->
+                                                        partyErrorMsg = err.message ?: "创建房间失败"
+                                                    }
+                                                }
+                                            },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(if (resolvedStreamUrl.isNotBlank()) "创建房间并分享邀请链接" else "请等待视频流解析完成")
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            OutlinedTextField(
+                                                value = joinCodeInput,
+                                                onValueChange = { joinCodeInput = it },
+                                                modifier = Modifier.weight(1f),
+                                                singleLine = true,
+                                                placeholder = { Text("输入好友房间号或粘贴链接") },
+                                            )
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val code = extractRoomCodeFromInput(joinCodeInput)
+                                                    if (code.isNotEmpty()) {
+                                                        joinCodeInput = ""
+                                                        onJoinAnotherRoom(code)
+                                                    } else {
+                                                        partyErrorMsg = "未识别到有效的 6 位房间号"
+                                                    }
+                                                },
+                                            ) {
+                                                Text("加入")
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = KiraSurface),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "房间号 $connectedRoomCode · 在线 $partyOnlineCount 人",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = KiraAmber,
+                                            )
+                                            if (partyMembers.isNotEmpty()) {
+                                                Text(
+                                                    text = "成员：${partyMembers.joinToString("、")}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = KiraTextMuted,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        }
+                                        Row {
+                                            TextButton(
+                                                onClick = {
+                                                    val code = connectedRoomCode ?: return@TextButton
+                                                    val text = lastShareText
+                                                        ?: "来 KiraStream 和我一起看《$displayTitle》！\n点击链接直达：${apiBaseUrl.trimEnd('/')}/api/v1/watch-party/join?room=$code\n（房间号：$code）"
+                                                    shareInviteText(text)
+                                                },
+                                            ) {
+                                                Text("邀请")
+                                            }
+                                            TextButton(onClick = { watchPartyClient.disconnectRoom() }) {
+                                                Text("退出", color = MaterialTheme.colorScheme.error)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                LazyColumn(
+                                    state = chatListState,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(KiraSurface)
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    items(partyMessages, key = { "${it.id}-${it.createdAt}-${it.content}" }) { msg ->
+                                        if (msg.kind == "system") {
+                                            Text(
+                                                text = "✦ ${msg.content}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = KiraTextMuted,
+                                            )
+                                        } else {
+                                            Row(verticalAlignment = Alignment.Top) {
+                                                Text(
+                                                    text = "${msg.sender}：",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = if (msg.sender == myNickname) KiraAmber else KiraIndigoLight,
+                                                )
+                                                Text(
+                                                    text = msg.content,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    OutlinedTextField(
+                                        value = chatInput,
+                                        onValueChange = { chatInput = it },
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true,
+                                        placeholder = { Text("在房间里和好友实时聊天...") },
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            val txt = chatInput.trim()
+                                            if (txt.isEmpty()) return@IconButton
+                                            chatInput = ""
+                                            watchPartyClient.sendChat(txt)
+                                        },
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "发送聊天")
+                                    }
                                 }
                             }
                         }
