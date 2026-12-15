@@ -389,8 +389,8 @@ fun KiraStateView(
 @Composable
 fun KiraOtaUpdateDialog(
     state: OtaUpdateState,
-    onDownloadAndInstall: (version: String, apkUrl: String) -> Unit,
-    onInstallReadyFile: (File) -> Unit,
+    onDownloadInBrowser: (apkUrl: String) -> Unit,
+    onOpenReleasePage: (releasePageUrl: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     when (state) {
@@ -400,53 +400,35 @@ fun KiraOtaUpdateDialog(
                 icon = { Icon(Icons.Rounded.SystemUpdate, contentDescription = null) },
                 title = { Text("发现新版本 v${state.latestVersion}") },
                 text = {
-                    Text(
-                        "当前版本 v${state.currentVersion}，可直接通过国内镜像加速下载并在应用内一键覆盖更新（所有本地观看记录与规则配置均完整保留）。",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                },
-                confirmButton = {
-                    Button(onClick = { onDownloadAndInstall(state.latestVersion, state.apkDownloadUrl) }) {
-                        Text("立即下载更新")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = onDismiss) { Text("稍后") }
-                },
-            )
-        }
-        is OtaUpdateState.Downloading -> {
-            AlertDialog(
-                onDismissRequest = {},
-                title = { Text("正在下载 v${state.latestVersion}") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        LinearProgressIndicator(
-                            progress = { (state.progressPercent / 100f).coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (state.changelog.isNotBlank()) {
+                            Text(
+                                text = state.changelog,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
                         Text(
-                            text = "已完成 ${state.progressPercent}% · 下载完成后将自动拉起系统覆盖安装",
+                            text = "当前版本 v${state.currentVersion}。点击下方按钮将调用系统浏览器通过加速镜像下载安装包，下载后点击即可直接覆盖升级（免授未知应用权限，本地观看记录与规则配置完整保留）。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 },
-                confirmButton = {},
-            )
-        }
-        is OtaUpdateState.ReadyToInstall -> {
-            AlertDialog(
-                onDismissRequest = onDismiss,
-                title = { Text("v${state.latestVersion} 下载完成") },
-                text = { Text("安装包已准备就绪，点击「立即安装」即可直接覆盖升级。") },
                 confirmButton = {
-                    Button(onClick = { onInstallReadyFile(state.apkFile) }) {
-                        Text("立即安装")
+                    Button(onClick = { onDownloadInBrowser(state.apkDownloadUrl) }) {
+                        Text("浏览器加速下载")
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = onDismiss) { Text("关闭") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = { onOpenReleasePage(state.releasePageUrl) }) {
+                            Text("发布页")
+                        }
+                        TextButton(onClick = onDismiss) {
+                            Text("稍后")
+                        }
+                    }
                 },
             )
         }
@@ -463,7 +445,7 @@ fun KiraOtaUpdateDialog(
         is OtaUpdateState.Error -> {
             AlertDialog(
                 onDismissRequest = onDismiss,
-                title = { Text("检查或下载更新失败") },
+                title = { Text("检查更新失败") },
                 text = { Text(state.message) },
                 confirmButton = {
                     TextButton(onClick = onDismiss) { Text("关闭") }
