@@ -110,18 +110,15 @@ fun KiraNavGraph(
 
     KiraOtaUpdateDialog(
         state = updateState,
-        onDownloadAndInstall = { ver, apkUrl ->
-            scope.launch {
-                appUpdater.downloadAndInstall(
-                    context = context,
-                    latestVersion = ver,
-                    rawApkUrl = apkUrl,
-                    useMirror = settings.ruleRepoMirrorEnabled,
-                )
-            }
+        onDownloadInBrowser = { apkUrl ->
+            appUpdater.openDownloadInBrowser(
+                context = context,
+                rawApkUrl = apkUrl,
+                useMirror = settings.ruleRepoMirrorEnabled,
+            )
         },
-        onInstallReadyFile = { file ->
-            appUpdater.triggerInstallApk(context, file)
+        onOpenReleasePage = { releasePageUrl ->
+            appUpdater.openReleasePageInBrowser(context, releasePageUrl)
         },
         onDismiss = { appUpdater.dismiss() },
     )

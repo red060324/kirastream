@@ -3,6 +3,8 @@ package transport
 import (
 	"encoding/json"
 	"net/http"
+	"os"
+	"strings"
 )
 
 // HealthResponse matches docs/api/openapi.yaml#/components/schemas/HealthResponse.
@@ -28,6 +30,10 @@ func NewAppVersionHandler(latestVersion, downloadURL string) http.HandlerFunc {
 	if downloadURL == "" {
 		downloadURL = "https://github.com/red060324/kirastream/releases/latest"
 	}
+	changelog := strings.TrimSpace(os.Getenv("KIRASTREAM_RELEASE_CHANGELOG"))
+	if changelog == "" {
+		changelog = "推荐热门片库、时间表历史季度与一键排序、浅色/深色晴空蓝主题，以及零敏感权限的浏览器加速更新。"
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -37,7 +43,7 @@ func NewAppVersionHandler(latestVersion, downloadURL string) http.HandlerFunc {
 			LatestVersion:       latestVersion,
 			MinSupportedVersion: "0.1.0",
 			DownloadURL:         downloadURL,
-			Changelog:           "v1.0.0 正式版：原生 Media3 播放、120Hz 自研弹幕、防剧透护盾、WebDAV 直连与 AI 语义找番。",
+			Changelog:           changelog,
 		})
 	}
 }

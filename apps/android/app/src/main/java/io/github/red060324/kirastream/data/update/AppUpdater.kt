@@ -3,9 +3,6 @@ package io.github.red060324.kirastream.data.update
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
-import android.provider.Settings
-import androidx.core.content.FileProvider
 import io.github.red060324.kirastream.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,14 +13,14 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.File
-import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 
 @Serializable
 data class AppVersionResponseDto(
     val latestVersion: String = "",
+    val downloadUrl: String = "",
     val releaseUrl: String = "",
+    val changelog: String = "",
 )
 
 sealed interface OtaUpdateState {
@@ -35,20 +32,20 @@ sealed interface OtaUpdateState {
         val latestVersion: String,
         val apkDownloadUrl: String,
         val releasePageUrl: String,
+        val changelog: String = "",
     ) : OtaUpdateState
-    data class Downloading(val latestVersion: String, val progressPercent: Int) : OtaUpdateState
-    data class ReadyToInstall(val latestVersion: String, val apkFile: File) : OtaUpdateState
     data class Error(val message: String) : OtaUpdateState
 }
 
 /**
- * In-app OTA update manager with Mainland China GitHub mirror failover and native
- * Android [FileProvider] package installation so users can upgrade in-place with 1 tap.
+ * Lightweight, permission-free app update checker.
+ * Checks the backend version endpoint and hands off accelerated APK downloads directly
+ * to the system browser so the app requires zero REQUEST_INSTALL_PACKAGES permissions.
  */
 class AppUpdater(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
         .followRedirects(true)
         .build(),
 ) {
@@ -57,7 +54,6 @@ class AppUpdater(
     val state: StateFlow<OtaUpdateState> = _state.asStateFlow()
 
     suspend fun checkForUpdates(apiBaseUrl: String, silentIfUpToDate: Boolean = false) {
-        if (_state.value is OtaUpdateState.Downloading) return
         if (!silentIfUpToDate) {
             _state.value = OtaUpdateState.Checking
         }
@@ -80,14 +76,15 @@ class AppUpdater(
                 val current = BuildConfig.VERSION_NAME.removePrefix("v").trim()
                 val latest = dto.latestVersion.removePrefix("v").trim()
                 if (latest.isNotEmpty() && isNewerVersion(current, latest)) {
-                    val apkUrl = deriveDirectApkUrl(latest, dto.releaseUrl)
+                    val rawUrl = dto.downloadUrl.ifBlank { dto.releaseUrl }
+                    val apkUrl = deriveDirectApkUrl(latest, rawUrl)
+                    val releasePage = "https://github.com/red060324/kirastream/releases/tag/v$latest"
                     _state.value = OtaUpdateState.UpdateAvailable(
                         currentVersion = current,
                         latestVersion = latest,
                         apkDownloadUrl = apkUrl,
-                        releasePageUrl = dto.releaseUrl.ifBlank {
-                            "https://github.com/red060324/kirastream/releases/tag/v$latest"
-                        },
+                        releasePageUrl = releasePage,
+                        changelog = dto.changelog.trim(),
                     )
                 } else if (!silentIfUpToDate) {
                     _state.value = OtaUpdateState.UpToDate(current)
@@ -100,108 +97,25 @@ class AppUpdater(
         }
     }
 
-    suspend fun downloadAndInstall(
-        context: Context,
-        latestVersion: String,
-        rawApkUrl: String,
-        useMirror: Boolean = true,
-    ) {
-        _state.value = OtaUpdateState.Downloading(latestVersion, 0)
-        val candidates = buildMirrorCandidates(rawApkUrl, useMirror)
-
-        val downloadedResult = withContext(Dispatchers.IO) {
-            val outDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val destFile = File(outDir, "KiraStream-v$latestVersion.apk")
-            var lastErr: Throwable? = null
-
-            for (candidateUrl in candidates) {
-                val attempt = runCatching {
-                    val req = Request.Builder()
-                        .url(candidateUrl)
-                        .header("User-Agent", "KiraStream-Android/${BuildConfig.VERSION_NAME}")
-                        .get()
-                        .build()
-
-                    httpClient.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                        val body = resp.body ?: error("空安装包响应")
-                        val totalBytes = body.contentLength()
-                        val tmpFile = File(outDir, "downloading.apk.tmp")
-
-                        body.byteStream().use { input ->
-                            FileOutputStream(tmpFile).use { output ->
-                                val buf = ByteArray(16 * 1024)
-                                var downloaded = 0L
-                                var lastPercent = 0
-                                while (true) {
-                                    val read = input.read(buf)
-                                    if (read <= 0) break
-                                    output.write(buf, 0, read)
-                                    downloaded += read
-                                    if (totalBytes > 0L) {
-                                        val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 99)
-                                        if (pct != lastPercent) {
-                                            lastPercent = pct
-                                            _state.value = OtaUpdateState.Downloading(latestVersion, pct)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if (tmpFile.length() < 200_000L) {
-                            tmpFile.delete()
-                            error("下载文件不完整")
-                        }
-                        if (destFile.exists()) destFile.delete()
-                        if (!tmpFile.renameTo(destFile)) {
-                            tmpFile.copyTo(destFile, overwrite = true)
-                            tmpFile.delete()
-                        }
-                        destFile
-                    }
-                }
-                if (attempt.isSuccess) {
-                    return@withContext attempt
-                } else {
-                    lastErr = attempt.exceptionOrNull()
-                }
-            }
-            Result.failure(lastErr ?: IllegalStateException("所有更新镜像均下载失败"))
-        }
-
-        downloadedResult
-            .onSuccess { file ->
-                _state.value = OtaUpdateState.ReadyToInstall(latestVersion, file)
-                triggerInstallApk(context, file)
-            }
-            .onFailure { err ->
-                _state.value = OtaUpdateState.Error("下载失败：${err.message}")
-            }
+    fun openDownloadInBrowser(context: Context, rawApkUrl: String, useMirror: Boolean = true) {
+        val targetUrl = buildMirrorCandidates(rawApkUrl, useMirror).firstOrNull() ?: rawApkUrl
+        openUrl(context, targetUrl)
+        dismiss()
     }
 
-    fun triggerInstallApk(context: Context, apkFile: File) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !context.packageManager.canRequestPackageInstalls()
-        ) {
-            val permIntent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}"),
-            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(permIntent)
-            return
-        }
+    fun openReleasePageInBrowser(context: Context, releasePageUrl: String) {
+        openUrl(context, releasePageUrl)
+        dismiss()
+    }
 
-        val apkUri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            apkFile,
-        )
-        val installIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(apkUri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    private fun openUrl(context: Context, url: String) {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(installIntent)
+        runCatching { context.startActivity(intent) }
+            .onFailure { err ->
+                _state.value = OtaUpdateState.Error("未找到可用的系统浏览器：${err.message}")
+            }
     }
 
     fun dismiss() {
