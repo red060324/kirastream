@@ -19,7 +19,7 @@ import (
 	"github.com/red060324/kirastream/services/api/internal/transport"
 )
 
-const serverVersion = "1.3.0"
+const serverVersion = "1.4.0"
 
 func buildCatalogProvider() (service.UpstreamCatalogProvider, *repository.BangumiDatasetProvider) {
 	orderRaw := os.Getenv("KIRASTREAM_CATALOG_ORDER")
@@ -132,10 +132,19 @@ func main() {
 		}
 	}()
 
-	// Self-hosted Danmaku domain
+	// Self-hosted Danmaku domain (Bilibili / DPlayer style Redis ZSET hot layer + async batch PostgreSQL archive)
 	var danmakuStore service.DanmakuStore
 	var memDanmakuStore *repository.MemoryDanmakuStore
-	if pgPool != nil {
+	var redisDanmakuStore *repository.RedisZSetDanmakuStore
+	if pgPool != nil && rdb != nil {
+		pgStore := repository.NewPgDanmakuStore(pgPool)
+		redisDanmakuStore = repository.NewRedisZSetDanmakuStore(
+			repository.NewGoRedisZSetCache(rdb),
+			pgStore,
+		)
+		danmakuStore = redisDanmakuStore
+		log.Printf("[kirastream-api] Danmaku store active: Redis ZSET hot layer + async batch PostgreSQL archive")
+	} else if pgPool != nil {
 		danmakuStore = repository.NewPgDanmakuStore(pgPool)
 	} else {
 		memDanmakuStore = repository.NewMemoryDanmakuStore()
@@ -175,16 +184,44 @@ func main() {
 		syncStore,
 	)
 
-	// Hybrid RAG Semantic Search domain
+	// Hybrid RAG + Alibaba Cloud Bailian Semantic Search domain
+	dashscopeKey := strings.TrimSpace(os.Getenv("KIRASTREAM_DASHSCOPE_API_KEY"))
+	dashscopeEndpoint := strings.TrimSpace(os.Getenv("KIRASTREAM_DASHSCOPE_BASE_URL"))
+	if dashscopeEndpoint == "" {
+		dashscopeEndpoint = rag.DefaultDashScopeBaseURL
+	}
 	var embedder rag.Embedder = rag.NewLocalHashedEmbedder()
-	if embURL := os.Getenv("KIRASTREAM_EMBEDDING_URL"); embURL != "" {
+	if embURL := strings.TrimSpace(os.Getenv("KIRASTREAM_EMBEDDING_URL")); embURL != "" {
+		embKey := strings.TrimSpace(os.Getenv("KIRASTREAM_EMBEDDING_KEY"))
+		if embKey == "" {
+			embKey = dashscopeKey
+		}
 		embedder = rag.NewOpenAICompatibleEmbedder(
 			embURL,
-			os.Getenv("KIRASTREAM_EMBEDDING_KEY"),
+			embKey,
+			os.Getenv("KIRASTREAM_EMBEDDING_MODEL"),
+		)
+	} else if dashscopeKey != "" {
+		embedder = rag.NewOpenAICompatibleEmbedder(
+			dashscopeEndpoint,
+			dashscopeKey,
 			os.Getenv("KIRASTREAM_EMBEDDING_MODEL"),
 		)
 	}
-	aiSvc := service.NewAiService(rag.NewHybridIndex(embedder))
+	hybridIndex := rag.NewHybridIndex(embedder)
+	var bailianRec *rag.BailianRecommender
+	if dashscopeKey != "" {
+		bailianRec = rag.NewBailianRecommender(
+			dashscopeEndpoint,
+			dashscopeKey,
+			os.Getenv("KIRASTREAM_LLM_MODEL"),
+			hybridIndex,
+			catalogSvc,
+			nil,
+		)
+		log.Printf("[kirastream-api] Alibaba Cloud Bailian AI Recommender enabled (model=%s)", bailianRec.ModelName())
+	}
+	aiSvc := service.NewAiService(hybridIndex, bailianRec)
 	aiHandler := transport.NewAiHandler(aiSvc, adminToken)
 
 	watchPartyHub := transport.NewWatchPartyHub()
@@ -237,6 +274,9 @@ func main() {
 	log.Printf("[kirastream-api] shutting down gracefully...")
 	danmakuHub.Close()
 	watchPartyHub.Close()
+	if redisDanmakuStore != nil {
+		redisDanmakuStore.Close()
+	}
 	if dataDir != "" && memDanmakuStore != nil && memSyncStore != nil {
 		_ = memDanmakuStore.SaveToFile(filepath.Join(dataDir, "danmakus.json"))
 		_ = memSyncStore.SaveToFile(filepath.Join(dataDir, "sync.json"))

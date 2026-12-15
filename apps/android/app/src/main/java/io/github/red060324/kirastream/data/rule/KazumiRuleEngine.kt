@@ -30,6 +30,7 @@ data class RuleDiagnosticEntry(
 
 class KazumiRuleEngine(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .cookieJar(WebViewCookieJar())
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .followRedirects(true)

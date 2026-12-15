@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -14,9 +15,10 @@ import (
 )
 
 const (
-	DefaultBangumiBaseURL   = "https://api.bgm.tv"
-	DefaultBangumiUserAgent = "red060324/kirastream/0.1.0 (https://github.com/red060324/kirastream)"
-	defaultHTTPTimeout      = 10 * time.Second
+	DefaultBangumiBaseURL    = "https://api.bgm.tv"
+	DefaultBangumiImageProxy = "https://proxy.redverse.top/img"
+	DefaultBangumiUserAgent  = "red060324/kirastream/1.4.0 (https://github.com/red060324/kirastream)"
+	defaultHTTPTimeout       = 10 * time.Second
 )
 
 // BangumiClient fetches public anime metadata from api.bgm.tv with compliant UA headers.
@@ -84,6 +86,10 @@ type bgmSubjectDetail struct {
 		Name  string `json:"name"`
 		Count int    `json:"count"`
 	} `json:"tags"`
+	Infobox []struct {
+		Key   string          `json:"key"`
+		Value json.RawMessage `json:"value"`
+	} `json:"infobox"`
 }
 
 type bgmEpisodesResponse struct {
@@ -173,6 +179,8 @@ func (c *BangumiClient) FetchAnimeDetail(ctx context.Context, bgmID int64) (*dom
 		total = subj.Rating.Total
 	}
 
+	aliases := extractInfoboxAliases(subj.Infobox, subj.NameCn, subj.Name)
+
 	return &domain.AnimeDetail{
 		Anime: domain.AnimeSummary{
 			BgmID:       subj.ID,
@@ -183,6 +191,7 @@ func (c *BangumiClient) FetchAnimeDetail(ctx context.Context, bgmID int64) (*dom
 			Rating:      score,
 			RatingCount: total,
 		},
+		Aliases:  aliases,
 		Summary:  strings.TrimSpace(subj.Summary),
 		Tags:     tags,
 		Episodes: episodes,
@@ -190,6 +199,40 @@ func (c *BangumiClient) FetchAnimeDetail(ctx context.Context, bgmID int64) (*dom
 			{Site: "Bangumi", URL: fmt.Sprintf("https://bgm.tv/subject/%d", subj.ID)},
 		},
 	}, nil
+}
+
+func extractInfoboxAliases(infobox []struct {
+	Key   string          `json:"key"`
+	Value json.RawMessage `json:"value"`
+}, titleCn, titleOrig string) []string {
+	rawTitles := make([]string, 0, 8)
+	if strings.TrimSpace(titleCn) != "" {
+		rawTitles = append(rawTitles, strings.TrimSpace(titleCn))
+	}
+	if strings.TrimSpace(titleOrig) != "" {
+		rawTitles = append(rawTitles, strings.TrimSpace(titleOrig))
+	}
+	for _, item := range infobox {
+		if item.Key != "别名" && item.Key != "中文名" {
+			continue
+		}
+		var strVal string
+		if err := json.Unmarshal(item.Value, &strVal); err == nil && strings.TrimSpace(strVal) != "" {
+			rawTitles = append(rawTitles, strings.TrimSpace(strVal))
+			continue
+		}
+		var arrVal []struct {
+			V string `json:"v"`
+		}
+		if err := json.Unmarshal(item.Value, &arrVal); err == nil {
+			for _, entry := range arrVal {
+				if v := strings.TrimSpace(entry.V); v != "" {
+					rawTitles = append(rawTitles, v)
+				}
+			}
+		}
+	}
+	return DeriveRuleSearchAliases(rawTitles...)
 }
 
 func (c *BangumiClient) SearchAnimes(ctx context.Context, keyword string, limit int) ([]domain.AnimeSummary, error) {
@@ -280,18 +323,31 @@ func pickCoverURL(img *bgmImages) string {
 	return NormalizeCoverURL(raw)
 }
 
-// NormalizeCoverURL upgrades http:// covers to https:// and proxies lain.bgm.tv
-// covers through wsrv.nl so Mainland China clients never encounter broken images.
+// NormalizeCoverURL upgrades http:// covers to https:// and rewrites lain.bgm.tv
+// covers through our dedicated Cloudflare Worker /img accelerator (proxy.redverse.top/img)
+// so Mainland China clients load posters instantaneously without broken images.
 func NormalizeCoverURL(raw string) string {
 	u := strings.TrimSpace(raw)
 	if u == "" {
 		return ""
 	}
-	if strings.HasPrefix(u, "http://") {
+	if strings.HasPrefix(u, "//") {
+		u = "https:" + u
+	} else if strings.HasPrefix(u, "http://") {
 		u = "https://" + strings.TrimPrefix(u, "http://")
 	}
-	if strings.Contains(u, "lain.bgm.tv/") {
-		return "https://wsrv.nl/?url=" + url.QueryEscape(u)
+	if strings.HasPrefix(u, "https://wsrv.nl/?url=") {
+		if decoded, err := url.QueryUnescape(strings.TrimPrefix(u, "https://wsrv.nl/?url=")); err == nil && decoded != "" {
+			u = decoded
+		}
+	}
+	const bgmImgPrefix = "https://lain.bgm.tv/"
+	if strings.HasPrefix(u, bgmImgPrefix) {
+		proxyBase := strings.TrimRight(strings.TrimSpace(os.Getenv("KIRASTREAM_IMAGE_PROXY_URL")), "/")
+		if proxyBase == "" {
+			proxyBase = DefaultBangumiImageProxy
+		}
+		return proxyBase + "/" + strings.TrimPrefix(u, bgmImgPrefix)
 	}
 	return u
 }

@@ -40,7 +40,7 @@ class CalendarViewModelTest {
     fun refresh_transitionsFromErrorToSuccessOnRetry() = runTest {
         var shouldFail = true
         val repo = object : CatalogRepository {
-            override suspend fun getCalendar(): CatalogResult<List<CalendarDay>> {
+            override suspend fun getCalendar(forceRefresh: Boolean): CatalogResult<List<CalendarDay>> {
                 if (shouldFail) {
                     return CatalogResult.Failure(CatalogError.NetworkUnavailable("offline"))
                 }
@@ -55,7 +55,7 @@ class CalendarViewModelTest {
                 )
             }
 
-            override suspend fun getAnimeDetail(bgmId: Long): CatalogResult<AnimeDetail> =
+            override suspend fun getAnimeDetail(bgmId: Long, forceRefresh: Boolean): CatalogResult<AnimeDetail> =
                 CatalogResult.Failure(CatalogError.NotFound())
 
             override suspend fun searchAnimes(query: String, limit: Int): CatalogResult<List<AnimeSummary>> =

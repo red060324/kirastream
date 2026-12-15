@@ -108,7 +108,19 @@ func CosineSimilarity(a, b []float32) float64 {
 	return dot
 }
 
-// OpenAICompatibleEmbedder connects to any /v1/embeddings API (OpenAI, DeepSeek, SiliconFlow, Ollama bge-m3).
+// BatchEmbedder optionally batches multiple strings in a single API round-trip (e.g. DashScope text-embedding-v3).
+type BatchEmbedder interface {
+	Embedder
+	EmbedBatch(ctx context.Context, texts []string) ([][]float32, error)
+}
+
+const (
+	DefaultDashScopeBaseURL        = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+	DefaultDashScopeEmbeddingModel = "text-embedding-v3"
+	DefaultDashScopeChatModel      = "qwen-plus"
+)
+
+// OpenAICompatibleEmbedder connects to any /v1/embeddings API (Alibaba Cloud Bailian DashScope, OpenAI, DeepSeek, SiliconFlow).
 type OpenAICompatibleEmbedder struct {
 	endpoint   string
 	apiKey     string
@@ -117,55 +129,104 @@ type OpenAICompatibleEmbedder struct {
 }
 
 func NewOpenAICompatibleEmbedder(endpoint, apiKey, model string) *OpenAICompatibleEmbedder {
-	if model == "" {
-		model = "bge-m3"
+	if strings.TrimSpace(endpoint) == "" {
+		endpoint = DefaultDashScopeBaseURL
+	}
+	if strings.TrimSpace(model) == "" {
+		model = DefaultDashScopeEmbeddingModel
 	}
 	return &OpenAICompatibleEmbedder{
-		endpoint:   strings.TrimRight(endpoint, "/"),
-		apiKey:     apiKey,
-		model:      model,
-		httpClient: &http.Client{Timeout: 12 * time.Second},
+		endpoint:   strings.TrimRight(strings.TrimSpace(endpoint), "/"),
+		apiKey:     strings.TrimSpace(apiKey),
+		model:      strings.TrimSpace(model),
+		httpClient: &http.Client{Timeout: 15 * time.Second},
 	}
 }
 
-func (e *OpenAICompatibleEmbedder) Mode() string      { return "openai-compatible" }
+func (e *OpenAICompatibleEmbedder) Mode() string      { return "bailian-rag" }
 func (e *OpenAICompatibleEmbedder) ModelName() string { return e.model }
 
+func (e *OpenAICompatibleEmbedder) embeddingsURL() string {
+	if strings.HasSuffix(e.endpoint, "/embeddings") {
+		return e.endpoint
+	}
+	if strings.HasSuffix(e.endpoint, "/v1") {
+		return e.endpoint + "/embeddings"
+	}
+	return e.endpoint + "/v1/embeddings"
+}
+
 func (e *OpenAICompatibleEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
-	payload, _ := json.Marshal(map[string]any{
-		"model": e.model,
-		"input": text,
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.endpoint+"/v1/embeddings", bytes.NewReader(payload))
+	vecs, err := e.EmbedBatch(ctx, []string{text})
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if e.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+e.apiKey)
-	}
+	return vecs[0], nil
+}
 
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		return nil, err
+func (e *OpenAICompatibleEmbedder) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
+	if len(texts) == 0 {
+		return nil, nil
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("embedding upstream returned status %d", resp.StatusCode)
-	}
+	const maxChunk = 10 // DashScope text-embedding-v3 accepts up to 10 strings per batch call.
+	results := make([][]float32, 0, len(texts))
+	for start := 0; start < len(texts); start += maxChunk {
+		end := start + maxChunk
+		if end > len(texts) {
+			end = len(texts)
+		}
+		chunk := texts[start:end]
+		bodyMap := map[string]any{
+			"model": e.model,
+			"input": chunk,
+		}
+		if strings.HasPrefix(e.model, "text-embedding-v3") || strings.HasPrefix(e.model, "text-embedding-v4") {
+			bodyMap["dimensions"] = localEmbeddingDim
+		}
+		payload, _ := json.Marshal(bodyMap)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.embeddingsURL(), bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if e.apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+e.apiKey)
+		}
 
-	var out struct {
-		Data []struct {
-			Embedding []float32 `json:"embedding"`
-		} `json:"data"`
+		resp, err := e.httpClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		var out struct {
+			Data []struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			} `json:"data"`
+		}
+		statusCode := resp.StatusCode
+		decodeErr := json.NewDecoder(resp.Body).Decode(&out)
+		_ = resp.Body.Close()
+
+		if statusCode < 200 || statusCode >= 300 {
+			return nil, fmt.Errorf("embedding upstream returned status %d", statusCode)
+		}
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if len(out.Data) != len(chunk) {
+			return nil, fmt.Errorf("expected %d embeddings, got %d", len(chunk), len(out.Data))
+		}
+		chunkVecs := make([][]float32, len(chunk))
+		for i, d := range out.Data {
+			idx := d.Index
+			if idx < 0 || idx >= len(chunk) {
+				idx = i
+			}
+			vec := d.Embedding
+			normalizeL2(vec)
+			chunkVecs[idx] = vec
+		}
+		results = append(results, chunkVecs...)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, err
-	}
-	if len(out.Data) == 0 {
-		return nil, fmt.Errorf("empty embedding vector returned")
-	}
-	vec := out.Data[0].Embedding
-	normalizeL2(vec)
-	return vec, nil
+	return results, nil
 }

@@ -40,20 +40,44 @@ func NewHybridIndex(embedder Embedder) *HybridIndex {
 		embedder = NewLocalHashedEmbedder()
 	}
 	idx := &HybridIndex{embedder: embedder}
-	_ = idx.Reindex(context.Background(), DefaultSeedCorpus())
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	if err := idx.Reindex(ctx, DefaultSeedCorpus()); err != nil {
+		// Graceful fallback to local embedder if remote embedding API is temporarily unreachable at boot.
+		idx.embedder = NewLocalHashedEmbedder()
+		_ = idx.Reindex(context.Background(), DefaultSeedCorpus())
+	}
 	return idx
 }
 
+func docEmbedText(doc IndexedAnime) string {
+	return fmt.Sprintf("%s %s %s %s", doc.Anime.TitleCn, doc.Anime.Title, strings.Join(doc.Tags, " "), doc.Summary)
+}
+
 func (idx *HybridIndex) Reindex(ctx context.Context, corpus []IndexedAnime) error {
-	built := make([]IndexedAnime, 0, len(corpus))
-	for _, doc := range corpus {
-		text := fmt.Sprintf("%s %s %s %s", doc.Anime.TitleCn, doc.Anime.Title, strings.Join(doc.Tags, " "), doc.Summary)
-		vec, err := idx.embedder.Embed(ctx, text)
+	built := make([]IndexedAnime, len(corpus))
+	copy(built, corpus)
+
+	if batchEmb, ok := idx.embedder.(BatchEmbedder); ok && len(built) > 0 {
+		texts := make([]string, len(built))
+		for i, doc := range built {
+			texts[i] = docEmbedText(doc)
+		}
+		vecs, err := batchEmb.EmbedBatch(ctx, texts)
 		if err != nil {
 			return err
 		}
-		doc.Vector = vec
-		built = append(built, doc)
+		for i := range built {
+			built[i].Vector = vecs[i]
+		}
+	} else {
+		for i, doc := range built {
+			vec, err := idx.embedder.Embed(ctx, docEmbedText(doc))
+			if err != nil {
+				return err
+			}
+			built[i].Vector = vec
+		}
 	}
 
 	idx.mu.Lock()
@@ -61,6 +85,65 @@ func (idx *HybridIndex) Reindex(ctx context.Context, corpus []IndexedAnime) erro
 	idx.lastReindexed = time.Now().UTC()
 	idx.mu.Unlock()
 	return nil
+}
+
+// FindByTitle looks up an indexed anime by normalized Chinese or original title.
+func (idx *HybridIndex) FindByTitle(title string) (IndexedAnime, bool) {
+	norm := normalizeLookupTitle(title)
+	if norm == "" {
+		return IndexedAnime{}, false
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	for _, d := range idx.docs {
+		if normalizeLookupTitle(d.Anime.TitleCn) == norm || normalizeLookupTitle(d.Anime.Title) == norm {
+			return d, true
+		}
+	}
+	for _, d := range idx.docs {
+		cn := normalizeLookupTitle(d.Anime.TitleCn)
+		if cn != "" && (strings.Contains(cn, norm) || strings.Contains(norm, cn)) {
+			return d, true
+		}
+	}
+	return IndexedAnime{}, false
+}
+
+// Upsert dynamically enriches the in-memory vector index with newly discovered Bangumi anime.
+func (idx *HybridIndex) Upsert(ctx context.Context, doc IndexedAnime) {
+	if doc.Anime.BgmID <= 0 {
+		return
+	}
+	idx.mu.RLock()
+	for _, existing := range idx.docs {
+		if existing.Anime.BgmID == doc.Anime.BgmID {
+			idx.mu.RUnlock()
+			return
+		}
+	}
+	emb := idx.embedder
+	idx.mu.RUnlock()
+
+	vec, err := emb.Embed(ctx, docEmbedText(doc))
+	if err != nil {
+		return
+	}
+	doc.Vector = vec
+
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	for _, existing := range idx.docs {
+		if existing.Anime.BgmID == doc.Anime.BgmID {
+			return
+		}
+	}
+	idx.docs = append(idx.docs, doc)
+}
+
+func normalizeLookupTitle(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	replacer := strings.NewReplacer(" ", "", "！", "", "!", "", "：", "", ":", "", "·", "", "、", "", "《", "", "》", "", "-", "")
+	return replacer.Replace(s)
 }
 
 func (idx *HybridIndex) Status() (mode, model string, count int, lastReindexed time.Time) {
@@ -188,48 +271,7 @@ func lexicalTagScore(qLower string, doc IndexedAnime) (float64, []string) {
 	return score, reasons
 }
 
-// DefaultSeedCorpus provides curated high-rating Bangumi classics so AI search works out-of-the-box.
+// DefaultSeedCorpus provides a rich multi-genre curated Chinese anime index with accelerated covers.
 func DefaultSeedCorpus() []IndexedAnime {
-	return []IndexedAnime{
-		{
-			Anime:   domain.AnimeSummary{BgmID: 400602, Title: "Sousou no Frieren", TitleCn: "葬送的芙莉莲", CoverURL: "https://lain.bgm.tv/pic/cover/l/13/c5/400602_ZI8Y9.jpg", Rating: 8.6, RatingCount: 42000},
-			Tags:    []string{"奇幻", "治愈", "公路", "旅行", "冒险", "精灵", "慢热", "感人"},
-			Summary: "打倒魔王的勇者一行人之后的故事。长寿精灵魔法使芙莉莲踏上了解人类情感与回忆的慢热治愈公路冒险旅程。",
-		},
-		{
-			Anime:   domain.AnimeSummary{BgmID: 328609, Title: "Bocchi the Rock!", TitleCn: "孤独摇滚！", CoverURL: "https://lain.bgm.tv/pic/cover/l/e2/e7/328609_2E222.jpg", Rating: 8.4, RatingCount: 51000},
-			Tags:    []string{"音乐", "乐队", "搞笑", "日常", "社恐", "轻音", "校园", "治愈"},
-			Summary: "极度社恐的吉他少女后藤一里加入结束乐队，在Livehouse演奏与搞笑日常中逐渐成长的青春摇滚喜剧。",
-		},
-		{
-			Anime:   domain.AnimeSummary{BgmID: 10380, Title: "Steins;Gate", TitleCn: "命运石之门", CoverURL: "https://lain.bgm.tv/pic/cover/l/a9/79/10380_YwP4R.jpg", Rating: 8.8, RatingCount: 68000},
-			Tags:    []string{"科幻", "悬疑", "时间", "轮回", "烧脑", "智斗", "反转", "神作"},
-			Summary: "中二大学生冈部伦太郎偶然发明了能向过去发送邮件的装置，卷入跨越世界线的时间轮回与硬核悬疑反转。",
-		},
-		{
-			Anime:   domain.AnimeSummary{BgmID: 285666, Title: "Cyberpunk: Edgerunners", TitleCn: "赛博朋克：边缘行者", CoverURL: "https://lain.bgm.tv/pic/cover/l/03/51/285666_0b323.jpg", Rating: 8.3, RatingCount: 39000},
-			Tags:    []string{"科幻", "赛博朋克", "动作", "战斗", "热血", "经费", "作画"},
-			Summary: "夜之城街头少年大卫义体改装成为雇佣兵边缘行者，在霓虹与暴力交织的赛博都市上演极致视觉动作悲歌。",
-		},
-		{
-			Anime:   domain.AnimeSummary{BgmID: 253, Title: "Cowboy Bebop", TitleCn: "星际牛仔", CoverURL: "https://lain.bgm.tv/pic/cover/l/c2/4c/253_t3XWb.jpg", Rating: 9.1, RatingCount: 31000},
-			Tags:    []string{"科幻", "爵士", "音乐", "公路", "动作", "经典", "太空"},
-			Summary: "赏金猎人斯派克驾驶飞船穿梭太阳系，在慵懒爵士乐与硬派打斗中交织浪漫与孤独的太空公路经典。",
-		},
-		{
-			Anime:   domain.AnimeSummary{BgmID: 364450, Title: "Lycoris Recoil", TitleCn: "莉可丽丝", CoverURL: "https://lain.bgm.tv/pic/cover/l/65/19/364450_xx258.jpg", Rating: 7.4, RatingCount: 35000},
-			Tags:    []string{"动作", "日常", "搞笑", "战斗", "枪战", "轻百合"},
-			Summary: "表面是温馨咖啡厅、实则维护东京治安的少女特工搭档，结合轻松日常互动与流畅枪战动作。",
-		},
-		{
-			Anime:   domain.AnimeSummary{BgmID: 248175, Title: "Kaguya-sama: Love is War", TitleCn: "辉夜大小姐想让我告白", CoverURL: "https://lain.bgm.tv/pic/cover/l/2a/f7/248175_22211.jpg", Rating: 8.0, RatingCount: 44000},
-			Tags:    []string{"恋爱", "搞笑", "校园", "智斗", "青春", "甜"},
-			Summary: "天才学生会会长与副会长彼此暗恋却死要面子，围绕如何让对方先告白展开爆笑高能头脑恋爱战。",
-		},
-		{
-			Anime:   domain.AnimeSummary{BgmID: 389772, Title: "Dungeon Meshi", TitleCn: "迷宫饭", CoverURL: "https://lain.bgm.tv/pic/cover/l/1a/4b/389772_88332.jpg", Rating: 8.2, RatingCount: 28000},
-			Tags:    []string{"奇幻", "冒险", "美食", "搞笑", "轻松", "不刀", "日常"},
-			Summary: "深入地下城营救妹妹的冒险小队决定就地取材烹饪魔物料理，轻松搞笑又设定严谨的奇幻美食冒险。",
-		},
-	}
+	return defaultCuratedCorpus()
 }

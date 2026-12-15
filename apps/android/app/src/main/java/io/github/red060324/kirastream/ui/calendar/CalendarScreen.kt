@@ -14,27 +14,30 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -45,18 +48,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import io.github.red060324.kirastream.data.local.LocalWatchRecord
 import io.github.red060324.kirastream.domain.model.AnimeSummary
-import io.github.red060324.kirastream.domain.model.CatalogFormatters
-import io.github.red060324.kirastream.ui.theme.KiraAmber
-import io.github.red060324.kirastream.ui.theme.KiraSurface
-import io.github.red060324.kirastream.ui.theme.KiraTextMuted
+import io.github.red060324.kirastream.ui.designsystem.KiraAnimeGridCard
+import io.github.red060324.kirastream.ui.designsystem.KiraStateView
+import java.time.LocalDate
 
 private val WEEKDAY_LABELS = listOf(
     1 to "周一",
@@ -85,6 +87,7 @@ fun extractRoomCodeFromInput(raw: String): String {
 fun CalendarScreen(
     viewModel: CalendarViewModel,
     installedRulesCount: Int,
+    recentHistory: List<LocalWatchRecord> = emptyList(),
     onOpenOnboarding: () -> Unit,
     onJoinWatchParty: (String) -> Unit,
     joinRoomError: String? = null,
@@ -93,6 +96,7 @@ fun CalendarScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val todayWeekday = remember { LocalDate.now().dayOfWeek.value }
     var showJoinDialog by remember { mutableStateOf(false) }
     var roomInput by remember { mutableStateOf("") }
 
@@ -103,9 +107,9 @@ fun CalendarScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "输入好友分享的 6 位房间号，或直接粘贴整段邀请链接/文案：",
+                        text = "输入好友分享的 6 位房间号，或直接粘贴整段邀请链接：",
                         style = MaterialTheme.typography.bodySmall,
-                        color = KiraTextMuted,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     OutlinedTextField(
                         value = roomInput,
@@ -132,9 +136,7 @@ fun CalendarScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showJoinDialog = false }) {
-                    Text("取消")
-                }
+                TextButton(onClick = { showJoinDialog = false }) { Text("取消") }
             },
         )
     }
@@ -145,31 +147,31 @@ fun CalendarScreen(
             title = { Text("无法加入房间") },
             text = { Text(joinRoomError) },
             confirmButton = {
-                TextButton(onClick = onDismissJoinRoomError) {
-                    Text("知道了")
-                }
+                TextButton(onClick = onDismissJoinRoomError) { Text("知道了") }
             },
         )
     }
 
-    Column(modifier = modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+    Column(modifier = modifier.fillMaxSize()) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "每日新番放送",
+                text = "新番放送",
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold,
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(
+                FilledTonalButton(
                     onClick = { showJoinDialog = true },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                 ) {
                     Icon(Icons.Default.Groups, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.size(4.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Text("一起看", style = MaterialTheme.typography.labelMedium)
                 }
                 IconButton(onClick = { viewModel.refresh() }) {
@@ -178,44 +180,16 @@ fun CalendarScreen(
             }
         }
 
-        if (installedRulesCount == 0) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = KiraSurface),
-                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "尚未配置播放规则",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = "导入你的规则仓库或本地 JSON 规则后即可在详情页多线路选集播放",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = KiraTextMuted,
-                        )
-                    }
-                    Button(onClick = onOpenOnboarding) {
-                        Text("去配置")
-                    }
-                }
-            }
-        }
-
         LazyRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            contentPadding = PaddingValues(vertical = 8.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
         ) {
             items(WEEKDAY_LABELS) { (dayId, label) ->
+                val text = if (dayId == todayWeekday) "$label · 今日" else label
                 FilterChip(
                     selected = state.selectedWeekday == dayId,
                     onClick = { viewModel.selectWeekday(dayId) },
-                    label = { Text(label) },
+                    label = { Text(text) },
                 )
             }
         }
@@ -228,27 +202,154 @@ fun CalendarScreen(
             }
             state.errorMessage != null -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = state.errorMessage ?: "加载失败",
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Button(onClick = { viewModel.refresh() }) {
-                            Text("重试")
-                        }
-                    }
+                    KiraStateView(
+                        icon = Icons.Rounded.CloudOff,
+                        title = "放送表加载失败",
+                        subtitle = state.errorMessage ?: "请检查网络连接后重试",
+                        actionLabel = "重新加载",
+                        onAction = { viewModel.refresh() },
+                    )
                 }
             }
             else -> {
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(2),
-                    contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    columns = GridCells.Fixed(3),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
+                    if (installedRulesCount == 0) {
+                        item(span = { GridItemSpan(3) }) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "尚未配置番剧来源规则",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        )
+                                        Text(
+                                            text = "一键安装推荐规则后即可在详情页多源选集观看",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Button(onClick = onOpenOnboarding) {
+                                        Text("去安装")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (recentHistory.isNotEmpty()) {
+                        item(span = { GridItemSpan(3) }) {
+                            ContinueWatchingStrip(
+                                items = recentHistory.take(8),
+                                onItemClick = { onAnimeClick(it.bgmId) },
+                            )
+                        }
+                    }
+
                     items(state.activeItems, key = { it.bgmId }) { anime ->
-                        AnimePosterCard(anime = anime, onClick = { onAnimeClick(anime.bgmId) })
+                        KiraAnimeGridCard(
+                            title = anime.displayTitle,
+                            subtitle = anime.airDate,
+                            coverUrl = anime.coverUrl,
+                            rating = anime.rating,
+                            onClick = { onAnimeClick(anime.bgmId) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ContinueWatchingStrip(
+    items: List<LocalWatchRecord>,
+    onItemClick: (LocalWatchRecord) -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
+        Text(
+            text = "继续观看",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(bottom = 8.dp),
+        )
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(items, key = { it.bgmId }) { rec ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .width(220.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { onItemClick(rec) },
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(44.dp)
+                                    .aspectRatio(0.75f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                            ) {
+                                if (rec.coverUrl.isNotBlank()) {
+                                    AsyncImage(
+                                        model = rec.coverUrl,
+                                        contentDescription = rec.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = rec.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = rec.episodeTitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = "继续观看",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        if (rec.durationMs > 0L) {
+                            LinearProgressIndicator(
+                                progress = { rec.progressFraction },
+                                modifier = Modifier.fillMaxWidth().height(3.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -262,68 +363,12 @@ fun AnimePosterCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Card(
-        modifier = modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = KiraSurface),
-    ) {
-        Column {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(0.75f)
-                    .background(Color(0xFF1A2030)),
-            ) {
-                if (anime.coverUrl.isNotBlank()) {
-                    AsyncImage(
-                        model = anime.coverUrl,
-                        contentDescription = anime.displayTitle,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(8.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0xCC090B10))
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Star,
-                        contentDescription = null,
-                        tint = KiraAmber,
-                        modifier = Modifier.size(12.dp),
-                    )
-                    Text(
-                        text = CatalogFormatters.formatRating(anime.rating),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = KiraAmber,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-            Column(modifier = Modifier.padding(10.dp)) {
-                Text(
-                    text = anime.displayTitle,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = anime.title,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = KiraTextMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
+    KiraAnimeGridCard(
+        title = anime.displayTitle,
+        subtitle = anime.title,
+        coverUrl = anime.coverUrl,
+        rating = anime.rating,
+        onClick = onClick,
+        modifier = modifier,
+    )
 }

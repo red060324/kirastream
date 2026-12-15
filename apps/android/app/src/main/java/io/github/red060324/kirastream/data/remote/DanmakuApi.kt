@@ -19,6 +19,12 @@ interface DanmakuApi {
         @Query("bucket") bucket: Int,
     ): DanmakuBucketResponseDto
 
+    @GET("api/v1/danmaku/{episodeId}")
+    suspend fun getAllEpisodeDanmakus(
+        @Path("episodeId") episodeId: Long,
+        @Query("all") all: Boolean = true,
+    ): DanmakuBucketResponseDto
+
     @POST("api/v1/danmaku/{episodeId}")
     suspend fun sendDanmaku(
         @Path("episodeId") episodeId: Long,

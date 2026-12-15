@@ -1,5 +1,6 @@
 package io.github.red060324.kirastream.data.repository
 
+import io.github.red060324.kirastream.data.local.CoverUrlNormalizer
 import io.github.red060324.kirastream.data.remote.AiApi
 import io.github.red060324.kirastream.data.remote.AiRecommendRequestDto
 import io.github.red060324.kirastream.data.remote.toDomain
@@ -21,8 +22,9 @@ class AiRepositoryImpl(
             val resp = api.recommend(AiRecommendRequestDto(query = trimmed, topK = topK))
             CatalogResult.Success(
                 resp.items.map {
+                    val domainAnime = it.anime.toDomain()
                     AiRecommendHit(
-                        anime = it.anime.toDomain(),
+                        anime = domainAnime.copy(coverUrl = CoverUrlNormalizer.normalize(domainAnime.coverUrl)),
                         tags = it.tags,
                         summary = it.summary,
                         score = it.score,

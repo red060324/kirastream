@@ -24,6 +24,10 @@ type DanmakuStore interface {
 	TotalCount() int
 }
 
+type episodeLister interface {
+	ListEpisode(episodeID int64) []domain.DanmakuItem
+}
+
 // DanmakuBroadcaster publishes newly accepted danmakus to real-time episode rooms.
 type DanmakuBroadcaster interface {
 	BroadcastDanmaku(item domain.DanmakuItem)
@@ -182,6 +186,20 @@ func (s *DanmakuService) ListBucket(episodeID int64, bucket int) ([]domain.Danma
 		return nil, fmt.Errorf("%w: invalid episodeId or bucket", domain.ErrInvalidParam)
 	}
 	return s.store.ListByBucket(episodeID, bucket), nil
+}
+
+func (s *DanmakuService) ListEpisode(episodeID int64) ([]domain.DanmakuItem, error) {
+	if episodeID <= 0 {
+		return nil, fmt.Errorf("%w: invalid episodeId", domain.ErrInvalidParam)
+	}
+	if el, ok := s.store.(episodeLister); ok {
+		return el.ListEpisode(episodeID), nil
+	}
+	out := make([]domain.DanmakuItem, 0, 128)
+	for b := 0; b < 16; b++ {
+		out = append(out, s.store.ListByBucket(episodeID, b)...)
+	}
+	return out, nil
 }
 
 func (s *DanmakuService) GetHeatmap(episodeID int64, durationSec int) (domain.DanmakuHeatmap, error) {

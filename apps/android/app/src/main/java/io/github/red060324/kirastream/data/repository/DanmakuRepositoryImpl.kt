@@ -19,6 +19,9 @@ class DanmakuRepositoryImpl(
     override suspend fun getBucket(episodeId: Long, bucket: Int): CatalogResult<List<DanmakuItem>> =
         runSafe { api.getBucket(episodeId, bucket).items.map { it.toDomain() } }
 
+    override suspend fun getAllEpisodeDanmakus(episodeId: Long): CatalogResult<List<DanmakuItem>> =
+        runSafe { api.getAllEpisodeDanmakus(episodeId, true).items.map { it.toDomain() } }
+
     override suspend fun getHeatmap(episodeId: Long, durationSec: Int): CatalogResult<DanmakuHeatmap> =
         runSafe { api.getHeatmap(episodeId, durationSec).toDomain() }
 

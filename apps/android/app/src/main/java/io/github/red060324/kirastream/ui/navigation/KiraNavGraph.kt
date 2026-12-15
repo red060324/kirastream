@@ -1,12 +1,15 @@
 package io.github.red060324.kirastream.ui.navigation
 
-import android.net.Uri
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CalendarMonth
-import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.CalendarMonth
+import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -20,33 +23,42 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import io.github.red060324.kirastream.data.local.CatalogTtlCache
 import io.github.red060324.kirastream.data.local.DeviceSettingsStore
+import io.github.red060324.kirastream.data.local.LocalLibraryStore
 import io.github.red060324.kirastream.data.remote.WatchPartyClient
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
+import io.github.red060324.kirastream.data.update.AppUpdater
 import io.github.red060324.kirastream.domain.repository.AiRepository
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
 import io.github.red060324.kirastream.domain.repository.DanmakuRepository
 import io.github.red060324.kirastream.domain.repository.SyncRepository
 import io.github.red060324.kirastream.ui.calendar.CalendarScreen
 import io.github.red060324.kirastream.ui.calendar.CalendarViewModel
+import io.github.red060324.kirastream.ui.designsystem.KiraOtaUpdateDialog
 import io.github.red060324.kirastream.ui.detail.DetailScreen
 import io.github.red060324.kirastream.ui.detail.DetailViewModel
+import io.github.red060324.kirastream.ui.favorites.FavoritesScreen
 import io.github.red060324.kirastream.ui.history.HistoryScreen
 import io.github.red060324.kirastream.ui.onboarding.RuleOnboardingScreen
 import io.github.red060324.kirastream.ui.player.PlayerScreen
 import io.github.red060324.kirastream.ui.rules.RuleManagerScreen
 import io.github.red060324.kirastream.ui.search.SearchScreen
 import io.github.red060324.kirastream.ui.search.SearchViewModel
+import io.github.red060324.kirastream.ui.settings.SettingsDetailSubScreen
 import io.github.red060324.kirastream.ui.settings.SettingsScreen
+import io.github.red060324.kirastream.ui.settings.SettingsSubRoute
 import kotlinx.coroutines.launch
 
 @Composable
@@ -58,7 +70,10 @@ fun KiraNavGraph(
     aiRepository: AiRepository,
     settingsStore: DeviceSettingsStore,
     ruleStore: KazumiRuleStore,
+    libraryStore: LocalLibraryStore,
+    catalogTtlCache: CatalogTtlCache,
     ruleEngine: KazumiRuleEngine,
+    appUpdater: AppUpdater,
     pendingWatchRoomCode: String? = null,
     onConsumeWatchRoomCode: () -> Unit = {},
     onApiBaseUrlChanged: () -> Unit,
@@ -68,8 +83,13 @@ fun KiraNavGraph(
     val currentRoute = backStackEntry?.destination?.route
     val installedRules by ruleStore.rulesFlow.collectAsStateWithLifecycle()
     val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
+    val historyRecords by libraryStore.historyFlow.collectAsStateWithLifecycle()
+    val updateState by appUpdater.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
     var joinRoomError by remember { mutableStateOf<String?>(null) }
+    var pendingAiSearchPrompt by remember { mutableStateOf<String?>(null) }
 
     val startDestination = remember {
         if (!settingsStore.isOnboardingCompleted() && ruleStore.getRules().isEmpty()) {
@@ -79,14 +99,47 @@ fun KiraNavGraph(
         }
     }
 
+    // Silent OTA update check on startup so users get a 1-tap upgrade prompt whenever a new release ships
+    LaunchedEffect(apiBaseUrl) {
+        appUpdater.checkForUpdates(apiBaseUrl, silentIfUpToDate = true)
+    }
+
+    KiraOtaUpdateDialog(
+        state = updateState,
+        onDownloadAndInstall = { ver, apkUrl ->
+            scope.launch {
+                appUpdater.downloadAndInstall(
+                    context = context,
+                    latestVersion = ver,
+                    rawApkUrl = apkUrl,
+                    useMirror = settings.ruleRepoMirrorEnabled,
+                )
+            }
+        },
+        onInstallReadyFile = { file ->
+            appUpdater.triggerInstallApk(context, file)
+        },
+        onDismiss = { appUpdater.dismiss() },
+    )
+
     val showBottomBar = currentRoute == "calendar" ||
         currentRoute == "search" ||
-        currentRoute == "history" ||
+        currentRoute == "favorites" ||
         currentRoute == "settings"
 
     val launchPlayback: (PlaybackLaunchPayload) -> Unit = { payload ->
         val sessionId = PlaybackSessionStore.put(payload)
         navController.navigate("player/$sessionId")
+    }
+
+    fun selectTopLevelTab(route: String) {
+        navController.navigate(route) {
+            popUpTo(navController.graph.findStartDestination().id) {
+                saveState = true
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
     }
 
     fun joinWatchPartyByCode(rawCode: String) {
@@ -112,7 +165,6 @@ fun KiraNavGraph(
         }
     }
 
-    // Auto-join Watch Party room when launched from kirastream://watch?room=XXXXXX deep link
     LaunchedEffect(pendingWatchRoomCode) {
         val code = pendingWatchRoomCode?.trim()?.uppercase()
         if (!code.isNullOrEmpty()) {
@@ -127,37 +179,46 @@ fun KiraNavGraph(
                 NavigationBar {
                     NavigationBarItem(
                         selected = currentRoute == "calendar",
-                        onClick = {
-                            navController.navigate("calendar") {
-                                popUpTo("calendar") { inclusive = true }
-                                launchSingleTop = true
-                            }
+                        onClick = { selectTopLevelTab("calendar") },
+                        icon = {
+                            Icon(
+                                if (currentRoute == "calendar") Icons.Filled.CalendarMonth else Icons.Outlined.CalendarMonth,
+                                contentDescription = "放送",
+                            )
                         },
-                        icon = { Icon(Icons.Default.CalendarMonth, contentDescription = "每日放送") },
-                        label = { Text("每日放送") },
+                        label = { Text("放送") },
                     )
                     NavigationBarItem(
                         selected = currentRoute == "search",
-                        onClick = {
-                            navController.navigate("search") { launchSingleTop = true }
+                        onClick = { selectTopLevelTab("search") },
+                        icon = {
+                            Icon(
+                                if (currentRoute == "search") Icons.Filled.AutoAwesome else Icons.Outlined.AutoAwesome,
+                                contentDescription = "找番",
+                            )
                         },
-                        icon = { Icon(Icons.Default.Search, contentDescription = "搜索") },
-                        label = { Text("搜索") },
+                        label = { Text("找番") },
                     )
                     NavigationBarItem(
-                        selected = currentRoute == "history",
-                        onClick = {
-                            navController.navigate("history") { launchSingleTop = true }
+                        selected = currentRoute == "favorites",
+                        onClick = { selectTopLevelTab("favorites") },
+                        icon = {
+                            Icon(
+                                if (currentRoute == "favorites") Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                                contentDescription = "追番",
+                            )
                         },
-                        icon = { Icon(Icons.Default.History, contentDescription = "历史") },
-                        label = { Text("历史") },
+                        label = { Text("追番") },
                     )
                     NavigationBarItem(
                         selected = currentRoute == "settings",
-                        onClick = {
-                            navController.navigate("settings") { launchSingleTop = true }
+                        onClick = { selectTopLevelTab("settings") },
+                        icon = {
+                            Icon(
+                                if (currentRoute == "settings") Icons.Filled.Person else Icons.Outlined.Person,
+                                contentDescription = "我的",
+                            )
                         },
-                        icon = { Icon(Icons.Default.Person, contentDescription = "我的") },
                         label = { Text("我的") },
                     )
                 }
@@ -194,6 +255,7 @@ fun KiraNavGraph(
                 CalendarScreen(
                     viewModel = vm,
                     installedRulesCount = installedRules.size,
+                    recentHistory = historyRecords,
                     onOpenOnboarding = { navController.navigate("onboarding") { launchSingleTop = true } },
                     onJoinWatchParty = { code -> joinWatchPartyByCode(code) },
                     joinRoomError = joinRoomError,
@@ -207,22 +269,51 @@ fun KiraNavGraph(
                 )
                 SearchScreen(
                     viewModel = vm,
+                    prefillAiPrompt = pendingAiSearchPrompt,
+                    onConsumePrefillPrompt = { pendingAiSearchPrompt = null },
                     onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
+                )
+            }
+            composable("favorites") {
+                FavoritesScreen(
+                    libraryStore = libraryStore,
+                    onOpenAnime = { bgmId -> navController.navigate("detail/$bgmId") },
                 )
             }
             composable("history") {
                 HistoryScreen(
-                    profileId = settings.profileId,
-                    syncRepository = syncRepository,
+                    libraryStore = libraryStore,
                     onOpenAnime = { bgmId -> navController.navigate("detail/$bgmId") },
+                    onBack = { navController.popBackStack() },
                 )
             }
             composable("settings") {
                 SettingsScreen(
                     settingsStore = settingsStore,
                     ruleStore = ruleStore,
+                    libraryStore = libraryStore,
+                    appUpdater = appUpdater,
                     onOpenRuleManager = { navController.navigate("rules") { launchSingleTop = true } },
+                    onOpenHistory = { navController.navigate("history") { launchSingleTop = true } },
+                    onOpenSubSettings = { sub ->
+                        navController.navigate("settings_sub/${sub.routeKey}") { launchSingleTop = true }
+                    },
+                )
+            }
+            composable(
+                route = "settings_sub/{section}",
+                arguments = listOf(navArgument("section") { type = NavType.StringType }),
+            ) { entry ->
+                val key = entry.arguments?.getString("section").orEmpty()
+                val sub = SettingsSubRoute.entries.firstOrNull { it.routeKey == key } ?: SettingsSubRoute.PLAYER
+                SettingsDetailSubScreen(
+                    subRoute = sub,
+                    settingsStore = settingsStore,
+                    catalogTtlCache = catalogTtlCache,
+                    ruleEngine = ruleEngine,
+                    appUpdater = appUpdater,
                     onApiBaseUrlChanged = onApiBaseUrlChanged,
+                    onBack = { navController.popBackStack() },
                 )
             }
             composable("rules") {
@@ -246,11 +337,15 @@ fun KiraNavGraph(
                     viewModel = vm,
                     ruleStore = ruleStore,
                     ruleEngine = ruleEngine,
-                    adBlockerEnabled = settings.adBlockerEnabled,
+                    libraryStore = libraryStore,
                     onBack = { navController.popBackStack() },
                     onLaunchPlayback = { payload -> launchPlayback(payload) },
                     onNavigateToRuleManager = {
                         navController.navigate("rules") { launchSingleTop = true }
+                    },
+                    onFindSimilarWithAi = { aiPrompt ->
+                        pendingAiSearchPrompt = aiPrompt
+                        selectTopLevelTab("search")
                     },
                 )
             }
@@ -266,11 +361,15 @@ fun KiraNavGraph(
                     payload = payload,
                     adBlockerEnabled = settings.adBlockerEnabled,
                     defaultPlaybackSpeed = settings.defaultPlaybackSpeed,
+                    autoPlayNext = settings.autoPlayNext,
+                    initialDanmakuEnabled = settings.danmakuEnabled,
                     danmakuOpacity = settings.danmakuOpacity,
+                    initialSpoilerShield = settings.spoilerShieldEnabled,
                     apiBaseUrl = apiBaseUrl,
                     profileId = settings.profileId,
                     danmakuRepository = danmakuRepository,
                     syncRepository = syncRepository,
+                    libraryStore = libraryStore,
                     ruleEngine = ruleEngine,
                     onJoinAnotherRoom = { newCode -> joinWatchPartyByCode(newCode) },
                     onBack = { navController.popBackStack() },

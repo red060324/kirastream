@@ -1,9 +1,12 @@
 package io.github.red060324.kirastream
 
 import android.app.Application
+import io.github.red060324.kirastream.data.local.CatalogTtlCache
 import io.github.red060324.kirastream.data.local.DeviceSettingsStore
+import io.github.red060324.kirastream.data.local.LocalLibraryStore
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
+import io.github.red060324.kirastream.data.update.AppUpdater
 import io.github.red060324.kirastream.data.remote.AiApi
 import io.github.red060324.kirastream.data.remote.CatalogApi
 import io.github.red060324.kirastream.data.remote.DanmakuApi
@@ -20,7 +23,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-class AppContainer(val apiBaseUrl: String) {
+class AppContainer(
+    val apiBaseUrl: String,
+    val ttlCache: CatalogTtlCache? = null,
+) {
     private val catalogApi: CatalogApi by lazy {
         CatalogApi.create(apiBaseUrl)
     }
@@ -35,7 +41,7 @@ class AppContainer(val apiBaseUrl: String) {
     }
 
     val catalogRepository: CatalogRepository by lazy {
-        CatalogRepositoryImpl(catalogApi)
+        CatalogRepositoryImpl(catalogApi, ttlCache)
     }
 
     val danmakuRepository: DanmakuRepository by lazy {
@@ -58,7 +64,15 @@ class KiraStreamApp : Application() {
     lateinit var ruleStore: KazumiRuleStore
         private set
 
+    lateinit var libraryStore: LocalLibraryStore
+        private set
+
+    lateinit var catalogTtlCache: CatalogTtlCache
+        private set
+
     val ruleEngine: KazumiRuleEngine by lazy { KazumiRuleEngine() }
+
+    val appUpdater: AppUpdater by lazy { AppUpdater() }
 
     private lateinit var _containerFlow: MutableStateFlow<AppContainer>
     val containerFlow: StateFlow<AppContainer>
@@ -71,10 +85,12 @@ class KiraStreamApp : Application() {
         super.onCreate()
         settingsStore = DeviceSettingsStore(this)
         ruleStore = KazumiRuleStore(this)
-        _containerFlow = MutableStateFlow(AppContainer(settingsStore.getApiBaseUrl()))
+        libraryStore = LocalLibraryStore(this)
+        catalogTtlCache = CatalogTtlCache(this)
+        _containerFlow = MutableStateFlow(AppContainer(settingsStore.getApiBaseUrl(), catalogTtlCache))
     }
 
     fun reloadContainer() {
-        _containerFlow.value = AppContainer(settingsStore.getApiBaseUrl())
+        _containerFlow.value = AppContainer(settingsStore.getApiBaseUrl(), catalogTtlCache)
     }
 }
