@@ -13,8 +13,8 @@ android {
         applicationId = "io.github.red060324.kirastream"
         minSdk = 26
         targetSdk = 35
-        versionCode = 141
-        versionName = "1.4.1"
+        versionCode = 142
+        versionName = "1.4.2"
 
         // Default points emulator traffic to local Go server; override via -PKIRASTREAM_API_URL=https://...
         val rawApiUrl = (project.findProperty("KIRASTREAM_API_URL") as? String)
@@ -87,6 +87,8 @@ dependencies {
 
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.exoplayer.hls)
+    implementation(libs.androidx.media3.datasource.okhttp)
+    implementation(libs.androidx.media3.database)
     implementation(libs.androidx.media3.ui)
 
     implementation(libs.retrofit.core)

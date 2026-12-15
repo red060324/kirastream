@@ -1,6 +1,7 @@
 package io.github.red060324.kirastream.data.local
 
 import io.github.red060324.kirastream.data.rule.KazumiHtmlExtractor
+import io.github.red060324.kirastream.data.rule.M3u8LocalRewriter
 import io.github.red060324.kirastream.data.rule.RecommendedKazumiRules
 import io.github.red060324.kirastream.data.update.AppUpdater
 import org.junit.Assert.assertEquals
@@ -82,5 +83,34 @@ class LocalLibraryAndUpdaterTest {
 
         val candidates = RecommendedKazumiRules.deriveSearchCandidates("孤独摇滚！", "ぼっち・ざ・ろっく！")
         assertTrue(candidates.contains("孤独摇滚"))
+    }
+
+    @Test
+    fun `M3u8LocalRewriter absolutizes relative segments and encryption keys for POST or Blob playlists`() {
+        val rawM3u8 = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-KEY:METHOD=AES-128,URI="enc.key",IV=0x1234
+            #EXTINF:5.527,
+            000.jpg
+            #EXTINF:5.922,
+            /chunks/001.jpg
+        """.trimIndent()
+
+        val tmpDir = Files.createTempDirectory("kira_m3u8_test").toFile()
+        try {
+            val fileUri = M3u8LocalRewriter.writeLocalPlaylist(
+                cacheRootDir = tmpDir,
+                rawM3u8Body = rawM3u8,
+                baseUrl = "https://cdn.example.org/hls/ep01/playlist.m3u8?token=xyz",
+            )
+            assertTrue(fileUri.startsWith("file:"))
+            val written = java.io.File(java.net.URI(fileUri)).readText()
+            assertTrue(written.contains("""URI="https://cdn.example.org/hls/ep01/enc.key""""))
+            assertTrue(written.contains("https://cdn.example.org/hls/ep01/000.jpg"))
+            assertTrue(written.contains("https://cdn.example.org/chunks/001.jpg"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }

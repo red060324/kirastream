@@ -74,6 +74,18 @@ class KazumiRuleEngine(
         _diagnosticsFlow.value = emptyList()
     }
 
+    private fun resolveUserAgentFor(rule: KazumiRule, url: String): String {
+        WebViewCookieJar.getVerifiedUserAgent(url)?.let { return it }
+        WebViewCookieJar.getVerifiedUserAgent(rule.baseURL)?.let { return it }
+        return rule.userAgent.ifBlank { DEFAULT_BROWSER_UA }
+    }
+
+    fun tryParseHarvestedSearch(rule: KazumiRule, pageHtml: String): List<RuleSearchHit>? {
+        if (pageHtml.isBlank() || rule.searchMode == "api" || rule.usePost) return null
+        val hits = runCatching { KazumiHtmlExtractor.parseSearchResults(pageHtml, rule) }.getOrNull()
+        return hits?.takeIf { it.isNotEmpty() }
+    }
+
     suspend fun search(rule: KazumiRule, keyword: String): Result<List<RuleSearchHit>> =
         withContext(Dispatchers.IO) {
             val startMs = System.currentTimeMillis()
@@ -113,9 +125,16 @@ class KazumiRuleEngine(
                     hits
                 } else {
                     val encodedKw = ApiRuleExtractor.encodeUriComponent(keyword.trim())
+                    val candidateUrl = if (rule.usePost && rule.searchURL.contains("?")) {
+                        rule.searchURL.substringBefore("?")
+                    } else {
+                        rule.searchURL.replace("@keyword", encodedKw)
+                    }
                     val reqBuilder = Request.Builder()
-                        .header("User-Agent", rule.userAgent.ifBlank { DEFAULT_BROWSER_UA })
-                        .header("Referer", rule.referer.ifBlank { "${rule.baseURL}/" })
+                        .header("User-Agent", resolveUserAgentFor(rule, candidateUrl))
+                        .header("Accept-Language", DEFAULT_ACCEPT_LANGUAGE)
+                        .header("Connection", "keep-alive")
+                        .header("Referer", rule.referer.ifBlank { "${rule.baseURL.trimEnd('/')}/" })
 
                     if (rule.usePost && rule.searchURL.contains("?")) {
                         val endpoint = rule.searchURL.substringBefore("?")
@@ -195,10 +214,14 @@ class KazumiRuleEngine(
                     )
                     roads
                 } else {
+                    val normalizedDetailUrl = KazumiHtmlExtractor.resolveUrl(rule.baseURL, detailUrl)
+                    targetUrl = normalizedDetailUrl
                     val req = Request.Builder()
-                        .url(detailUrl)
-                        .header("User-Agent", rule.userAgent.ifBlank { DEFAULT_BROWSER_UA })
-                        .header("Referer", rule.referer.ifBlank { "${rule.baseURL}/" })
+                        .url(normalizedDetailUrl)
+                        .header("User-Agent", resolveUserAgentFor(rule, normalizedDetailUrl))
+                        .header("Accept-Language", DEFAULT_ACCEPT_LANGUAGE)
+                        .header("Connection", "keep-alive")
+                        .header("Referer", rule.referer.ifBlank { "${rule.baseURL.trimEnd('/')}/" })
                         .get()
                         .build()
 
@@ -264,8 +287,10 @@ class KazumiRuleEngine(
 
         val reqBuilder = Request.Builder()
             .url(finalUrl)
-            .header("User-Agent", rule.userAgent.ifBlank { DEFAULT_BROWSER_UA })
-            .header("Referer", rule.referer.ifBlank { "${rule.baseURL}/" })
+            .header("User-Agent", resolveUserAgentFor(rule, finalUrl.toString()))
+            .header("Accept-Language", DEFAULT_ACCEPT_LANGUAGE)
+            .header("Connection", "keep-alive")
+            .header("Referer", rule.referer.ifBlank { "${rule.baseURL.trimEnd('/')}/" })
         reqCfg.headers.forEach { (k, v) ->
             reqBuilder.header(k, ApiRuleExtractor.renderTemplate(v, vars, urlEncode = false))
         }
@@ -332,7 +357,11 @@ class KazumiRuleEngine(
         }
 
     companion object {
+        // Matches Kazumi's `userAgentsList` (Desktop Chrome 141): ensures sites serve Desktop HTML5
+        // markup and players rather than WAP mobile redirects that break XPath selectors.
         const val DEFAULT_BROWSER_UA =
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+        const val DEFAULT_ACCEPT_LANGUAGE =
+            "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6"
     }
 }

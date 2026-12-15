@@ -1,6 +1,7 @@
 package io.github.red060324.kirastream.data.rule
 
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import org.jsoup.select.Elements
 import java.net.URI
@@ -46,8 +47,10 @@ object KazumiHtmlExtractor {
             .getOrElse { Elements() }
 
         return items.mapNotNull { item ->
-            val title = extractString(item, rule.searchName).trim()
-            val rawHref = extractHrefOrString(item, rule.searchResult).trim()
+            val scopedItem = isolateElementScope(item, rule.baseURL)
+            val title = extractString(scopedItem, rule.searchName).trim()
+            val rawHref = extractHref(scopedItem, rule.searchResult).trim()
+            if (!isValidNavigableHref(rawHref)) return@mapNotNull null
             val fullUrl = resolveUrl(rule.baseURL, rawHref)
             if (title.isEmpty() || fullUrl.isEmpty()) {
                 null
@@ -66,31 +69,39 @@ object KazumiHtmlExtractor {
             listOf(doc)
         }
 
+        val terminalAttr = extractTerminalAttrName(rule.chapterResult)
         val roads = mutableListOf<RuleChapterRoad>()
-        roadContainers.forEachIndexed { idx, container ->
-            val epSelector = if (container === doc) {
+        roadContainers.forEach { container ->
+            val scopedContainer = isolateElementScope(container, rule.baseURL)
+            val cleanElemXpath = if (scopedContainer === doc) {
                 normalizeRootXpath(rule.chapterResult)
             } else {
-                normalizeScopedXpath(rule.chapterResult)
+                normalizeScopedXpath(rule.chapterResult, stripAccessor = true)
             }
-            val cleanElemXpath = stripTerminalAccessor(epSelector)
-            val epNodes = runCatching { container.selectXpath(cleanElemXpath) }
+            val epNodes = runCatching { scopedContainer.selectXpath(cleanElemXpath) }
                 .getOrElse { Elements() }
 
-            val episodes = epNodes.mapIndexedNotNull { epIdx, node ->
-                val rawHref = node.attr("href").ifBlank { extractHrefOrString(node, ".") }
-                val fullUrl = resolveUrl(rule.baseURL, rawHref)
-                if (fullUrl.isBlank()) {
-                    null
+            val episodes = mutableListOf<RuleEpisode>()
+            val seenUrls = HashSet<String>()
+            epNodes.forEach { node ->
+                val rawHref = if (terminalAttr != null) {
+                    node.attr(terminalAttr).trim()
                 } else {
-                    val label = node.text().trim().ifBlank {
-                        node.attr("title").trim().ifBlank { "第 ${epIdx + 1} 话" }
-                    }
-                    RuleEpisode(title = label, url = fullUrl)
+                    node.attr("href").trim()
                 }
+                if (!isValidNavigableHref(rawHref)) return@forEach
+                val fullUrl = resolveUrl(rule.baseURL, rawHref)
+                if (fullUrl.isBlank() || !seenUrls.add(fullUrl)) return@forEach
+                val label = node.text()
+                    .replace(Regex("""\s+"""), " ")
+                    .trim()
+                    .ifBlank {
+                        node.attr("title").trim().ifBlank { "第 ${episodes.size + 1} 话" }
+                    }
+                episodes.add(RuleEpisode(title = label, url = fullUrl))
             }
             if (episodes.isNotEmpty()) {
-                roads.add(RuleChapterRoad(name = "线路 ${idx + 1}", episodes = episodes))
+                roads.add(RuleChapterRoad(name = "线路 ${roads.size + 1}", episodes = episodes))
             }
         }
         return roads
@@ -125,46 +136,124 @@ object KazumiHtmlExtractor {
         }
     }
 
+    private fun isolateElementScope(scope: Element, baseUri: String): Element {
+        if (scope is Document) return scope
+        val isolatedDoc = Document(baseUri)
+        val cloned = scope.clone()
+        isolatedDoc.appendChild(cloned)
+        return cloned
+    }
+
+    internal fun isValidNavigableHref(rawHref: String): Boolean {
+        val t = rawHref.trim()
+        if (t.isEmpty() || t.startsWith("#")) return false
+        val lower = t.lowercase()
+        if (lower.startsWith("javascript:") || lower.startsWith("mailto:") || lower.startsWith("tel:")) {
+            return false
+        }
+        return true
+    }
+
     private fun extractString(scope: Element, rawXpath: String): String {
         if (rawXpath.isBlank()) return scope.text()
-        val scoped = normalizeScopedXpath(rawXpath)
-        val attrMatch = Regex("""^(.*)/@([a-zA-Z0-9_-]+)$""").find(scoped)
-        if (attrMatch != null) {
-            val elemPath = attrMatch.groupValues[1].ifBlank { "." }
-            val attrName = attrMatch.groupValues[2]
-            val target = if (elemPath == ".") scope else runCatching { scope.selectXpath(elemPath).first() }.getOrNull()
-            return target?.attr(attrName).orEmpty()
-        }
-        val elemPath = stripTerminalAccessor(scoped).ifBlank { "." }
+        val attrName = extractTerminalAttrName(rawXpath)
+        val elemPath = normalizeScopedXpath(rawXpath, stripAccessor = true).ifBlank { "." }
         val target = if (elemPath == ".") scope else runCatching { scope.selectXpath(elemPath).first() }.getOrNull()
-        return target?.text().orEmpty()
+        return if (attrName != null) {
+            target?.attr(attrName).orEmpty()
+        } else {
+            target?.text().orEmpty()
+        }
     }
 
-    private fun extractHrefOrString(scope: Element, rawXpath: String): String {
-        val scoped = normalizeScopedXpath(rawXpath)
-        val attrMatch = Regex("""^(.*)/@([a-zA-Z0-9_-]+)$""").find(scoped)
-        if (attrMatch != null) {
-            val elemPath = attrMatch.groupValues[1].ifBlank { "." }
-            val attrName = attrMatch.groupValues[2]
-            val target = if (elemPath == ".") scope else runCatching { scope.selectXpath(elemPath).first() }.getOrNull()
-            return target?.attr(attrName).orEmpty()
-        }
-        val elemPath = stripTerminalAccessor(scoped).ifBlank { "." }
+    private fun extractHref(scope: Element, rawXpath: String): String {
+        if (rawXpath.isBlank()) return scope.attr("href")
+        val attrName = extractTerminalAttrName(rawXpath)
+        val readsText = rawXpath.trim().endsWith("/text()")
+        val elemPath = normalizeScopedXpath(rawXpath, stripAccessor = true).ifBlank { "." }
         val target = if (elemPath == ".") scope else runCatching { scope.selectXpath(elemPath).first() }.getOrNull()
-        return target?.attr("href")?.takeIf { it.isNotBlank() } ?: target?.text().orEmpty()
-    }
-
-    private fun normalizeRootXpath(xpath: String): String =
-        stripTerminalAccessor(xpath.trim())
-
-    private fun normalizeScopedXpath(xpath: String): String {
-        val t = xpath.trim()
         return when {
-            t.startsWith(".//") || t.startsWith("./") || t == "." -> t
-            t.startsWith("//") -> ".$t"
-            t.startsWith("/") -> ".$t"
-            else -> ".//$t"
+            attrName != null -> target?.attr(attrName).orEmpty()
+            readsText -> target?.text().orEmpty()
+            else -> target?.attr("href").orEmpty()
         }
+    }
+
+    private fun extractTerminalAttrName(xpath: String): String? {
+        val firstBranch = splitTopLevelUnion(xpath).firstOrNull()?.trim() ?: return null
+        val m = Regex("""^(.*)/@([a-zA-Z0-9_-]+)$""").find(firstBranch)
+        return m?.groupValues?.get(2)
+    }
+
+    internal fun normalizeRootXpath(xpath: String): String =
+        splitTopLevelUnion(xpath)
+            .map { stripTerminalAccessor(it) }
+            .filter { it.isNotBlank() }
+            .joinToString(" | ")
+
+    internal fun normalizeScopedXpath(xpath: String, stripAccessor: Boolean = false): String {
+        return splitTopLevelUnion(xpath)
+            .mapNotNull { branch ->
+                val raw = if (stripAccessor) stripTerminalAccessor(branch) else branch.trim()
+                val t = raw.trim()
+                if (t.isEmpty()) {
+                    null
+                } else {
+                    when {
+                        t.startsWith(".//") || t.startsWith("./") || t == "." -> t
+                        t.startsWith("//") -> ".$t"
+                        t.startsWith("/") -> ".$t"
+                        t.startsWith("(") -> t
+                        else -> ".//$t"
+                    }
+                }
+            }
+            .joinToString(" | ")
+    }
+
+    internal fun splitTopLevelUnion(xpath: String): List<String> {
+        val parts = mutableListOf<String>()
+        val current = StringBuilder()
+        var inSingleQuote = false
+        var inDoubleQuote = false
+        var bracketDepth = 0
+        var parenDepth = 0
+
+        for (ch in xpath) {
+            when {
+                ch == '\'' && !inDoubleQuote -> {
+                    inSingleQuote = !inSingleQuote
+                    current.append(ch)
+                }
+                ch == '"' && !inSingleQuote -> {
+                    inDoubleQuote = !inDoubleQuote
+                    current.append(ch)
+                }
+                !inSingleQuote && !inDoubleQuote && ch == '[' -> {
+                    bracketDepth++
+                    current.append(ch)
+                }
+                !inSingleQuote && !inDoubleQuote && ch == ']' -> {
+                    bracketDepth = (bracketDepth - 1).coerceAtLeast(0)
+                    current.append(ch)
+                }
+                !inSingleQuote && !inDoubleQuote && ch == '(' -> {
+                    parenDepth++
+                    current.append(ch)
+                }
+                !inSingleQuote && !inDoubleQuote && ch == ')' -> {
+                    parenDepth = (parenDepth - 1).coerceAtLeast(0)
+                    current.append(ch)
+                }
+                !inSingleQuote && !inDoubleQuote && bracketDepth == 0 && parenDepth == 0 && ch == '|' -> {
+                    parts.add(current.toString())
+                    current.setLength(0)
+                }
+                else -> current.append(ch)
+            }
+        }
+        parts.add(current.toString())
+        return parts
     }
 
     private fun stripTerminalAccessor(xpath: String): String {
