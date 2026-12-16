@@ -2,7 +2,7 @@ name: kirastream
 
 services:
   postgres:
-    image: postgres:15-alpine
+    image: pgvector/pgvector:pg17
     container_name: kirastream-postgres
     restart: unless-stopped
     mem_limit: 256m

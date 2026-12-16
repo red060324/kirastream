@@ -208,7 +208,14 @@ func main() {
 			os.Getenv("KIRASTREAM_EMBEDDING_MODEL"),
 		)
 	}
-	hybridIndex := rag.NewHybridIndex(embedder)
+	var vectorStore rag.VectorStore
+	if pgPool != nil {
+		vectorStore = repository.NewPgVectorStore(pgPool)
+	}
+	hybridIndex := rag.NewHybridIndexWithStore(embedder, vectorStore)
+	idxMode, idxModel, idxCount, _ := hybridIndex.Status()
+	log.Printf("[kirastream-api] Vector index ready (mode=%s model=%s count=%d)", idxMode, idxModel, idxCount)
+
 	var bailianRec *rag.BailianRecommender
 	if dashscopeKey != "" {
 		bailianRec = rag.NewBailianRecommender(
@@ -219,7 +226,12 @@ func main() {
 			catalogSvc,
 			nil,
 		)
-		log.Printf("[kirastream-api] Alibaba Cloud Bailian AI Recommender enabled (model=%s)", bailianRec.ModelName())
+		if rdb != nil {
+			bailianRec.SetCache(repository.NewRedisRecommendCache(rdb))
+			log.Printf("[kirastream-api] Alibaba Cloud Bailian AI Recommender enabled (model=%s cache=redis)", bailianRec.ModelName())
+		} else {
+			log.Printf("[kirastream-api] Alibaba Cloud Bailian AI Recommender enabled (model=%s cache=memory)", bailianRec.ModelName())
+		}
 	}
 	aiSvc := service.NewAiService(hybridIndex, bailianRec)
 	aiHandler := transport.NewAiHandler(aiSvc, adminToken)

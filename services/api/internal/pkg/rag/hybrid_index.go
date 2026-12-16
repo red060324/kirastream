@@ -3,6 +3,7 @@ package rag
 import (
 	"context"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -27,25 +28,51 @@ type RecommendHit struct {
 }
 
 // HybridIndex performs RRF (Reciprocal Rank Fusion) over dense vector similarity
-// and lexical/tag matching with graceful thread-safe reindexing.
+// and lexical/tag matching. When backed by a VectorStore (e.g., PostgreSQL pgvector),
+// embeddings are persisted externally with zero in-memory corpus retention.
 type HybridIndex struct {
 	mu            sync.RWMutex
 	embedder      Embedder
+	store         VectorStore
 	docs          []IndexedAnime
 	lastReindexed time.Time
 }
 
 func NewHybridIndex(embedder Embedder) *HybridIndex {
+	return NewHybridIndexWithStore(embedder, nil)
+}
+
+func NewHybridIndexWithStore(embedder Embedder, store VectorStore) *HybridIndex {
 	if embedder == nil {
 		embedder = NewLocalHashedEmbedder()
 	}
-	idx := &HybridIndex{embedder: embedder}
+	idx := &HybridIndex{
+		embedder: embedder,
+		store:    store,
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	if err := idx.Reindex(ctx, DefaultSeedCorpus()); err != nil {
-		// Graceful fallback to local embedder if remote embedding API is temporarily unreachable at boot.
-		idx.embedder = NewLocalHashedEmbedder()
-		_ = idx.Reindex(context.Background(), DefaultSeedCorpus())
+
+	if store != nil {
+		if err := store.EnsureSchema(ctx); err != nil {
+			log.Printf("[rag] pgvector schema init failed (%v), falling back to memory index", err)
+			idx.store = nil
+		} else if err := idx.SyncCorpus(ctx, DefaultSeedCorpus()); err != nil {
+			log.Printf("[rag] remote embedding sync failed (%v), falling back to local embedder on pgvector", err)
+			idx.embedder = NewLocalHashedEmbedder()
+			if syncErr := idx.SyncCorpus(context.Background(), DefaultSeedCorpus()); syncErr != nil {
+				log.Printf("[rag] pgvector local sync failed (%v), falling back to memory index", syncErr)
+				idx.store = nil
+			}
+		}
+	}
+
+	if idx.store == nil {
+		if err := idx.Reindex(ctx, DefaultSeedCorpus()); err != nil {
+			// Graceful fallback to local embedder if remote embedding API is temporarily unreachable at boot.
+			idx.embedder = NewLocalHashedEmbedder()
+			_ = idx.Reindex(context.Background(), DefaultSeedCorpus())
+		}
 	}
 	return idx
 }
@@ -54,30 +81,107 @@ func docEmbedText(doc IndexedAnime) string {
 	return fmt.Sprintf("%s %s %s %s", doc.Anime.TitleCn, doc.Anime.Title, strings.Join(doc.Tags, " "), doc.Summary)
 }
 
-func (idx *HybridIndex) Reindex(ctx context.Context, corpus []IndexedAnime) error {
+// SyncCorpus incrementally embeds only missing or modified entries when backed by a VectorStore,
+// avoiding redundant Embedding API calls on container restarts.
+func (idx *HybridIndex) SyncCorpus(ctx context.Context, corpus []IndexedAnime) error {
+	if idx.store == nil {
+		return idx.Reindex(ctx, corpus)
+	}
+	idx.mu.RLock()
+	emb := idx.embedder
+	idx.mu.RUnlock()
+
+	model := emb.ModelName()
+	existing, err := idx.store.ExistingHashes(ctx, model)
+	if err != nil {
+		return err
+	}
+
+	toEmbed := make([]IndexedAnime, 0)
+	hashes := make(map[int64]string)
+	for _, doc := range corpus {
+		if doc.Anime.BgmID <= 0 {
+			continue
+		}
+		h := contentHash(docEmbedText(doc))
+		if existing[doc.Anime.BgmID] == h {
+			continue
+		}
+		toEmbed = append(toEmbed, doc)
+		hashes[doc.Anime.BgmID] = h
+	}
+
+	if len(toEmbed) > 0 {
+		embedded, err := idx.embedDocs(ctx, emb, toEmbed)
+		if err != nil {
+			return err
+		}
+		if err := idx.store.UpsertBatch(ctx, model, embedded, hashes); err != nil {
+			return err
+		}
+		log.Printf("[rag] pgvector synced %d new/updated embeddings (model=%s, skipped=%d cached)", len(embedded), model, len(corpus)-len(embedded))
+	} else {
+		log.Printf("[rag] pgvector already up-to-date (%d cached embeddings, model=%s, 0 API calls)", len(existing), model)
+	}
+
+	idx.mu.Lock()
+	idx.lastReindexed = time.Now().UTC()
+	idx.mu.Unlock()
+	return nil
+}
+
+func (idx *HybridIndex) embedDocs(ctx context.Context, emb Embedder, corpus []IndexedAnime) ([]IndexedAnime, error) {
 	built := make([]IndexedAnime, len(corpus))
 	copy(built, corpus)
 
-	if batchEmb, ok := idx.embedder.(BatchEmbedder); ok && len(built) > 0 {
+	if batchEmb, ok := emb.(BatchEmbedder); ok && len(built) > 0 {
 		texts := make([]string, len(built))
 		for i, doc := range built {
 			texts[i] = docEmbedText(doc)
 		}
 		vecs, err := batchEmb.EmbedBatch(ctx, texts)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for i := range built {
 			built[i].Vector = vecs[i]
 		}
-	} else {
-		for i, doc := range built {
-			vec, err := idx.embedder.Embed(ctx, docEmbedText(doc))
-			if err != nil {
-				return err
-			}
-			built[i].Vector = vec
+		return built, nil
+	}
+
+	for i, doc := range built {
+		vec, err := emb.Embed(ctx, docEmbedText(doc))
+		if err != nil {
+			return nil, err
 		}
+		built[i].Vector = vec
+	}
+	return built, nil
+}
+
+func (idx *HybridIndex) Reindex(ctx context.Context, corpus []IndexedAnime) error {
+	idx.mu.RLock()
+	emb := idx.embedder
+	store := idx.store
+	idx.mu.RUnlock()
+
+	built, err := idx.embedDocs(ctx, emb, corpus)
+	if err != nil {
+		return err
+	}
+
+	if store != nil {
+		hashes := make(map[int64]string, len(built))
+		for _, doc := range built {
+			hashes[doc.Anime.BgmID] = contentHash(docEmbedText(doc))
+		}
+		if err := store.UpsertBatch(ctx, emb.ModelName(), built, hashes); err != nil {
+			return err
+		}
+		idx.mu.Lock()
+		idx.lastReindexed = time.Now().UTC()
+		idx.mu.Unlock()
+		return nil
 	}
 
 	idx.mu.Lock()
@@ -94,13 +198,32 @@ func (idx *HybridIndex) FindByTitle(title string) (IndexedAnime, bool) {
 		return IndexedAnime{}, false
 	}
 	idx.mu.RLock()
+	store := idx.store
+	model := idx.embedder.ModelName()
+	idx.mu.RUnlock()
+
+	if store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		docs, err := store.SearchLexical(ctx, model, title, 6)
+		if err != nil {
+			return IndexedAnime{}, false
+		}
+		return matchTitleInSlice(docs, norm)
+	}
+
+	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-	for _, d := range idx.docs {
+	return matchTitleInSlice(idx.docs, norm)
+}
+
+func matchTitleInSlice(docs []IndexedAnime, norm string) (IndexedAnime, bool) {
+	for _, d := range docs {
 		if normalizeLookupTitle(d.Anime.TitleCn) == norm || normalizeLookupTitle(d.Anime.Title) == norm {
 			return d, true
 		}
 	}
-	for _, d := range idx.docs {
+	for _, d := range docs {
 		cn := normalizeLookupTitle(d.Anime.TitleCn)
 		if cn != "" && (strings.Contains(cn, norm) || strings.Contains(norm, cn)) {
 			return d, true
@@ -109,20 +232,37 @@ func (idx *HybridIndex) FindByTitle(title string) (IndexedAnime, bool) {
 	return IndexedAnime{}, false
 }
 
-// Upsert dynamically enriches the in-memory vector index with newly discovered Bangumi anime.
+// Upsert dynamically enriches the vector index with newly discovered Bangumi anime.
 func (idx *HybridIndex) Upsert(ctx context.Context, doc IndexedAnime) {
 	if doc.Anime.BgmID <= 0 {
 		return
 	}
 	idx.mu.RLock()
-	for _, existing := range idx.docs {
-		if existing.Anime.BgmID == doc.Anime.BgmID {
-			idx.mu.RUnlock()
-			return
+	store := idx.store
+	emb := idx.embedder
+	if store == nil {
+		for _, existing := range idx.docs {
+			if existing.Anime.BgmID == doc.Anime.BgmID {
+				idx.mu.RUnlock()
+				return
+			}
 		}
 	}
-	emb := idx.embedder
 	idx.mu.RUnlock()
+
+	if store != nil {
+		h := contentHash(docEmbedText(doc))
+		if existing, err := store.ExistingHashes(ctx, emb.ModelName()); err == nil && existing[doc.Anime.BgmID] == h {
+			return
+		}
+		vec, err := emb.Embed(ctx, docEmbedText(doc))
+		if err != nil {
+			return
+		}
+		doc.Vector = vec
+		_ = store.UpsertBatch(ctx, emb.ModelName(), []IndexedAnime{doc}, map[int64]string{doc.Anime.BgmID: h})
+		return
+	}
 
 	vec, err := emb.Embed(ctx, docEmbedText(doc))
 	if err != nil {
@@ -148,17 +288,41 @@ func normalizeLookupTitle(s string) string {
 
 func (idx *HybridIndex) Status() (mode, model string, count int, lastReindexed time.Time) {
 	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	return idx.embedder.Mode(), idx.embedder.ModelName(), len(idx.docs), idx.lastReindexed
+	store := idx.store
+	emb := idx.embedder
+	memCount := len(idx.docs)
+	lastTS := idx.lastReindexed
+	idx.mu.RUnlock()
+
+	if store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if pgCount, pgTS, err := store.Count(ctx, emb.ModelName()); err == nil {
+			if !pgTS.IsZero() {
+				lastTS = pgTS
+			}
+			return emb.Mode() + "+pgvector", emb.ModelName(), pgCount, lastTS
+		}
+	}
+	return emb.Mode(), emb.ModelName(), memCount, lastTS
 }
 
 func (idx *HybridIndex) Search(ctx context.Context, query string, topK int) ([]RecommendHit, error) {
 	if topK <= 0 || topK > 20 {
 		topK = 5
 	}
-	qVec, err := idx.embedder.Embed(ctx, query)
+	idx.mu.RLock()
+	store := idx.store
+	emb := idx.embedder
+	idx.mu.RUnlock()
+
+	qVec, err := emb.Embed(ctx, query)
 	if err != nil {
 		return nil, err
+	}
+
+	if store != nil {
+		return idx.searchVectorStore(ctx, store, emb.ModelName(), query, qVec, topK)
 	}
 
 	idx.mu.RLock()
@@ -226,6 +390,101 @@ func (idx *HybridIndex) Search(ctx context.Context, query string, topK int) ([]R
 			Tags:           d.Tags,
 			Summary:        d.Summary,
 			Score:          entry.score / maxRRF,
+			MatchedReasons: reasons,
+		})
+	}
+	return hits, nil
+}
+
+func (idx *HybridIndex) searchVectorStore(
+	ctx context.Context,
+	store VectorStore,
+	embedModel string,
+	query string,
+	qVec []float32,
+	topK int,
+) ([]RecommendHit, error) {
+	candidateLimit := topK * 4
+	if candidateLimit < 20 {
+		candidateLimit = 20
+	}
+
+	denseHits, err := store.SearchDense(ctx, embedModel, qVec, candidateLimit)
+	if err != nil {
+		return nil, err
+	}
+	lexDocs, _ := store.SearchLexical(ctx, embedModel, query, candidateLimit)
+
+	type candidate struct {
+		doc     IndexedAnime
+		rrf     float64
+		lex     float64
+		reasons []string
+	}
+	byID := make(map[int64]*candidate, len(denseHits)+len(lexDocs))
+	qLower := strings.ToLower(query)
+	const k = 60.0
+
+	for rank, hit := range denseHits {
+		lex, reasons := lexicalTagScore(qLower, hit.Doc)
+		byID[hit.Doc.Anime.BgmID] = &candidate{
+			doc:     hit.Doc,
+			rrf:     1.0 / (k + float64(rank+1)),
+			lex:     lex,
+			reasons: reasons,
+		}
+	}
+	for _, doc := range lexDocs {
+		if _, ok := byID[doc.Anime.BgmID]; !ok {
+			lex, reasons := lexicalTagScore(qLower, doc)
+			byID[doc.Anime.BgmID] = &candidate{
+				doc:     doc,
+				lex:     lex,
+				reasons: reasons,
+			}
+		}
+	}
+	if len(byID) == 0 {
+		return []RecommendHit{}, nil
+	}
+
+	all := make([]*candidate, 0, len(byID))
+	for _, c := range byID {
+		all = append(all, c)
+	}
+	sort.Slice(all, func(a, b int) bool { return all[a].lex > all[b].lex })
+	for rank, c := range all {
+		if c.lex > 0 {
+			c.rrf += 1.0 / (k + float64(rank+1))
+		}
+	}
+
+	sort.Slice(all, func(a, b int) bool {
+		sa := all[a].rrf + 0.0005*all[a].doc.Anime.Rating
+		sb := all[b].rrf + 0.0005*all[b].doc.Anime.Rating
+		return sa > sb
+	})
+
+	if topK > len(all) {
+		topK = len(all)
+	}
+	maxScore := all[0].rrf + 0.0005*all[0].doc.Anime.Rating
+	if maxScore <= 0 {
+		maxScore = 1
+	}
+
+	hits := make([]RecommendHit, 0, topK)
+	for _, c := range all[:topK] {
+		reasons := c.reasons
+		if len(reasons) == 0 {
+			reasons = []string{"语义向量高度相似"}
+		}
+		score := (c.rrf + 0.0005*c.doc.Anime.Rating) / maxScore
+		hits = append(hits, RecommendHit{
+			Anime:          c.doc.Anime,
+			Tags:           c.doc.Tags,
+			Summary:        c.doc.Summary,
+			Score:          score,
 			MatchedReasons: reasons,
 		})
 	}
