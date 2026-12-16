@@ -46,6 +46,7 @@ type BailianRecommender struct {
 	httpClient *http.Client
 	index      *HybridIndex
 	resolver   CatalogResolver
+	extCache   RecommendCache
 
 	cacheMu sync.RWMutex
 	cache   map[string]cachedRecEntry
@@ -90,6 +91,17 @@ func (b *BailianRecommender) ModelName() string {
 	return b.model
 }
 
+// SetCache attaches an external RecommendCache (e.g., Redis) so recommendation results
+// are stored outside Go process memory with automatic TTL/LRU eviction.
+func (b *BailianRecommender) SetCache(cache RecommendCache) {
+	if b == nil {
+		return
+	}
+	b.cacheMu.Lock()
+	b.extCache = cache
+	b.cacheMu.Unlock()
+}
+
 func (b *BailianRecommender) chatURL() string {
 	if strings.HasSuffix(b.endpoint, "/chat/completions") {
 		return b.endpoint
@@ -110,13 +122,22 @@ func (b *BailianRecommender) Recommend(ctx context.Context, query string, topK i
 
 	cacheKey := fmt.Sprintf("%s:%d", strings.ToLower(strings.TrimSpace(query)), topK)
 	b.cacheMu.RLock()
-	if entry, ok := b.cache[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
-		hits := make([]RecommendHit, len(entry.hits))
-		copy(hits, entry.hits)
-		b.cacheMu.RUnlock()
-		return hits, nil
+	extCache := b.extCache
+	if extCache == nil {
+		if entry, ok := b.cache[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+			hits := make([]RecommendHit, len(entry.hits))
+			copy(hits, entry.hits)
+			b.cacheMu.RUnlock()
+			return hits, nil
+		}
 	}
 	b.cacheMu.RUnlock()
+
+	if extCache != nil {
+		if hits, ok := extCache.Get(ctx, cacheKey); ok && len(hits) > 0 {
+			return hits, nil
+		}
+	}
 
 	// Step 1: Fast HybridIndex recall as contextual hints (never restricts LLM from recommending outside seed corpus).
 	var seedHints []string
@@ -177,12 +198,16 @@ func (b *BailianRecommender) Recommend(ctx context.Context, query string, topK i
 		return nil, fmt.Errorf("no grounded bangumi hits resolved")
 	}
 
-	b.cacheMu.Lock()
-	b.cache[cacheKey] = cachedRecEntry{
-		hits:      finalHits,
-		expiresAt: time.Now().Add(15 * time.Minute),
+	if extCache != nil {
+		extCache.Set(ctx, cacheKey, finalHits, 15*time.Minute)
+	} else {
+		b.cacheMu.Lock()
+		b.cache[cacheKey] = cachedRecEntry{
+			hits:      finalHits,
+			expiresAt: time.Now().Add(15 * time.Minute),
+		}
+		b.cacheMu.Unlock()
 	}
-	b.cacheMu.Unlock()
 
 	return finalHits, nil
 }
