@@ -1,0 +1,97 @@
+name: kirastream
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: kirastream-postgres
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      POSTGRES_DB: kirastream
+      POSTGRES_USER: kirastream
+      POSTGRES_PASSWORD: ${KIRASTREAM_PG_PASSWORD:?KIRASTREAM_PG_PASSWORD is required in /opt/kirastream/.env}
+      TZ: Asia/Shanghai
+    command:
+      - postgres
+      - -c
+      - shared_buffers=32MB
+      - -c
+      - max_connections=50
+      - -c
+      - work_mem=2MB
+      - -c
+      - maintenance_work_mem=32MB
+    volumes:
+      - kirastream_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kirastream -d kirastream"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - kirastream_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: kirastream-redis
+    restart: unless-stopped
+    mem_limit: 96m
+    command:
+      - redis-server
+      - --maxmemory
+      - 64mb
+      - --maxmemory-policy
+      - allkeys-lru
+      - --appendonly
+      - "no"
+      - --save
+      - ""
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - kirastream_net
+
+  api:
+    image: ${KIRASTREAM_IMAGE:-crpi-80dvxw9gjxwditzc-vpc.cn-hangzhou.personal.cr.aliyuncs.com/red-1/kirastream-api:latest}
+    container_name: kirastream-api
+    restart: unless-stopped
+    mem_limit: 256m
+    ports:
+      - "8080:8080"
+    env_file:
+      - /etc/kirastream.env
+    environment:
+      KIRASTREAM_API_ADDR: ":8080"
+      KIRASTREAM_DATA_DIR: "/data"
+      KIRASTREAM_DATABASE_URL: "postgres://kirastream:${KIRASTREAM_PG_PASSWORD}@kirastream-postgres:5432/kirastream?sslmode=disable"
+      KIRASTREAM_REDIS_URL: "redis://kirastream-redis:6379/0"
+      TZ: Asia/Shanghai
+    volumes:
+      - kirastream_api_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - kirastream_net
+
+volumes:
+  kirastream_pg_data:
+    name: kirastream_pg_data
+  kirastream_api_data:
+    name: kirastream_api_data
+
+networks:
+  kirastream_net:
+    name: kirastream_net
+    driver: bridge
