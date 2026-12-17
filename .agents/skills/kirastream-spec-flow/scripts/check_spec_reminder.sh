@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Antigravity PreInvocation hook for KiraStream Spec-First workflow.
 
-Reminds the agent (without popping up any permission modal) to check/write
-a Spec under specs/YYYYMMDD-<feature>/spec.md before editing production code.
+Reminds the agent (without popping up any permission modal) to:
+1. Draft a Spec under specs/YYYYMMDD-<feature>/spec.md before editing production code.
+2. Wait for explicit human approval (Status: APPROVED) when an active Spec is still DRAFT.
 """
 
 import json
@@ -15,6 +16,10 @@ from pathlib import Path
 SKIP_PATTERN = re.compile(
     r"(fast[\s_-]*path|跳过\s*spec|不用写\s*spec|不写\s*spec|直接改|skip[\s_-]*spec)",
     re.IGNORECASE,
+)
+STATUS_PATTERN = re.compile(
+    r"^\s*[-*]\s*\*\*Status\*\*\s*:\s*`?([A-Za-z_]+)`?",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -45,28 +50,51 @@ def is_spec_file(rel_path: str) -> bool:
     return p.startswith("specs/") and p.endswith("/spec.md")
 
 
-def has_active_spec(repo_dir: str) -> bool:
+def find_active_spec_files(repo_dir: str) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+
     # 1. Working tree (staged, unstaged, untracked)
     status_out = run_git(repo_dir, ["status", "--porcelain", "--untracked-files=all", "--", "specs"])
     for line in status_out.splitlines():
         if len(line) < 4:
             continue
+        code = line[:2]
+        if "D" in code:
+            continue
         path_part = line[3:].strip()
         if " -> " in path_part:
             path_part = path_part.split(" -> ", 1)[1].strip()
         path_part = path_part.strip('"')
-        if is_spec_file(path_part):
-            return True
+        if is_spec_file(path_part) and path_part not in seen:
+            seen.add(path_part)
+            found.append(path_part)
 
     # 2. Branch diff relative to main (when working on a feature branch)
     branch = run_git(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
     if branch and branch != "main" and branch != "HEAD":
-        diff_out = run_git(repo_dir, ["diff", "--name-only", "main...HEAD", "--", "specs"])
+        diff_out = run_git(repo_dir, ["diff", "--name-only", "--diff-filter=AM", "main...HEAD", "--", "specs"])
         for line in diff_out.splitlines():
-            if is_spec_file(line):
-                return True
+            p = line.strip()
+            if is_spec_file(p) and p not in seen:
+                seen.add(p)
+                found.append(p)
 
-    return False
+    return found
+
+
+def read_spec_status(repo_dir: str, rel_path: str) -> str:
+    try:
+        full_path = Path(repo_dir) / rel_path
+        if not full_path.is_file():
+            return "UNKNOWN"
+        head_text = full_path.read_text(encoding="utf-8", errors="ignore")[:1024]
+        match = STATUS_PATTERN.search(head_text)
+        if match:
+            return match.group(1).strip().upper()
+    except Exception:
+        pass
+    return "UNKNOWN"
 
 
 def load_state(state_path: Path) -> dict:
@@ -125,14 +153,35 @@ def main() -> None:
     state_key = f"{conv_id}::{branch}"
     state_path = Path(artifact_dir) / "scratch" / ".kirastream_spec_reminder.json" if artifact_dir else None
 
-    # Active spec already exists -> clear any bypass state and stay silent.
-    if has_active_spec(git_root):
-        if state_path is not None:
-            state = load_state(state_path)
-            if state_key in state:
-                state.pop(state_key, None)
-                save_state(state_path, state)
-        emit({})
+    active_specs = find_active_spec_files(git_root)
+    if active_specs:
+        statuses = [(p, read_spec_status(git_root, p)) for p in active_specs]
+        # Any approved/implemented spec on this branch satisfies the Spec-First gate.
+        if any(st in ("APPROVED", "IMPLEMENTED") for _, st in statuses):
+            if state_path is not None:
+                state = load_state(state_path)
+                if state_key in state:
+                    state.pop(state_key, None)
+                    save_state(state_path, state)
+            emit({})
+
+        # Active spec exists but is still DRAFT / unapproved -> remind agent to wait for human approval.
+        draft_paths = ", ".join(f"`{p}` ({st})" for p, st in statuses)
+        reminder = (
+            f"[KiraStream Spec 审批提醒] 当前分支（{branch}）的活跃 Spec（{draft_paths}）仍处于未批准状态（`DRAFT`）。"
+            "若本轮用户尚未明确批准该 Spec，请先向用户确认（不要直接修改生产代码）；"
+            "若本轮用户已明确同意执行，请先将 Spec 状态更新为 `APPROVED` 后再按任务清单开始编码。"
+        )
+        emit({
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": reminder,
+                    }
+                }
+            ],
+            "terminationBehavior": "",
+        })
 
     # Respect explicit Fast Path / skip-spec user intent for this conversation + branch.
     last_input = str(event.get("lastUserInput") or "")

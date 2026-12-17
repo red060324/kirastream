@@ -33,7 +33,13 @@ For `Lite` or `Full` work:
    - **Boundary Error Normalization**: Driver sentinels (`pgx.ErrNoRows`, `redis.Nil`) and raw third-party HTTP errors normalize inside `repository` / `provider` adapters.
    - **Compliance Purity**: Zero hardcoded pirated site URLs in repo; zero video hosting/proxying on the Go cloud server.
 3. Classify every task in `tasks.md` as `[PRE_MERGE]` or `[FOLLOW_UP]`.
-4. **STOP before editing production code** and present the spec artifacts for explicit user approval.
+4. **Pre-Approval Spec Quality Gate** (self-check before showing `DRAFT` to user, grounded in ISO/IEEE 29148, Google Design Docs, and BDD/RTM):
+   - **Code-Grounded**: References real affected files/contracts and explicitly separates reusable patterns from existing tech debt.
+   - **Explicit Boundaries**: Defines concrete `Non-Goals` and at least one failure/degraded path (network timeout, empty data, concurrency/reconnect).
+   - **Verifiable AC (No Fluff)**: Every `AC-N` states a deterministic trigger -> observable result (no vague adjectives like "faster", "smoother", "handle properly").
+   - **AC <-> Test Plan Traceability**: Every `AC-N` in `spec.md` maps to at least one concrete test case in `test-plan.md`.
+   - **Invariant & Approval Check**: All 4 architectural invariants above are verified, and `Status` remains `DRAFT` until explicit user approval.
+5. **STOP before editing production code** and present the spec artifacts for explicit user approval (update `Status` to `APPROVED` only after user confirms).
 
 ## 3. Controlled Implementation
 
