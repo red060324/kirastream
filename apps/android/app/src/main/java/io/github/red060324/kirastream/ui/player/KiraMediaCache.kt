@@ -57,9 +57,9 @@ object KiraMediaCache {
     val mediaOkHttpClient: OkHttpClient by lazy {
         val builder = OkHttpClient.Builder()
             .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(true)
@@ -83,6 +83,18 @@ object KiraMediaCache {
             builder.hostnameVerifier { _, _ -> true }
         }
         builder.build()
+    }
+
+    /**
+     * Shares connection pool & TLS config with [mediaOkHttpClient], but fails fast (10s read)
+     * so stalled background HLS prefetch coroutines quickly release their concurrency permits.
+     */
+    val prefetchOkHttpClient: OkHttpClient by lazy {
+        mediaOkHttpClient.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .build()
     }
 
     fun getSimpleCache(context: Context): SimpleCache? {
@@ -201,6 +213,7 @@ object KiraMediaCache {
         context: Context,
         userAgent: String,
         headers: Map<String, String>,
+        useDiskCache: Boolean = true,
     ): DataSource.Factory {
         val mergedHeaders = LinkedHashMap<String, String>(headers.size + 2)
         mergedHeaders["Accept"] = "*/*"
@@ -213,8 +226,33 @@ object KiraMediaCache {
             .setTransferListener(speedTransferListener)
 
         val upstreamFactory = DefaultDataSource.Factory(context.applicationContext, okHttpFactory)
+        if (!useDiskCache) {
+            return upstreamFactory
+        }
         val cache = getSimpleCache(context) ?: return upstreamFactory
 
+        return CacheDataSource.Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(upstreamFactory)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    }
+
+    fun buildPrefetchDataSourceFactory(
+        context: Context,
+        userAgent: String,
+        headers: Map<String, String>,
+    ): CacheDataSource.Factory? {
+        val cache = getSimpleCache(context) ?: return null
+        val mergedHeaders = LinkedHashMap<String, String>(headers.size + 2)
+        mergedHeaders["Accept"] = "*/*"
+        mergedHeaders["Accept-Language"] = KazumiRuleEngine.DEFAULT_ACCEPT_LANGUAGE
+        mergedHeaders.putAll(headers)
+
+        val okHttpFactory = OkHttpDataSource.Factory(prefetchOkHttpClient)
+            .setUserAgent(userAgent.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA })
+            .setDefaultRequestProperties(mergedHeaders)
+
+        val upstreamFactory = DefaultDataSource.Factory(context.applicationContext, okHttpFactory)
         return CacheDataSource.Factory()
             .setCache(cache)
             .setUpstreamDataSourceFactory(upstreamFactory)

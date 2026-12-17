@@ -383,6 +383,7 @@ fun KiraNavGraph(
                 PlayerScreen(
                     payload = payload,
                     adBlockerEnabled = settings.adBlockerEnabled,
+                    meteredPrefetchSaverEnabled = settings.meteredPrefetchSaverEnabled,
                     defaultPlaybackSpeed = settings.defaultPlaybackSpeed,
                     autoPlayNext = settings.autoPlayNext,
                     initialDanmakuEnabled = settings.danmakuEnabled,
