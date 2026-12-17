@@ -19,7 +19,7 @@ import (
 	"github.com/red060324/kirastream/services/api/internal/transport"
 )
 
-const serverVersion = "1.5.4"
+const serverVersion = "1.5.5"
 
 func buildCatalogProvider() (service.UpstreamCatalogProvider, *repository.BangumiDatasetProvider) {
 	orderRaw := os.Getenv("KIRASTREAM_CATALOG_ORDER")
@@ -158,6 +158,17 @@ func main() {
 	danmakuHub := transport.NewDanmakuHub()
 	bannedWords := []string{"剧透狗", "菠菜网站", "代练广告", "微商加群", "诈骗链接"}
 	danmakuSvc := service.NewDanmakuServiceWithWords(danmakuStore, bannedWords, danmakuHub)
+	dandanClient := repository.NewDanDanPlayClient(
+		os.Getenv("KIRASTREAM_DANDAN_BASE_URL"),
+		os.Getenv("KIRASTREAM_DANDAN_APP_ID"),
+		os.Getenv("KIRASTREAM_DANDAN_APP_SECRET"),
+		rdb,
+		nil,
+	)
+	if dandanClient.Enabled() {
+		danmakuSvc.SetExternalProvider(dandanClient)
+		log.Printf("[kirastream-api] DanDanPlay OpenAPI multi-source danmaku enabled (BiliBili + Gamer + DanDanPlay)")
+	}
 	danmakuHandler := transport.NewDanmakuHandler(danmakuSvc, danmakuHub)
 
 	// Cross-device Sync & 16MB Fingerprint domain + Admin Governance

@@ -8,6 +8,7 @@ import io.github.red060324.kirastream.domain.model.CatalogResult
 import io.github.red060324.kirastream.domain.model.DanmakuHeatmap
 import io.github.red060324.kirastream.domain.model.DanmakuItem
 import io.github.red060324.kirastream.domain.model.DanmakuMode
+import io.github.red060324.kirastream.domain.model.ExternalDanmakuAnime
 import io.github.red060324.kirastream.domain.repository.DanmakuRepository
 import retrofit2.HttpException
 import java.io.IOException
@@ -16,11 +17,14 @@ class DanmakuRepositoryImpl(
     private val api: DanmakuApi,
 ) : DanmakuRepository {
 
-    override suspend fun getBucket(episodeId: Long, bucket: Int): CatalogResult<List<DanmakuItem>> =
-        runSafe { api.getBucket(episodeId, bucket).items.map { it.toDomain() } }
+    override suspend fun getBucket(episodeId: Long, bucket: Int, dandanEpisodeId: Long?): CatalogResult<List<DanmakuItem>> =
+        runSafe { api.getBucket(episodeId, bucket, dandanEpisodeId).items.map { it.toDomain() } }
 
-    override suspend fun getAllEpisodeDanmakus(episodeId: Long): CatalogResult<List<DanmakuItem>> =
-        runSafe { api.getAllEpisodeDanmakus(episodeId, true).items.map { it.toDomain() } }
+    override suspend fun getAllEpisodeDanmakus(episodeId: Long, dandanEpisodeId: Long?): CatalogResult<List<DanmakuItem>> =
+        runSafe { api.getAllEpisodeDanmakus(episodeId, true, dandanEpisodeId).items.map { it.toDomain() } }
+
+    override suspend fun searchExternalAnimes(query: String): CatalogResult<List<ExternalDanmakuAnime>> =
+        runSafe { api.searchExternalDanmakuAnimes(query.trim()).items.map { it.toDomain() } }
 
     override suspend fun getHeatmap(episodeId: Long, durationSec: Int): CatalogResult<DanmakuHeatmap> =
         runSafe { api.getHeatmap(episodeId, durationSec).toDomain() }

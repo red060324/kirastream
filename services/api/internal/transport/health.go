@@ -32,7 +32,7 @@ func NewAppVersionHandler(latestVersion, downloadURL string) http.HandlerFunc {
 	}
 	changelog := strings.TrimSpace(os.Getenv("KIRASTREAM_RELEASE_CHANGELOG"))
 	if changelog == "" {
-		changelog = "修复播放页与子页面顶部双重状态栏留白；重构推荐页为「热度总榜 / 近期热播 / 高分榜 + 题材筛选弹窗」并支持排序与题材自由叠加；修复推荐流分页截断问题，恢复无限下拉刷番。"
+		changelog = "接入弹弹play 开放弹幕网络（聚合 BiliBili / 巴哈姆特 / 弹弹play 与 KiraStream 社区弹幕），新增 4 源可见弹幕过滤开关与播放页手动匹配弹幕源弹窗。"
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {

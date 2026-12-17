@@ -1,9 +1,11 @@
 package transport
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/red060324/kirastream/services/api/internal/domain"
 )
@@ -16,6 +18,12 @@ type DanmakuUsecase interface {
 
 type fullEpisodeDanmakuUsecase interface {
 	ListEpisode(episodeID int64) ([]domain.DanmakuItem, error)
+}
+
+type externalDanmakuUsecase interface {
+	ListByExternalEpisode(ctx context.Context, episodeID int64, dandanEpisodeID int64, bucket int) ([]domain.DanmakuItem, error)
+	SearchExternalAnimes(ctx context.Context, keyword string) ([]domain.ExternalDanmakuAnime, error)
+	GetExternalAnimeEpisodes(ctx context.Context, animeID int64) (*domain.ExternalDanmakuAnime, error)
 }
 
 type DanmakuBucketResponse struct {
@@ -35,10 +43,49 @@ func NewDanmakuHandler(uc DanmakuUsecase, hub *DanmakuHub) *DanmakuHandler {
 }
 
 func (h *DanmakuHandler) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/danmaku-sources/search", h.handleExternalSearch)
+	mux.HandleFunc("GET /api/v1/danmaku-sources/anime/{animeId}", h.handleExternalAnimeEpisodes)
 	mux.HandleFunc("GET /api/v1/danmaku/{episodeId}", h.handleListBucket)
 	mux.HandleFunc("POST /api/v1/danmaku/{episodeId}", h.handleSend)
 	mux.HandleFunc("GET /api/v1/danmaku/{episodeId}/heatmap", h.handleHeatmap)
 	mux.HandleFunc("GET /api/v1/ws/danmaku/{episodeId}", h.handleWS)
+}
+
+func (h *DanmakuHandler) handleExternalSearch(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []domain.ExternalDanmakuAnime{}})
+		return
+	}
+	extUC, ok := h.uc.(externalDanmakuUsecase)
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []domain.ExternalDanmakuAnime{}})
+		return
+	}
+	items, err := extUC.SearchExternalAnimes(r.Context(), q)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []domain.ExternalDanmakuAnime{}, "warning": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *DanmakuHandler) handleExternalAnimeEpisodes(w http.ResponseWriter, r *http.Request) {
+	animeID, ok := parsePositiveID(w, r.PathValue("animeId"), "animeId")
+	if !ok {
+		return
+	}
+	extUC, ok := h.uc.(externalDanmakuUsecase)
+	if !ok {
+		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Code: "UNAVAILABLE", Message: "external danmaku not enabled"})
+		return
+	}
+	anime, err := extUC.GetExternalAnimeEpisodes(r.Context(), animeID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, anime)
 }
 
 func (h *DanmakuHandler) handleListBucket(w http.ResponseWriter, r *http.Request) {
@@ -46,7 +93,29 @@ func (h *DanmakuHandler) handleListBucket(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
+	var dandanEpID int64
+	if rawExt := strings.TrimSpace(r.URL.Query().Get("dandanEpisodeId")); rawExt != "" {
+		if parsed, err := strconv.ParseInt(rawExt, 10, 64); err == nil && parsed > 0 {
+			dandanEpID = parsed
+		}
+	}
 	if allParam := r.URL.Query().Get("all"); allParam == "1" || allParam == "true" {
+		if dandanEpID > 0 {
+			if extUC, ok := h.uc.(externalDanmakuUsecase); ok {
+				items, err := extUC.ListByExternalEpisode(r.Context(), epID, dandanEpID, -1)
+				if err != nil {
+					writeDomainError(w, err)
+					return
+				}
+				writeJSON(w, http.StatusOK, DanmakuBucketResponse{
+					EpisodeID:    epID,
+					Bucket:       -1,
+					BucketSizeMs: domain.DanmakuBucketSizeMs,
+					Items:        items,
+				})
+				return
+			}
+		}
 		if fullUC, ok := h.uc.(fullEpisodeDanmakuUsecase); ok {
 			items, err := fullUC.ListEpisode(epID)
 			if err != nil {
@@ -72,7 +141,19 @@ func (h *DanmakuHandler) handleListBucket(w http.ResponseWriter, r *http.Request
 		bucket = parsed
 	}
 
-	items, err := h.uc.ListBucket(epID, bucket)
+	var (
+		items []domain.DanmakuItem
+		err   error
+	)
+	if dandanEpID > 0 {
+		if extUC, ok := h.uc.(externalDanmakuUsecase); ok {
+			items, err = extUC.ListByExternalEpisode(r.Context(), epID, dandanEpID, bucket)
+		} else {
+			items, err = h.uc.ListBucket(epID, bucket)
+		}
+	} else {
+		items, err = h.uc.ListBucket(epID, bucket)
+	}
 	if err != nil {
 		writeDomainError(w, err)
 		return

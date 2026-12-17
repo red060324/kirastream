@@ -10,6 +10,13 @@ enum class DanmakuMode(val raw: Int) {
     }
 }
 
+enum class DanmakuSourceOption(val key: String, val label: String) {
+    BILIBILI("bilibili", "BiliBili"),
+    GAMER("gamer", "巴哈姆特"),
+    DANDANPLAY("dandanplay", "弹弹play"),
+    KIRASTREAM("kirastream", "KiraStream"),
+}
+
 data class DanmakuItem(
     val id: Long,
     val episodeId: Long,
@@ -19,7 +26,20 @@ data class DanmakuItem(
     val colorHex: String,
     val content: String,
     val senderName: String,
+    val source: String = DanmakuSourceOption.KIRASTREAM.key,
     val isSpoiler: Boolean = false,
+)
+
+data class ExternalDanmakuEpisode(
+    val episodeId: Long,
+    val episodeTitle: String,
+)
+
+data class ExternalDanmakuAnime(
+    val animeId: Long,
+    val animeTitle: String,
+    val typeDescription: String = "",
+    val episodes: List<ExternalDanmakuEpisode> = emptyList(),
 )
 
 data class DanmakuHeatmap(

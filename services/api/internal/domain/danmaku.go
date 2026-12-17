@@ -39,8 +39,21 @@ type DanmakuItem struct {
 	Color      string      `json:"color"`
 	Content    string      `json:"content"`
 	SenderName string      `json:"senderName"`
+	Source     string      `json:"source,omitempty"`
 	IsSpoiler  bool        `json:"isSpoiler"`
 	CreatedAt  time.Time   `json:"createdAt"`
+}
+
+type ExternalDanmakuEpisode struct {
+	EpisodeID    int64  `json:"episodeId"`
+	EpisodeTitle string `json:"episodeTitle"`
+}
+
+type ExternalDanmakuAnime struct {
+	AnimeID    int64                    `json:"animeId"`
+	AnimeTitle string                   `json:"animeTitle"`
+	TypeDesc   string                   `json:"typeDescription,omitempty"`
+	Episodes   []ExternalDanmakuEpisode `json:"episodes"`
 }
 
 type SendDanmakuInput struct {

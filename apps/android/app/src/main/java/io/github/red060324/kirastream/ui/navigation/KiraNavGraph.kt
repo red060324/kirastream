@@ -383,6 +383,12 @@ fun KiraNavGraph(
             ) { entry ->
                 val sessionId = entry.arguments?.getString("sessionId").orEmpty()
                 val payload = remember(sessionId) { PlaybackSessionStore.get(sessionId) ?: PlaybackLaunchPayload() }
+                val enabledDanmakuSources = buildSet {
+                    if (settings.danmakuSourceBilibili) add("bilibili")
+                    if (settings.danmakuSourceGamer) add("gamer")
+                    if (settings.danmakuSourceDandan) add("dandanplay")
+                    if (settings.danmakuSourceKirastream) add("kirastream")
+                }
                 PlayerScreen(
                     payload = payload,
                     adBlockerEnabled = settings.adBlockerEnabled,
@@ -392,6 +398,7 @@ fun KiraNavGraph(
                     initialDanmakuEnabled = settings.danmakuEnabled,
                     danmakuOpacity = settings.danmakuOpacity,
                     initialSpoilerShield = settings.spoilerShieldEnabled,
+                    initialEnabledDanmakuSources = enabledDanmakuSources,
                     apiBaseUrl = apiBaseUrl,
                     profileId = settings.profileId,
                     danmakuRepository = danmakuRepository,
