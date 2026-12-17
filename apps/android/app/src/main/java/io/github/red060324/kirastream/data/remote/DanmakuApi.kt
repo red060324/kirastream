@@ -17,13 +17,20 @@ interface DanmakuApi {
     suspend fun getBucket(
         @Path("episodeId") episodeId: Long,
         @Query("bucket") bucket: Int,
+        @Query("dandanEpisodeId") dandanEpisodeId: Long? = null,
     ): DanmakuBucketResponseDto
 
     @GET("api/v1/danmaku/{episodeId}")
     suspend fun getAllEpisodeDanmakus(
         @Path("episodeId") episodeId: Long,
         @Query("all") all: Boolean = true,
+        @Query("dandanEpisodeId") dandanEpisodeId: Long? = null,
     ): DanmakuBucketResponseDto
+
+    @GET("api/v1/danmaku-sources/search")
+    suspend fun searchExternalDanmakuAnimes(
+        @Query("q") query: String,
+    ): ExternalDanmakuSearchResponseDto
 
     @POST("api/v1/danmaku/{episodeId}")
     suspend fun sendDanmaku(

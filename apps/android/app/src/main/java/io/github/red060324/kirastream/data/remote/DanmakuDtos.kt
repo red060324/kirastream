@@ -3,6 +3,9 @@ package io.github.red060324.kirastream.data.remote
 import io.github.red060324.kirastream.domain.model.DanmakuHeatmap
 import io.github.red060324.kirastream.domain.model.DanmakuItem
 import io.github.red060324.kirastream.domain.model.DanmakuMode
+import io.github.red060324.kirastream.domain.model.DanmakuSourceOption
+import io.github.red060324.kirastream.domain.model.ExternalDanmakuAnime
+import io.github.red060324.kirastream.domain.model.ExternalDanmakuEpisode
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -15,7 +18,28 @@ data class DanmakuItemDto(
     val color: String = "#FFFFFF",
     val content: String = "",
     val senderName: String = "",
+    val source: String = "",
     val isSpoiler: Boolean = false,
+)
+
+@Serializable
+data class ExternalDanmakuEpisodeDto(
+    val episodeId: Long,
+    val episodeTitle: String = "",
+)
+
+@Serializable
+data class ExternalDanmakuAnimeDto(
+    val animeId: Long,
+    val animeTitle: String = "",
+    val typeDescription: String = "",
+    val episodes: List<ExternalDanmakuEpisodeDto> = emptyList(),
+)
+
+@Serializable
+data class ExternalDanmakuSearchResponseDto(
+    val items: List<ExternalDanmakuAnimeDto> = emptyList(),
+    val warning: String? = null,
 )
 
 @Serializable
@@ -67,7 +91,15 @@ fun DanmakuItemDto.toDomain(): DanmakuItem = DanmakuItem(
     colorHex = color,
     content = content,
     senderName = senderName,
+    source = source.ifBlank { DanmakuSourceOption.KIRASTREAM.key },
     isSpoiler = isSpoiler,
+)
+
+fun ExternalDanmakuAnimeDto.toDomain(): ExternalDanmakuAnime = ExternalDanmakuAnime(
+    animeId = animeId,
+    animeTitle = animeTitle,
+    typeDescription = typeDescription,
+    episodes = episodes.map { ExternalDanmakuEpisode(it.episodeId, it.episodeTitle) },
 )
 
 fun DanmakuHeatmapResponseDto.toDomain(): DanmakuHeatmap = DanmakuHeatmap(

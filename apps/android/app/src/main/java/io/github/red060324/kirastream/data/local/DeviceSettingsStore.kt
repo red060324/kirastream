@@ -18,6 +18,10 @@ data class DeviceSettings(
     val danmakuOpacity: Float,
     val danmakuAreaFraction: Float,
     val spoilerShieldEnabled: Boolean,
+    val danmakuSourceBilibili: Boolean,
+    val danmakuSourceGamer: Boolean,
+    val danmakuSourceDandan: Boolean,
+    val danmakuSourceKirastream: Boolean,
     val adBlockerEnabled: Boolean,
     val meteredPrefetchSaverEnabled: Boolean,
     val themeMode: String, // "system" | "light" | "dark"
@@ -80,6 +84,10 @@ class DeviceSettingsStore(context: Context) {
         danmakuOpacity = getDanmakuOpacity(),
         danmakuAreaFraction = getDanmakuAreaFraction(),
         spoilerShieldEnabled = isSpoilerShieldEnabled(),
+        danmakuSourceBilibili = isDanmakuSourceEnabled(KEY_DM_SRC_BILIBILI),
+        danmakuSourceGamer = isDanmakuSourceEnabled(KEY_DM_SRC_GAMER),
+        danmakuSourceDandan = isDanmakuSourceEnabled(KEY_DM_SRC_DANDAN),
+        danmakuSourceKirastream = isDanmakuSourceEnabled(KEY_DM_SRC_KIRASTREAM),
         adBlockerEnabled = isAdBlockerEnabled(),
         meteredPrefetchSaverEnabled = isMeteredPrefetchSaverEnabled(),
         themeMode = getThemeMode(),
@@ -247,6 +255,28 @@ class DeviceSettingsStore(context: Context) {
         emit()
     }
 
+    fun isDanmakuSourceEnabled(key: String): Boolean = prefs.getBoolean(key, true)
+
+    fun setDanmakuSourceBilibili(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DM_SRC_BILIBILI, enabled).apply()
+        emit()
+    }
+
+    fun setDanmakuSourceGamer(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DM_SRC_GAMER, enabled).apply()
+        emit()
+    }
+
+    fun setDanmakuSourceDandan(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DM_SRC_DANDAN, enabled).apply()
+        emit()
+    }
+
+    fun setDanmakuSourceKirastream(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DM_SRC_KIRASTREAM, enabled).apply()
+        emit()
+    }
+
     companion object {
         private const val PREFS_NAME = "kirastream_device_settings"
         private const val KEY_PROFILE_ID = "profile_id"
@@ -259,6 +289,10 @@ class DeviceSettingsStore(context: Context) {
         private const val KEY_DANMAKU_OPACITY = "danmaku_opacity"
         private const val KEY_DANMAKU_AREA = "danmaku_area_fraction"
         private const val KEY_SPOILER_SHIELD = "spoiler_shield_enabled"
+        private const val KEY_DM_SRC_BILIBILI = "danmaku_source_bilibili"
+        private const val KEY_DM_SRC_GAMER = "danmaku_source_gamer"
+        private const val KEY_DM_SRC_DANDAN = "danmaku_source_dandan"
+        private const val KEY_DM_SRC_KIRASTREAM = "danmaku_source_kirastream"
         private const val KEY_AD_BLOCKER = "ad_blocker_enabled"
         private const val KEY_METERED_PREFETCH_SAVER = "metered_prefetch_saver_enabled"
         private const val KEY_THEME_MODE = "theme_mode"

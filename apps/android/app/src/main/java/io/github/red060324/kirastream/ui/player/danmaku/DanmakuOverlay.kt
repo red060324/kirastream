@@ -17,6 +17,7 @@ fun DanmakuOverlay(
     visible: Boolean,
     hideSpoilers: Boolean,
     opacity: Float,
+    enabledSources: Set<String> = emptySet(),
     modifier: Modifier = Modifier,
 ) {
     if (!visible) return
@@ -47,6 +48,7 @@ fun DanmakuOverlay(
 
         for (entry in scheduled) {
             if (hideSpoilers && entry.item.isSpoiler) continue
+            if (enabledSources.isNotEmpty() && entry.item.source !in enabledSources) continue
             val elapsed = positionMs - entry.item.timeMs
             if (elapsed < 0L || elapsed > entry.durationMs) continue
 

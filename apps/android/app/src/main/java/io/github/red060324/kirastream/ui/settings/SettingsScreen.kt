@@ -468,6 +468,31 @@ fun SettingsDetailSubScreen(
                         checked = settings.spoilerShieldEnabled,
                         onCheckedChange = { settingsStore.setSpoilerShieldEnabled(it) },
                     )
+                    KiraPreferenceGroupHeader("可见弹幕来源")
+                    KiraSwitchPreferenceRow(
+                        title = "BiliBili",
+                        subtitle = "显示通过弹弹play 聚合的 B 站弹幕",
+                        checked = settings.danmakuSourceBilibili,
+                        onCheckedChange = { settingsStore.setDanmakuSourceBilibili(it) },
+                    )
+                    KiraSwitchPreferenceRow(
+                        title = "巴哈姆特 (Gamer)",
+                        subtitle = "显示通过弹弹play 聚合的巴哈姆特动画疯弹幕",
+                        checked = settings.danmakuSourceGamer,
+                        onCheckedChange = { settingsStore.setDanmakuSourceGamer(it) },
+                    )
+                    KiraSwitchPreferenceRow(
+                        title = "弹弹play",
+                        subtitle = "显示弹弹play 官方社区弹幕池",
+                        checked = settings.danmakuSourceDandan,
+                        onCheckedChange = { settingsStore.setDanmakuSourceDandan(it) },
+                    )
+                    KiraSwitchPreferenceRow(
+                        title = "KiraStream 社区",
+                        subtitle = "显示 KiraStream 自有实时弹幕",
+                        checked = settings.danmakuSourceKirastream,
+                        onCheckedChange = { settingsStore.setDanmakuSourceKirastream(it) },
+                    )
                     KiraSliderPreferenceRow(
                         title = "弹幕不透明度",
                         valueLabel = "${(settings.danmakuOpacity * 100).toInt()}%",
@@ -886,6 +911,16 @@ fun SettingsDetailSubScreen(
                         onClick = {
                             runCatching {
                                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(RELEASES_URL)))
+                            }
+                        },
+                    )
+                    KiraPreferenceRow(
+                        icon = Icons.Rounded.Subtitles,
+                        title = "弹幕数据支持：弹弹play 开放弹幕网络",
+                        subtitle = "https://www.dandanplay.com/",
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.dandanplay.com/")))
                             }
                         },
                     )

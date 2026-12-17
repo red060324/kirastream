@@ -1,12 +1,14 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"github.com/red060324/kirastream/services/api/internal/domain"
@@ -33,14 +35,28 @@ type DanmakuBroadcaster interface {
 	BroadcastDanmaku(item domain.DanmakuItem)
 }
 
+// ExternalDanmakuProvider fetches aggregated public danmaku pools (e.g. DanDanPlay OpenAPI: BiliBili + Gamer + DanDanPlay).
+type ExternalDanmakuProvider interface {
+	Enabled() bool
+	FetchEpisodeCommentsByBgm(ctx context.Context, bgmID int64, episodeNum int, targetEpisodeID int64) ([]domain.DanmakuItem, error)
+	FetchCommentsByDanDanEpisode(ctx context.Context, dandanEpisodeID int64, targetEpisodeID int64) ([]domain.DanmakuItem, error)
+	SearchAnimes(ctx context.Context, keyword string) ([]domain.ExternalDanmakuAnime, error)
+	FetchAnimeEpisodes(ctx context.Context, animeID int64) (*domain.ExternalDanmakuAnime, error)
+}
+
 type DanmakuService struct {
 	store       DanmakuStore
 	broadcaster DanmakuBroadcaster
+	external    ExternalDanmakuProvider
 
 	// Lock-free atomic pointer swap for hot-reloading AC-automaton banned word dictionaries.
 	matcherPtr atomic.Pointer[acfilter.Matcher]
 	wordsMu    sync.Mutex
 	words      map[string]struct{}
+}
+
+func (s *DanmakuService) SetExternalProvider(provider ExternalDanmakuProvider) {
+	s.external = provider
 }
 
 func NewDanmakuService(store DanmakuStore, filter *acfilter.Matcher, broadcaster DanmakuBroadcaster) *DanmakuService {
@@ -172,8 +188,12 @@ func (s *DanmakuService) Send(input domain.SendDanmakuInput) (domain.DanmakuItem
 		Color:      strings.ToUpper(color),
 		Content:    content,
 		SenderName: sender,
+		Source:     "kirastream",
 		IsSpoiler:  isSpoiler,
 	})
+	if saved.Source == "" {
+		saved.Source = "kirastream"
+	}
 
 	if s.broadcaster != nil {
 		s.broadcaster.BroadcastDanmaku(saved)
@@ -185,21 +205,140 @@ func (s *DanmakuService) ListBucket(episodeID int64, bucket int) ([]domain.Danma
 	if episodeID <= 0 || bucket < 0 {
 		return nil, fmt.Errorf("%w: invalid episodeId or bucket", domain.ErrInvalidParam)
 	}
-	return s.store.ListByBucket(episodeID, bucket), nil
+	local := tagLocalSource(s.store.ListByBucket(episodeID, bucket))
+	ext := s.fetchAutoExternal(episodeID)
+	if len(ext) == 0 {
+		return local, nil
+	}
+	merged := make([]domain.DanmakuItem, 0, len(local)+len(ext)/4)
+	merged = append(merged, local...)
+	for _, item := range ext {
+		if item.TimeBucket == bucket {
+			merged = append(merged, item)
+		}
+	}
+	sort.Slice(merged, func(i, j int) bool { return merged[i].TimeMs < merged[j].TimeMs })
+	return merged, nil
 }
 
 func (s *DanmakuService) ListEpisode(episodeID int64) ([]domain.DanmakuItem, error) {
 	if episodeID <= 0 {
 		return nil, fmt.Errorf("%w: invalid episodeId", domain.ErrInvalidParam)
 	}
+	var local []domain.DanmakuItem
 	if el, ok := s.store.(episodeLister); ok {
-		return el.ListEpisode(episodeID), nil
+		local = el.ListEpisode(episodeID)
+	} else {
+		local = make([]domain.DanmakuItem, 0, 128)
+		for b := 0; b < 16; b++ {
+			local = append(local, s.store.ListByBucket(episodeID, b)...)
+		}
 	}
-	out := make([]domain.DanmakuItem, 0, 128)
-	for b := 0; b < 16; b++ {
-		out = append(out, s.store.ListByBucket(episodeID, b)...)
+	local = tagLocalSource(local)
+	ext := s.fetchAutoExternal(episodeID)
+	if len(ext) == 0 {
+		return local, nil
 	}
-	return out, nil
+	merged := make([]domain.DanmakuItem, 0, len(local)+len(ext))
+	merged = append(merged, local...)
+	merged = append(merged, ext...)
+	sort.Slice(merged, func(i, j int) bool { return merged[i].TimeMs < merged[j].TimeMs })
+	return merged, nil
+}
+
+func (s *DanmakuService) ListByExternalEpisode(ctx context.Context, episodeID int64, dandanEpisodeID int64, bucket int) ([]domain.DanmakuItem, error) {
+	if episodeID <= 0 {
+		return nil, fmt.Errorf("%w: invalid episodeId", domain.ErrInvalidParam)
+	}
+	var local []domain.DanmakuItem
+	if bucket >= 0 {
+		local = tagLocalSource(s.store.ListByBucket(episodeID, bucket))
+	} else {
+		if el, ok := s.store.(episodeLister); ok {
+			local = tagLocalSource(el.ListEpisode(episodeID))
+		}
+	}
+	if s.external == nil || !s.external.Enabled() || dandanEpisodeID <= 0 {
+		return local, nil
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	ext, err := s.external.FetchCommentsByDanDanEpisode(fetchCtx, dandanEpisodeID, episodeID)
+	if err != nil || len(ext) == 0 {
+		return local, nil
+	}
+	ext = s.sanitizeExternal(ext)
+	merged := make([]domain.DanmakuItem, 0, len(local)+len(ext))
+	merged = append(merged, local...)
+	for _, item := range ext {
+		if bucket < 0 || item.TimeBucket == bucket {
+			merged = append(merged, item)
+		}
+	}
+	sort.Slice(merged, func(i, j int) bool { return merged[i].TimeMs < merged[j].TimeMs })
+	return merged, nil
+}
+
+func (s *DanmakuService) SearchExternalAnimes(ctx context.Context, keyword string) ([]domain.ExternalDanmakuAnime, error) {
+	if s.external == nil || !s.external.Enabled() {
+		return []domain.ExternalDanmakuAnime{}, nil
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	return s.external.SearchAnimes(fetchCtx, keyword)
+}
+
+func (s *DanmakuService) GetExternalAnimeEpisodes(ctx context.Context, animeID int64) (*domain.ExternalDanmakuAnime, error) {
+	if s.external == nil || !s.external.Enabled() {
+		return nil, fmt.Errorf("%w: external danmaku provider not configured", domain.ErrUpstreamUnavailable)
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	return s.external.FetchAnimeEpisodes(fetchCtx, animeID)
+}
+
+func (s *DanmakuService) fetchAutoExternal(episodeID int64) []domain.DanmakuItem {
+	if s.external == nil || !s.external.Enabled() || episodeID <= 100 {
+		return nil
+	}
+	bgmID := episodeID / 100
+	epNum := int(episodeID % 100)
+	if bgmID <= 0 || epNum <= 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	ext, err := s.external.FetchEpisodeCommentsByBgm(ctx, bgmID, epNum, episodeID)
+	if err != nil || len(ext) == 0 {
+		return nil
+	}
+	return s.sanitizeExternal(ext)
+}
+
+func (s *DanmakuService) sanitizeExternal(items []domain.DanmakuItem) []domain.DanmakuItem {
+	matcher := s.matcherPtr.Load()
+	out := make([]domain.DanmakuItem, len(items))
+	for i, item := range items {
+		if matcher != nil {
+			item.Content = matcher.Mask(item.Content)
+		}
+		if !item.IsSpoiler {
+			item.IsSpoiler = spoiler.IsSpoiler(item.Content)
+		}
+		out[i] = item
+	}
+	return out
+}
+
+func tagLocalSource(items []domain.DanmakuItem) []domain.DanmakuItem {
+	out := make([]domain.DanmakuItem, len(items))
+	for i, item := range items {
+		if item.Source == "" {
+			item.Source = "kirastream"
+		}
+		out[i] = item
+	}
+	return out
 }
 
 func (s *DanmakuService) GetHeatmap(episodeID int64, durationSec int) (domain.DanmakuHeatmap, error) {
