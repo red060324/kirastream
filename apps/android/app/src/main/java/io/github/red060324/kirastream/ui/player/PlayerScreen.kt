@@ -224,18 +224,31 @@ fun PlayerScreen(
     var partyErrorMsg by remember { mutableStateOf<String?>(null) }
     var isBuffering by remember { mutableStateOf(false) }
     var showDebouncedBuffering by remember { mutableStateOf(false) }
+    var showSlowBufferSwitch by remember { mutableStateOf(false) }
+    var liveSpeedLabel by remember { mutableStateOf("") }
     var isAutoRetrying by remember { mutableStateOf(false) }
     var playerErrorMsg by remember { mutableStateOf<String?>(null) }
     var activeRetryMode by remember { mutableStateOf(PlaybackRetryMode.DEFAULT) }
     var autoFallbackStep by remember { mutableIntStateOf(0) }
 
-    // Debounce transient sub-550ms buffering (seeks, +85s, segment boundaries) so UI never flickers
+    // Debounce transient sub-550ms buffering; while buffering, refresh live speed and show quick road-switch after 3s.
     LaunchedEffect(isBuffering) {
         if (isBuffering) {
             delay(550L)
             showDebouncedBuffering = true
+            var elapsedMs = 550L
+            while (true) {
+                liveSpeedLabel = KiraMediaCache.formatSpeedLabel(KiraMediaCache.currentSpeedBytesPerSec())
+                if (elapsedMs >= 3_000L) {
+                    showSlowBufferSwitch = true
+                }
+                delay(500L)
+                elapsedMs += 500L
+            }
         } else {
             showDebouncedBuffering = false
+            showSlowBufferSwitch = false
+            liveSpeedLabel = ""
         }
     }
 
@@ -258,6 +271,7 @@ fun PlayerScreen(
             .setLoadControl(KiraMediaCache.buildLoadControl())
             .build()
     }
+    val hlsPrefetcher = remember(context) { HlsParallelPrefetcher(context) }
 
     fun loadStreamWithMode(
         url: String,
@@ -304,19 +318,32 @@ fun PlayerScreen(
             itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
         val mediaItem = itemBuilder.build()
+        val errorPolicy = KiraMediaCache.buildLoadErrorHandlingPolicy()
         val mediaSource = if (useHls) {
             HlsMediaSource.Factory(dataSourceFactory)
                 .setExtractorFactory(KiraMediaCache.buildHlsExtractorFactory())
+                .setLoadErrorHandlingPolicy(errorPolicy)
                 .setAllowChunklessPreparation(true)
                 .createMediaSource(mediaItem)
         } else {
-            DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(mediaItem)
+            DefaultMediaSourceFactory(dataSourceFactory)
+                .setLoadErrorHandlingPolicy(errorPolicy)
+                .createMediaSource(mediaItem)
         }
         exoPlayer.stop()
         exoPlayer.setMediaSource(mediaSource)
         exoPlayer.setPlaybackSpeed(playbackSpeed)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
+        if (useHls) {
+            hlsPrefetcher.startForStream(
+                streamUrl = url,
+                userAgent = ua.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA },
+                headers = headers,
+            )
+        } else {
+            hlsPrefetcher.stop()
+        }
     }
 
     // Kazumi-style in-player episode resolution: sniffing runs right here so episode/road switching is seamless
@@ -646,19 +673,31 @@ fun PlayerScreen(
         }
     }
 
+    // Advance parallel HLS prefetch window ahead of playback position every 1.5s.
+    LaunchedEffect(exoPlayer, hlsPrefetcher, resolvedStreamUrl) {
+        while (true) {
+            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            hlsPrefetcher.onPlaybackPosition(pos)
+            delay(1_500L)
+        }
+    }
+
     // Close danmaku socket when switching episodes
     DisposableEffect(socketClient) {
         onDispose { socketClient.close() }
     }
 
     // Lifecycle-safe teardown
-    DisposableEffect(lifecycleOwner, exoPlayer, watchPartyClient) {
+    DisposableEffect(lifecycleOwner, exoPlayer, watchPartyClient, hlsPrefetcher) {
         val observer = LifecycleEventObserver { _, event ->
             val inPip = activity?.isInPictureInPictureMode == true
             when (event) {
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
                     persistLocalWatchSnapshot()
-                    if (!inPip) exoPlayer.pause()
+                    if (!inPip) {
+                        exoPlayer.pause()
+                        hlsPrefetcher.stop()
+                    }
                 }
                 else -> Unit
             }
@@ -666,6 +705,7 @@ fun PlayerScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             persistLocalWatchSnapshot()
+            hlsPrefetcher.release()
             lifecycleOwner.lifecycle.removeObserver(observer)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             watchPartyClient.shutdown()
@@ -843,11 +883,31 @@ fun PlayerScreen(
                             strokeWidth = 2.5.dp,
                             modifier = Modifier.size(20.dp),
                         )
+                        val bufferLabel = when {
+                            isSniffing -> sniffingHint
+                            liveSpeedLabel.isNotBlank() -> "缓冲中 · $liveSpeedLabel"
+                            else -> "缓冲中…"
+                        }
                         Text(
-                            text = if (isSniffing) sniffingHint else "缓冲中…",
+                            text = bufferLabel,
                             color = Color.White,
                             style = MaterialTheme.typography.labelMedium,
                         )
+                        if (!isSniffing && showSlowBufferSwitch && roads.size > 1) {
+                            TextButton(
+                                onClick = {
+                                    selectedRoadIndex = (selectedRoadIndex + 1) % roads.size
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = "切线路",
+                                    color = KiraAmber,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
                     }
                 }
                 playerErrorMsg?.let { err ->
