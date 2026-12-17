@@ -32,7 +32,7 @@ func NewAppVersionHandler(latestVersion, downloadURL string) http.HandlerFunc {
 	}
 	changelog := strings.TrimSpace(os.Getenv("KIRASTREAM_RELEASE_CHANGELOG"))
 	if changelog == "" {
-		changelog = "推荐热门片库、时间表历史季度与一键排序、浅色/深色晴空蓝主题，以及零敏感权限的浏览器加速更新。"
+		changelog = "新增 HLS 3 路并发预取（Wi-Fi 前瞻 45s / 流量智能节流）、6s 稳态恢复缓冲与 8s 快速重连，并在缓冲提示中展示实时网速与一键切线路。"
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
