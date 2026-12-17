@@ -158,8 +158,8 @@ func (c *BangumiClient) FetchCalendar(ctx context.Context) ([]domain.CalendarDay
 
 // FetchPopular queries Bangumi v0 search subjects for trending/top-rated/tag-filtered anime feeds.
 func (c *BangumiClient) FetchPopular(ctx context.Context, sortMode, tag string, limit, offset int) ([]domain.AnimeSummary, int, error) {
-	if limit <= 0 || limit > 50 {
-		limit = 24
+	if limit <= 0 || limit > 20 {
+		limit = 20
 	}
 	if offset < 0 {
 		offset = 0

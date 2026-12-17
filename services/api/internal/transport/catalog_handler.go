@@ -111,11 +111,14 @@ func (h *CatalogHandler) handlePopular(w http.ResponseWriter, r *http.Request) {
 		sortMode = "heat"
 	}
 	tag := r.URL.Query().Get("tag")
-	limit := 24
+	limit := 20
 	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
-		if parsed, err := strconv.Atoi(rawLimit); err == nil {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 {
 			limit = parsed
 		}
+	}
+	if limit > 20 {
+		limit = 20
 	}
 	offset := 0
 	if rawOffset := r.URL.Query().Get("offset"); rawOffset != "" {
