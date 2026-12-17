@@ -19,7 +19,7 @@ import (
 	"github.com/red060324/kirastream/services/api/internal/transport"
 )
 
-const serverVersion = "1.5.5"
+const serverVersion = "1.5.6"
 
 func buildCatalogProvider() (service.UpstreamCatalogProvider, *repository.BangumiDatasetProvider) {
 	orderRaw := os.Getenv("KIRASTREAM_CATALOG_ORDER")
@@ -247,7 +247,12 @@ func main() {
 	aiSvc := service.NewAiService(hybridIndex, bailianRec)
 	aiHandler := transport.NewAiHandler(aiSvc, adminToken)
 
-	watchPartyHub := transport.NewWatchPartyHub()
+	var wpStore transport.WatchPartyStore
+	if rdb != nil {
+		wpStore = repository.NewRedisWatchPartyStore(rdb)
+		log.Printf("[kirastream-api] WatchParty room persistence active (Redis + 5m empty grace window)")
+	}
+	watchPartyHub := transport.NewWatchPartyHub(wpStore)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", transport.NewHealthHandler(serverVersion))

@@ -32,7 +32,7 @@ func NewAppVersionHandler(latestVersion, downloadURL string) http.HandlerFunc {
 	}
 	changelog := strings.TrimSpace(os.Getenv("KIRASTREAM_RELEASE_CHANGELOG"))
 	if changelog == "" {
-		changelog = "接入弹弹play 开放弹幕网络（聚合 BiliBili / 巴哈姆特 / 弹弹play 与 KiraStream 社区弹幕），新增 4 源可见弹幕过滤开关与播放页手动匹配弹幕源弹窗。"
+		changelog = "全面重构一起看房间可靠性：房间状态持久化到 Redis（重启不丢）、切去 QQ 分享回来自动无感重连不退房、最后一人主动退房立即销毁/断连冻结进度保活 5 分钟，并补齐底部进度条拖动全房同步。"
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
