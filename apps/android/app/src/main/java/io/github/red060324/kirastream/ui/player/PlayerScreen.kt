@@ -603,6 +603,19 @@ fun PlayerScreen(
                     positionMs = pos,
                 )
             }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int,
+            ) {
+                if (reason != Player.DISCONTINUITY_REASON_SEEK) return
+                if (connectedRoomCode == null) return
+                val now = System.currentTimeMillis()
+                if (now < suppressSyncUntilMs) return
+                val targetMs = newPosition.positionMs.coerceAtLeast(0L)
+                watchPartyClient.sendSync(action = "seek", positionMs = targetMs)
+            }
         }
         exoPlayer.addListener(listener)
         onDispose { exoPlayer.removeListener(listener) }
@@ -739,9 +752,14 @@ fun PlayerScreen(
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
                     persistLocalWatchSnapshot()
                     if (!inPip) {
+                        // Suppress sync broadcast when pausing passively due to backgrounding (e.g., QQ share sheet).
+                        suppressSyncUntilMs = System.currentTimeMillis() + 1_500L
                         exoPlayer.pause()
                         hlsPrefetcher.stop()
                     }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    watchPartyClient.reconnectIfNeeded()
                 }
                 else -> Unit
             }
@@ -797,9 +815,6 @@ fun PlayerScreen(
                                 val nextPos = (exoPlayer.currentPosition + 85_000L)
                                     .let { p -> if (exoPlayer.duration > 0L) p.coerceAtMost(exoPlayer.duration) else p }
                                 exoPlayer.seekTo(nextPos)
-                                if (connectedRoomCode != null) {
-                                    watchPartyClient.sendSync("seek", nextPos)
-                                }
                                 gestureHudText = "已快进 +85s (跳过OP)"
                             },
                         ) {
@@ -856,9 +871,6 @@ fun PlayerScreen(
                                             if (dur > 0L) pos.coerceAtMost(dur) else pos
                                         }
                                     exoPlayer.seekTo(target)
-                                    if (connectedRoomCode != null) {
-                                        watchPartyClient.sendSync("seek", target)
-                                    }
                                 }
                                 accumulatedSeekMs = 0L
                             },
@@ -1326,7 +1338,13 @@ fun PlayerScreen(
                                             ) {
                                                 Text("邀请")
                                             }
-                                            TextButton(onClick = { watchPartyClient.disconnectRoom() }) {
+                                            TextButton(
+                                                onClick = {
+                                                    persistLocalWatchSnapshot()
+                                                    watchPartyClient.disconnectRoom()
+                                                    gestureHudText = "已退出房间，进度已保存，可继续单独观看"
+                                                },
+                                            ) {
                                                 Text("退出", color = MaterialTheme.colorScheme.error)
                                             }
                                         }

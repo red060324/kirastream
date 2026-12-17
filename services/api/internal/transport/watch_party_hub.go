@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
@@ -17,12 +18,37 @@ import (
 )
 
 const (
-	roomCodeAlphabet   = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-	roomCodeLen        = 6
-	maxRoomChatHistory = 50
+	roomCodeAlphabet    = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	roomCodeLen         = 6
+	maxRoomChatHistory  = 50
 	maxChatMessageRunes = 300
-	roomIdleTTL        = 12 * time.Hour
+	roomIdleTTL         = 12 * time.Hour
+	emptyRoomGraceTTL   = 5 * time.Minute
 )
+
+// WatchPartyRoomSnapshot is the Redis-serializable representation of a Watch Party room.
+type WatchPartyRoomSnapshot struct {
+	Code       string                  `json:"code"`
+	HostName   string                  `json:"hostName"`
+	EpisodeID  int64                   `json:"episodeId"`
+	Title      string                  `json:"title"`
+	StreamURL  string                  `json:"streamUrl"`
+	Referer    string                  `json:"referer,omitempty"`
+	UserAgent  string                  `json:"userAgent,omitempty"`
+	PositionMs int64                   `json:"positionMs"`
+	IsPlaying  bool                    `json:"isPlaying"`
+	UpdatedAt  time.Time               `json:"updatedAt"`
+	LastActive time.Time               `json:"lastActive"`
+	EmptySince *time.Time              `json:"emptySince,omitempty"`
+	Messages   []WatchPartyChatMessage `json:"messages"`
+}
+
+// WatchPartyStore persists serialized room snapshots across container restarts and mobile disconnects.
+type WatchPartyStore interface {
+	SaveRoomJSON(ctx context.Context, code string, raw []byte, ttl time.Duration) error
+	LoadRoomJSON(ctx context.Context, code string) ([]byte, error)
+	DeleteRoom(ctx context.Context, code string) error
+}
 
 type WatchPartyChatMessage struct {
 	ID        int64  `json:"id"`
@@ -83,11 +109,12 @@ type watchPartyOutbound struct {
 }
 
 type watchPartyClient struct {
-	roomCode  string
-	nickname  string
-	conn      *websocket.Conn
-	send      chan []byte
-	closeOnce sync.Once
+	roomCode      string
+	nickname      string
+	conn          *websocket.Conn
+	send          chan []byte
+	closeOnce     sync.Once
+	explicitLeave atomic.Bool
 }
 
 func (c *watchPartyClient) closeSend() {
@@ -108,8 +135,59 @@ type watchPartyRoom struct {
 	isPlaying  bool
 	updatedAt  time.Time
 	lastActive time.Time
+	emptySince time.Time
 	messages   []WatchPartyChatMessage
 	clients    map[*watchPartyClient]struct{}
+}
+
+func (r *watchPartyRoom) snapshot() WatchPartyRoomSnapshot {
+	msgs := make([]WatchPartyChatMessage, len(r.messages))
+	copy(msgs, r.messages)
+	var emptyPtr *time.Time
+	if !r.emptySince.IsZero() {
+		t := r.emptySince
+		emptyPtr = &t
+	}
+	return WatchPartyRoomSnapshot{
+		Code:       r.code,
+		HostName:   r.hostName,
+		EpisodeID:  r.episodeID,
+		Title:      r.title,
+		StreamURL:  r.streamURL,
+		Referer:    r.referer,
+		UserAgent:  r.userAgent,
+		PositionMs: r.positionMs,
+		IsPlaying:  r.isPlaying,
+		UpdatedAt:  r.updatedAt,
+		LastActive: r.lastActive,
+		EmptySince: emptyPtr,
+		Messages:   msgs,
+	}
+}
+
+func roomFromSnapshot(s *WatchPartyRoomSnapshot) *watchPartyRoom {
+	msgs := make([]WatchPartyChatMessage, len(s.Messages))
+	copy(msgs, s.Messages)
+	var emptySince time.Time
+	if s.EmptySince != nil {
+		emptySince = *s.EmptySince
+	}
+	return &watchPartyRoom{
+		code:       s.Code,
+		hostName:   s.HostName,
+		episodeID:  s.EpisodeID,
+		title:      s.Title,
+		streamURL:  s.StreamURL,
+		referer:    s.Referer,
+		userAgent:  s.UserAgent,
+		positionMs: s.PositionMs,
+		isPlaying:  s.IsPlaying,
+		updatedAt:  s.UpdatedAt,
+		lastActive: s.LastActive,
+		emptySince: emptySince,
+		messages:   msgs,
+		clients:    make(map[*watchPartyClient]struct{}),
+	}
 }
 
 func (r *watchPartyRoom) livePositionMs(now time.Time) int64 {
@@ -157,20 +235,95 @@ func (r *watchPartyRoom) appendMessage(msg WatchPartyChatMessage) {
 type WatchPartyHub struct {
 	mu       sync.RWMutex
 	rooms    map[string]*watchPartyRoom
+	store    WatchPartyStore
 	closed   bool
+	stopCh   chan struct{}
 	msgSeq   atomic.Int64
 	upgrader websocket.Upgrader
+	graceTTL time.Duration
 }
 
-func NewWatchPartyHub() *WatchPartyHub {
-	return &WatchPartyHub{
-		rooms: make(map[string]*watchPartyRoom),
+func NewWatchPartyHub(store ...WatchPartyStore) *WatchPartyHub {
+	var s WatchPartyStore
+	if len(store) > 0 {
+		s = store[0]
+	}
+	h := &WatchPartyHub{
+		rooms:    make(map[string]*watchPartyRoom),
+		store:    s,
+		stopCh:   make(chan struct{}),
+		graceTTL: emptyRoomGraceTTL,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 1024,
 			CheckOrigin:     func(_ *http.Request) bool { return true },
 		},
 	}
+	go h.cleanupLoop()
+	return h
+}
+
+func (h *WatchPartyHub) cleanupLoop() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			h.mu.Lock()
+			expired := h.pruneExpiredLocked(time.Now().UTC())
+			h.mu.Unlock()
+			for _, code := range expired {
+				h.deleteFromStore(code)
+			}
+		case <-h.stopCh:
+			return
+		}
+	}
+}
+
+func (h *WatchPartyHub) saveRoomToStore(snap WatchPartyRoomSnapshot, ttl time.Duration) {
+	if h.store == nil {
+		return
+	}
+	if raw, err := json.Marshal(snap); err == nil {
+		_ = h.store.SaveRoomJSON(context.Background(), snap.Code, raw, ttl)
+	}
+}
+
+func (h *WatchPartyHub) deleteFromStore(code string) {
+	if h.store == nil {
+		return
+	}
+	_ = h.store.DeleteRoom(context.Background(), code)
+}
+
+func (h *WatchPartyHub) getOrLoadRoomLocked(code string, now time.Time) (*watchPartyRoom, bool) {
+	if room, ok := h.rooms[code]; ok {
+		if len(room.clients) == 0 && !room.emptySince.IsZero() && now.Sub(room.emptySince) > h.graceTTL {
+			delete(h.rooms, code)
+			go h.deleteFromStore(code)
+			return nil, false
+		}
+		return room, true
+	}
+	if h.store == nil {
+		return nil, false
+	}
+	raw, err := h.store.LoadRoomJSON(context.Background(), code)
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	var snap WatchPartyRoomSnapshot
+	if json.Unmarshal(raw, &snap) != nil || snap.Code == "" {
+		return nil, false
+	}
+	if snap.EmptySince != nil && now.Sub(*snap.EmptySince) > h.graceTTL {
+		go h.deleteFromStore(code)
+		return nil, false
+	}
+	room := roomFromSnapshot(&snap)
+	h.rooms[code] = room
+	return room, true
 }
 
 func (h *WatchPartyHub) Close() {
@@ -180,6 +333,7 @@ func (h *WatchPartyHub) Close() {
 		return
 	}
 	h.closed = true
+	close(h.stopCh)
 	for code, room := range h.rooms {
 		for c := range room.clients {
 			c.closeSend()
@@ -195,8 +349,26 @@ func (h *WatchPartyHub) Close() {
 func (h *WatchPartyHub) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/watch-party/rooms", h.handleCreateRoom)
 	mux.HandleFunc("GET /api/v1/watch-party/rooms/{code}", h.handleGetRoom)
+	mux.HandleFunc("POST /api/v1/watch-party/rooms/{code}/leave", h.handleExplicitLeaveHTTP)
 	mux.HandleFunc("GET /api/v1/watch-party/join", h.handleJoinLandingPage)
 	mux.HandleFunc("GET /api/v1/watch-party/ws", h.handleWebSocket)
+}
+
+func (h *WatchPartyHub) handleExplicitLeaveHTTP(w http.ResponseWriter, r *http.Request) {
+	code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))
+	h.mu.Lock()
+	room, ok := h.rooms[code]
+	destroyed := false
+	if ok && len(room.clients) == 0 {
+		delete(h.rooms, code)
+		destroyed = true
+	}
+	h.mu.Unlock()
+	if destroyed || !ok {
+		// If room only existed in Redis (0 online clients), delete it too.
+		h.deleteFromStore(code)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"roomCode": code, "destroyed": destroyed})
 }
 
 func (h *WatchPartyHub) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
@@ -245,7 +417,10 @@ func (h *WatchPartyHub) handleCreateRoom(w http.ResponseWriter, r *http.Request)
 	}
 	h.rooms[code] = room
 	view := room.view(now)
+	snap := room.snapshot()
 	h.mu.Unlock()
+
+	h.saveRoomToStore(snap, roomIdleTTL)
 
 	deepLink := fmt.Sprintf("kirastream://watch?room=%s", code)
 	scheme := "http"
@@ -272,13 +447,13 @@ func (h *WatchPartyHub) handleGetRoom(w http.ResponseWriter, r *http.Request) {
 	code := strings.ToUpper(strings.TrimSpace(r.PathValue("code")))
 	now := time.Now().UTC()
 
-	h.mu.RLock()
-	room, ok := h.rooms[code]
+	h.mu.Lock()
+	room, ok := h.getOrLoadRoomLocked(code, now)
 	var view WatchPartyRoomView
 	if ok {
 		view = room.view(now)
 	}
-	h.mu.RUnlock()
+	h.mu.Unlock()
 
 	if !ok {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Code: "NOT_FOUND", Message: "房间不存在或已过期"})
@@ -292,12 +467,12 @@ func (h *WatchPartyHub) handleJoinLandingPage(w http.ResponseWriter, r *http.Req
 
 	title := "KiraStream 一起看房间"
 	hostName := "好友"
-	h.mu.RLock()
-	if room, ok := h.rooms[code]; ok {
+	h.mu.Lock()
+	if room, ok := h.getOrLoadRoomLocked(code, time.Now().UTC()); ok {
 		title = room.title
 		hostName = room.hostName
 	}
-	h.mu.RUnlock()
+	h.mu.Unlock()
 
 	safeCode := html.EscapeString(code)
 	safeTitle := html.EscapeString(title)
@@ -376,12 +551,13 @@ func (h *WatchPartyHub) registerClient(client *watchPartyClient) bool {
 		h.mu.Unlock()
 		return false
 	}
-	room, ok := h.rooms[client.roomCode]
+	room, ok := h.getOrLoadRoomLocked(client.roomCode, now)
 	if !ok {
 		h.mu.Unlock()
 		return false
 	}
 	room.clients[client] = struct{}{}
+	room.emptySince = time.Time{}
 	room.lastActive = now
 	joinMsg := WatchPartyChatMessage{
 		ID:        h.msgSeq.Add(1),
@@ -393,6 +569,7 @@ func (h *WatchPartyHub) registerClient(client *watchPartyClient) bool {
 	room.appendMessage(joinMsg)
 
 	view := room.view(now)
+	snap := room.snapshot()
 	history := make([]WatchPartyChatMessage, len(room.messages))
 	copy(history, room.messages)
 	count := len(room.clients)
@@ -404,6 +581,8 @@ func (h *WatchPartyHub) registerClient(client *watchPartyClient) bool {
 		}
 	}
 	h.mu.Unlock()
+
+	h.saveRoomToStore(snap, roomIdleTTL)
 
 	// Send initial room_state to joining client
 	if initBytes, err := json.Marshal(watchPartyOutbound{
@@ -450,6 +629,28 @@ func (h *WatchPartyHub) unregisterClient(client *watchPartyClient) {
 	room.lastActive = now
 	client.closeSend()
 
+	count := len(room.clients)
+	if count == 0 {
+		if client.explicitLeave.Load() {
+			// Last member explicitly left: destroy room immediately.
+			delete(h.rooms, client.roomCode)
+			h.mu.Unlock()
+			h.deleteFromStore(client.roomCode)
+			return
+		}
+		// Unintentional disconnect (e.g., switched to QQ / network drop):
+		// Freeze playback clock at the exact disconnect position and enter 5-minute grace window.
+		room.positionMs = room.livePositionMs(now)
+		room.isPlaying = false
+		room.updatedAt = now
+		room.emptySince = now
+		snap := room.snapshot()
+		grace := h.graceTTL
+		h.mu.Unlock()
+		h.saveRoomToStore(snap, grace)
+		return
+	}
+
 	leaveMsg := WatchPartyChatMessage{
 		ID:        h.msgSeq.Add(1),
 		Kind:      "system",
@@ -459,12 +660,14 @@ func (h *WatchPartyHub) unregisterClient(client *watchPartyClient) {
 	}
 	room.appendMessage(leaveMsg)
 	view := room.view(now)
-	count := len(room.clients)
+	snap := room.snapshot()
 	peers := make([]*watchPartyClient, 0, count)
 	for c := range room.clients {
 		peers = append(peers, c)
 	}
 	h.mu.Unlock()
+
+	h.saveRoomToStore(snap, roomIdleTTL)
 
 	if len(peers) > 0 {
 		h.sendToClients(peers, watchPartyOutbound{
@@ -506,6 +709,9 @@ func (h *WatchPartyHub) readPump(client *watchPartyClient) {
 			h.handleChatFrame(client, frame.Content)
 		case "sync":
 			h.handleSyncFrame(client, frame.Action, frame.PositionMs)
+		case "leave":
+			client.explicitLeave.Store(true)
+			return
 		}
 	}
 }
@@ -536,11 +742,14 @@ func (h *WatchPartyHub) handleChatFrame(client *watchPartyClient, rawContent str
 	}
 	room.appendMessage(msg)
 	room.lastActive = now
+	snap := room.snapshot()
 	targets := make([]*watchPartyClient, 0, len(room.clients))
 	for c := range room.clients {
 		targets = append(targets, c)
 	}
 	h.mu.Unlock()
+
+	h.saveRoomToStore(snap, roomIdleTTL)
 
 	h.sendToClients(targets, watchPartyOutbound{
 		Type: "chat",
@@ -596,7 +805,10 @@ func (h *WatchPartyHub) handleSyncFrame(client *watchPartyClient, action string,
 		room.appendMessage(m)
 		sysMsg = &m
 	}
+	snap := room.snapshot()
 	h.mu.Unlock()
+
+	h.saveRoomToStore(snap, roomIdleTTL)
 
 	h.sendToClients(peers, watchPartyOutbound{
 		Type: "sync",
@@ -657,12 +869,18 @@ func (h *WatchPartyHub) writePump(client *watchPartyClient) {
 	}
 }
 
-func (h *WatchPartyHub) pruneExpiredLocked(now time.Time) {
+func (h *WatchPartyHub) pruneExpiredLocked(now time.Time) []string {
+	var expired []string
 	for code, room := range h.rooms {
-		if len(room.clients) == 0 && now.Sub(room.lastActive) > roomIdleTTL {
-			delete(h.rooms, code)
+		if len(room.clients) == 0 {
+			if (!room.emptySince.IsZero() && now.Sub(room.emptySince) > h.graceTTL) ||
+				now.Sub(room.lastActive) > roomIdleTTL {
+				delete(h.rooms, code)
+				expired = append(expired, code)
+			}
 		}
 	}
+	return expired
 }
 
 func (h *WatchPartyHub) generateUniqueCodeLocked() string {

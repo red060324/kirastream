@@ -1,6 +1,11 @@
 package io.github.red060324.kirastream.data.remote
 
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -8,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -112,13 +118,27 @@ class WatchPartyClient(
     private val _connectedRoomCode = MutableStateFlow<String?>(null)
     val connectedRoomCode: StateFlow<String?> = _connectedRoomCode.asStateFlow()
 
+    private val _isReconnecting = MutableStateFlow(false)
+    val isReconnecting: StateFlow<Boolean> = _isReconnecting.asStateFlow()
+
     private val _syncEvents = MutableSharedFlow<WsSyncControlDto>(extraBufferCapacity = 32)
     val syncEvents: SharedFlow<WsSyncControlDto> = _syncEvents.asSharedFlow()
 
     private val _initialRoomState = MutableSharedFlow<WatchPartyRoomViewDto>(extraBufferCapacity = 4)
     val initialRoomState: SharedFlow<WatchPartyRoomViewDto> = _initialRoomState.asSharedFlow()
 
+    private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var webSocket: WebSocket? = null
+    private var reconnectJob: Job? = null
+    @Volatile
+    private var activeRoomCode: String? = null
+    @Volatile
+    private var activeNickname: String = "番友"
+    @Volatile
+    private var socketOpen: Boolean = false
+    @Volatile
+    private var manualLeave: Boolean = false
+    private var reconnectAttempt: Int = 0
 
     suspend fun createRoom(req: CreateWatchPartyRequestDto): Result<CreateWatchPartyResponseDto> =
         withContext(Dispatchers.IO) {
@@ -138,25 +158,58 @@ class WatchPartyClient(
         }
 
     fun connectRoom(roomCode: String, nickname: String) {
-        disconnectRoom()
         val normalizedCode = roomCode.trim().uppercase()
         if (normalizedCode.isEmpty()) return
 
+        reconnectJob?.cancel()
+        webSocket?.close(1000, "switch room")
+        webSocket = null
+        socketOpen = false
+
+        manualLeave = false
+        reconnectAttempt = 0
+        activeRoomCode = normalizedCode
+        activeNickname = nickname.trim().ifBlank { "番友" }
+        _connectedRoomCode.value = normalizedCode
+        _isReconnecting.value = false
+        openSocket(normalizedCode, activeNickname)
+    }
+
+    /**
+     * Called on Activity ON_RESUME (e.g., returning from QQ share sheet).
+     * Immediately reconnects to the active room without waiting for backoff timer.
+     */
+    fun reconnectIfNeeded() {
+        val code = activeRoomCode ?: return
+        if (manualLeave || socketOpen) return
+        reconnectJob?.cancel()
+        reconnectAttempt = 0
+        _isReconnecting.value = true
+        openSocket(code, activeNickname)
+    }
+
+    private fun openSocket(normalizedCode: String, nickname: String) {
         val wsBase = apiBaseUrl
             .trimEnd('/')
             .replaceFirst("https://", "wss://")
             .replaceFirst("http://", "ws://")
-        val encodedUser = URLEncoder.encode(nickname.trim().ifBlank { "番友" }, StandardCharsets.UTF_8.name())
+        val encodedUser = URLEncoder.encode(nickname, StandardCharsets.UTF_8.name())
             .replace("+", "%20")
         val request = Request.Builder()
             .url("$wsBase/api/v1/watch-party/ws?room=$normalizedCode&user=$encodedUser")
             .build()
 
-        _connectedRoomCode.value = normalizedCode
         webSocket = httpClient.newWebSocket(
             request,
             object : WebSocketListener() {
-                override fun onMessage(webSocket: WebSocket, text: String) {
+                override fun onOpen(ws: WebSocket, response: Response) {
+                    if (ws !== webSocket) return
+                    socketOpen = true
+                    reconnectAttempt = 0
+                    _isReconnecting.value = false
+                }
+
+                override fun onMessage(ws: WebSocket, text: String) {
                     val frame = runCatching { json.decodeFromString<WatchPartyOutboundDto>(text) }.getOrNull()
                         ?: return
                     when (frame.type) {
@@ -183,19 +236,43 @@ class WatchPartyClient(
                     }
                 }
 
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    if (_connectedRoomCode.value == normalizedCode) {
-                        _connectedRoomCode.value = null
+                override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                    if (ws !== webSocket) return
+                    socketOpen = false
+                    if (!manualLeave && activeRoomCode == normalizedCode) {
+                        scheduleReconnect(normalizedCode)
                     }
                 }
 
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    if (_connectedRoomCode.value == normalizedCode) {
+                override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                    if (ws !== webSocket) return
+                    socketOpen = false
+                    if (response?.code == 404) {
+                        // Room genuinely expired or was destroyed.
+                        activeRoomCode = null
                         _connectedRoomCode.value = null
+                        _isReconnecting.value = false
+                        return
+                    }
+                    if (!manualLeave && activeRoomCode == normalizedCode) {
+                        scheduleReconnect(normalizedCode)
                     }
                 }
             },
         )
+    }
+
+    private fun scheduleReconnect(code: String) {
+        _isReconnecting.value = true
+        reconnectJob?.cancel()
+        val delayMs = (1_000L shl reconnectAttempt.coerceAtMost(3)).coerceAtMost(10_000L)
+        reconnectAttempt++
+        reconnectJob = clientScope.launch {
+            delay(delayMs)
+            if (!manualLeave && activeRoomCode == code && !socketOpen) {
+                openSocket(code, activeNickname)
+            }
+        }
     }
 
     fun sendChat(content: String) {
@@ -217,9 +294,37 @@ class WatchPartyClient(
     }
 
     fun disconnectRoom() {
+        val prevCode = activeRoomCode
+        val wasSocketOpen = socketOpen
+        manualLeave = true
+        activeRoomCode = null
+        socketOpen = false
+        reconnectJob?.cancel()
+        reconnectJob = null
+
+        if (prevCode != null) {
+            runCatching {
+                webSocket?.send(json.encodeToString(WatchPartyInboundDto(type = "leave")))
+            }
+            if (!wasSocketOpen) {
+                // Best-effort HTTP explicit leave in case socket was disconnected when user tapped Leave.
+                clientScope.launch {
+                    runCatching {
+                        val base = apiBaseUrl.trimEnd('/')
+                        val emptyBody = ByteArray(0).toRequestBody(null)
+                        val req = Request.Builder()
+                            .url("$base/api/v1/watch-party/rooms/$prevCode/leave")
+                            .post(emptyBody)
+                            .build()
+                        httpClient.newCall(req).execute().close()
+                    }
+                }
+            }
+        }
         webSocket?.close(1000, "leave watch party")
         webSocket = null
         _connectedRoomCode.value = null
+        _isReconnecting.value = false
         _messages.value = emptyList()
         _members.value = emptyList()
         _onlineCount.value = 0
@@ -227,6 +332,7 @@ class WatchPartyClient(
 
     fun shutdown() {
         disconnectRoom()
+        clientScope.cancel()
         httpClient.dispatcher.executorService.shutdown()
     }
 
