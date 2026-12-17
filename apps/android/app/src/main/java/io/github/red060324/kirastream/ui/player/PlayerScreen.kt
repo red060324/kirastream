@@ -123,11 +123,17 @@ private val PLAYER_SPEEDS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
 private enum class PlayerPanelTab { EPISODES, DANMAKU, WATCH_PARTY }
 
-private enum class PlaybackRetryMode(val refererMode: String, val forceHls: Boolean, val label: String) {
-    DEFAULT("rule", false, "Kazumi默认"),
-    WITH_PAGE_REFERER("page", false, "带播放页Referer"),
-    NO_REFERER("none", false, "无Referer"),
-    FORCE_HLS("none", true, "强制HLS"),
+private enum class PlaybackRetryMode(
+    val refererMode: String,
+    val forceHls: Boolean,
+    val bypassCache: Boolean,
+    val label: String,
+) {
+    DEFAULT("rule", false, false, "Kazumi默认"),
+    WITH_PAGE_REFERER("page", false, false, "带播放页Referer"),
+    NO_REFERER("none", false, false, "无Referer"),
+    FORCE_HLS("none", true, false, "强制HLS"),
+    BYPASS_CACHE("rule", false, true, "直连无缓存"),
 }
 
 @OptIn(UnstableApi::class)
@@ -136,6 +142,7 @@ private enum class PlaybackRetryMode(val refererMode: String, val forceHls: Bool
 fun PlayerScreen(
     payload: PlaybackLaunchPayload,
     adBlockerEnabled: Boolean = true,
+    meteredPrefetchSaverEnabled: Boolean = true,
     defaultPlaybackSpeed: Float = 1.0f,
     autoPlayNext: Boolean = true,
     initialDanmakuEnabled: Boolean = true,
@@ -272,6 +279,10 @@ fun PlayerScreen(
             .build()
     }
     val hlsPrefetcher = remember(context) { HlsParallelPrefetcher(context) }
+    hlsPrefetcher.meteredSaverEnabled = meteredPrefetchSaverEnabled
+    var hasShownMeteredHint by remember { mutableStateOf(false) }
+    var activeStreamHeaders by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var activeStreamUseHls by remember { mutableStateOf(false) }
 
     fun loadStreamWithMode(
         url: String,
@@ -304,15 +315,24 @@ fun PlayerScreen(
             headers["Cookie"] = cookie
         }
 
-        val dataSourceFactory = KiraMediaCache.buildDataSourceFactory(
-            context = context,
-            userAgent = ua.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA },
-            headers = headers,
-        )
         val useHls = mode.forceHls ||
             isHlsHint ||
             url.startsWith("file:", ignoreCase = true) ||
             url.contains("m3u8", ignoreCase = true)
+
+        // Only wrap segmented HLS streams in the 256 MB SimpleCache; progressive MP4 files stream
+        // directly over OkHttp Range (206) so 200MB-2GB files never thrash or corrupt disk cache.
+        val useDiskCache = useHls && !mode.bypassCache
+        val dataSourceFactory = KiraMediaCache.buildDataSourceFactory(
+            context = context,
+            userAgent = ua.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA },
+            headers = headers,
+            useDiskCache = useDiskCache,
+        )
+        activeStreamHeaders = headers.toMap()
+        activeStreamUseHls = useHls
+        hlsPrefetcher.stop()
+
         val itemBuilder = MediaItem.Builder().setUri(url)
         if (useHls) {
             itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -335,15 +355,6 @@ fun PlayerScreen(
         exoPlayer.setPlaybackSpeed(playbackSpeed)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
-        if (useHls) {
-            hlsPrefetcher.startForStream(
-                streamUrl = url,
-                userAgent = ua.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA },
-                headers = headers,
-            )
-        } else {
-            hlsPrefetcher.stop()
-        }
     }
 
     // Kazumi-style in-player episode resolution: sniffing runs right here so episode/road switching is seamless
@@ -477,6 +488,19 @@ fun PlayerScreen(
                 if (playbackState == Player.STATE_READY) {
                     isAutoRetrying = false
                     playerErrorMsg = null
+                    // Start 3-way parallel HLS prefetch ONLY after first frame is ready so it never steals startup bandwidth.
+                    if (activeStreamUseHls && resolvedStreamUrl.isNotBlank()) {
+                        if (meteredPrefetchSaverEnabled && !hasShownMeteredHint && KiraMediaCache.isMeteredNetwork(context)) {
+                            hasShownMeteredHint = true
+                            gestureHudText = "移动数据已启用省流预取，可在播放设置中关闭"
+                        }
+                        hlsPrefetcher.startForStream(
+                            streamUrl = resolvedStreamUrl,
+                            userAgent = resolvedUserAgent.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA },
+                            headers = activeStreamHeaders,
+                            initialPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                        )
+                    }
                     if (!hasAppliedInitialResume &&
                         payload.initialPositionMs > 3_000L &&
                         selectedEpisodeIndex == payload.initialEpisodeIndex &&
@@ -527,6 +551,14 @@ fun PlayerScreen(
                     autoFallbackStep = 2
                     isAutoRetrying = true
                     loadStreamWithMode(resolvedStreamUrl, resolvedReferer, resolvedUserAgent, resolvedCookie, true, PlaybackRetryMode.FORCE_HLS)
+                    return
+                }
+                if (autoFallbackStep <= 2 && !activeRetryMode.bypassCache &&
+                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+                ) {
+                    autoFallbackStep = 3
+                    isAutoRetrying = true
+                    loadStreamWithMode(resolvedStreamUrl, resolvedReferer, resolvedUserAgent, resolvedCookie, resolvedIsHls, PlaybackRetryMode.BYPASS_CACHE)
                     return
                 }
 

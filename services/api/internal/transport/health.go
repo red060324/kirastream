@@ -32,7 +32,7 @@ func NewAppVersionHandler(latestVersion, downloadURL string) http.HandlerFunc {
 	}
 	changelog := strings.TrimSpace(os.Getenv("KIRASTREAM_RELEASE_CHANGELOG"))
 	if changelog == "" {
-		changelog = "新增 HLS 3 路并发预取（Wi-Fi 前瞻 45s / 流量智能节流）、6s 稳态恢复缓冲与 8s 快速重连，并在缓冲提示中展示实时网速与一键切线路。"
+		changelog = "修复大文件 MP4（尾部 moov / Cloudflare 冷回源）播放失败问题：按格式分流（MP4 直连 Range 播放、HLS 走本地缓存 3 路并发预取）、主播放器超时放宽至 25s、首帧就绪后启动预取防抢网，并清理详情页调试入口。"
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {

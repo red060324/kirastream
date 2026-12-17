@@ -19,6 +19,7 @@ data class DeviceSettings(
     val danmakuAreaFraction: Float,
     val spoilerShieldEnabled: Boolean,
     val adBlockerEnabled: Boolean,
+    val meteredPrefetchSaverEnabled: Boolean,
     val themeMode: String, // "system" | "light" | "dark"
     val themeSeed: String, // "sky" | "sakura" | "matcha" | "violet" | "teal" | "crimson" | "amber"
     val useDynamicColor: Boolean,
@@ -80,6 +81,7 @@ class DeviceSettingsStore(context: Context) {
         danmakuAreaFraction = getDanmakuAreaFraction(),
         spoilerShieldEnabled = isSpoilerShieldEnabled(),
         adBlockerEnabled = isAdBlockerEnabled(),
+        meteredPrefetchSaverEnabled = isMeteredPrefetchSaverEnabled(),
         themeMode = getThemeMode(),
         themeSeed = getThemeSeed(),
         useDynamicColor = isDynamicColorEnabled(),
@@ -238,6 +240,13 @@ class DeviceSettingsStore(context: Context) {
         emit()
     }
 
+    fun isMeteredPrefetchSaverEnabled(): Boolean = prefs.getBoolean(KEY_METERED_PREFETCH_SAVER, true)
+
+    fun setMeteredPrefetchSaverEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_METERED_PREFETCH_SAVER, enabled).apply()
+        emit()
+    }
+
     companion object {
         private const val PREFS_NAME = "kirastream_device_settings"
         private const val KEY_PROFILE_ID = "profile_id"
@@ -251,6 +260,7 @@ class DeviceSettingsStore(context: Context) {
         private const val KEY_DANMAKU_AREA = "danmaku_area_fraction"
         private const val KEY_SPOILER_SHIELD = "spoiler_shield_enabled"
         private const val KEY_AD_BLOCKER = "ad_blocker_enabled"
+        private const val KEY_METERED_PREFETCH_SAVER = "metered_prefetch_saver_enabled"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_THEME_SEED = "theme_seed"
         private const val KEY_DYNAMIC_COLOR = "use_dynamic_color"

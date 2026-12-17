@@ -432,6 +432,12 @@ fun SettingsDetailSubScreen(
                         checked = settings.autoPlayNext,
                         onCheckedChange = { settingsStore.setAutoPlayNextEnabled(it) },
                     )
+                    KiraSwitchPreferenceRow(
+                        title = "移动数据省流预取",
+                        subtitle = "使用 4G/5G 流量时仅向前预取 25 秒（2 路并发）；关闭后与 Wi-Fi 一致（45 秒 / 3 路并发）",
+                        checked = settings.meteredPrefetchSaverEnabled,
+                        onCheckedChange = { settingsStore.setMeteredPrefetchSaverEnabled(it) },
+                    )
                     KiraPreferenceGroupHeader("流媒体嗅探")
                     KiraSwitchPreferenceRow(
                         title = "嗅探器静态资源与广告拦截",

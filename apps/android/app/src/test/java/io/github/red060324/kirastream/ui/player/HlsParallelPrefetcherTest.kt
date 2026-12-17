@@ -66,16 +66,17 @@ class HlsParallelPrefetcherTest {
         }
 
         // At 13s we are inside segment index 2 (12s..18s).
-        // Wi-Fi target = 45s -> 8 segments (8 * 6s = 48s >= 45s), starting at index 3 (skipping index 2).
+        // Skip both index 2 (playing) and index 3 (next up for ExoPlayer), start at index 4.
+        // Wi-Fi target = 45s -> 8 segments (8 * 6s = 48s >= 45s), indices 4..11.
         val wifiTargets = HlsParallelPrefetcher.selectPrefetchWindow(segments, positionMs = 13_000L, isMetered = false)
         assertEquals(8, wifiTargets.size)
-        assertEquals(3, wifiTargets.first().index)
-        assertEquals(10, wifiTargets.last().index)
+        assertEquals(4, wifiTargets.first().index)
+        assertEquals(11, wifiTargets.last().index)
 
-        // Metered target = 12s (max 2 segments) -> indices 3 and 4 only.
+        // Metered target = 25s (max 5 segments) -> 5 * 6s = 30s >= 25s -> indices 4..8.
         val meteredTargets = HlsParallelPrefetcher.selectPrefetchWindow(segments, positionMs = 13_000L, isMetered = true)
-        assertEquals(2, meteredTargets.size)
-        assertEquals(3, meteredTargets.first().index)
-        assertEquals(4, meteredTargets.last().index)
+        assertEquals(5, meteredTargets.size)
+        assertEquals(4, meteredTargets.first().index)
+        assertEquals(8, meteredTargets.last().index)
     }
 }

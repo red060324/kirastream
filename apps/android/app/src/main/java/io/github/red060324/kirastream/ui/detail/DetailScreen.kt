@@ -624,14 +624,6 @@ fun DetailScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    IconButton(
-                        onClick = {
-                            diagnosticsFilterRule = null
-                            showDiagnosticsDialog = true
-                        },
-                    ) {
-                        Icon(Icons.Default.BugReport, contentDescription = "全局诊断日志")
-                    }
                 }
 
                 HorizontalDivider(modifier = Modifier.padding(top = 6.dp))
@@ -764,14 +756,6 @@ fun DetailScreen(
                                                     scope.launch {
                                                         searchSingleRule(rule, st.keyword, allowFallbackAlias = false)
                                                     }
-                                                },
-                                            )
-                                            DropdownMenuItem(
-                                                text = { Text("查看此源诊断日志") },
-                                                onClick = {
-                                                    menuOpen = false
-                                                    diagnosticsFilterRule = rule.name
-                                                    showDiagnosticsDialog = true
                                                 },
                                             )
                                         }
@@ -1076,14 +1060,6 @@ fun DetailScreen(
                             onClick = {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                 cm?.setPrimaryClip(ClipData.newPlainText("番名", detailData.anime.displayTitle))
-                            },
-                        )
-                        DetailQuickAction(
-                            icon = Icons.Default.BugReport,
-                            label = "诊断 (${diagnostics.size})",
-                            onClick = {
-                                diagnosticsFilterRule = null
-                                showDiagnosticsDialog = true
                             },
                         )
                     }

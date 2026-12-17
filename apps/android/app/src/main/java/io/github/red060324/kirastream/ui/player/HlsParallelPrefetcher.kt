@@ -48,8 +48,12 @@ internal sealed interface ParsedM3u8 {
 class HlsParallelPrefetcher(
     private val context: Context,
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var activeJob: Job? = null
+    private val parentJob = SupervisorJob()
+    private val scope = CoroutineScope(parentJob + Dispatchers.IO)
+    @Volatile
+    private var streamJob: Job? = null
+    @Volatile
+    private var streamScope: CoroutineScope? = null
     private var activePlaylistUrl: String = ""
     @Volatile
     private var segments: List<HlsSegmentEntry> = emptyList()
@@ -60,15 +64,25 @@ class HlsParallelPrefetcher(
 
     private val inFlightUrls = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val wifiSemaphore = Semaphore(permits = 3)
-    private val meteredSemaphore = Semaphore(permits = 1)
+    private val meteredSemaphore = Semaphore(permits = 2)
+
+    @Volatile
+    var meteredSaverEnabled: Boolean = true
 
     fun startForStream(
         streamUrl: String,
         userAgent: String,
         headers: Map<String, String>,
+        initialPositionMs: Long = 0L,
     ) {
+        if (streamUrl.isBlank()) {
+            stop()
+            return
+        }
+        if (streamUrl == activePlaylistUrl && streamJob?.isActive == true) {
+            return
+        }
         stop()
-        if (streamUrl.isBlank()) return
         if (!streamUrl.contains("m3u8", ignoreCase = true) && !streamUrl.startsWith("file:", ignoreCase = true)) {
             return
         }
@@ -76,13 +90,18 @@ class HlsParallelPrefetcher(
         activeUserAgent = userAgent.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA }
         activeHeaders = headers.toMap()
 
-        activeJob = scope.launch {
+        val childJob = SupervisorJob(parentJob)
+        val childScope = CoroutineScope(childJob + Dispatchers.IO)
+        streamJob = childJob
+        streamScope = childScope
+
+        childScope.launch {
             val resolved = runCatching {
                 resolveMediaSegments(streamUrl, activeUserAgent, activeHeaders)
             }.getOrDefault(emptyList())
             if (resolved.isNotEmpty()) {
                 segments = resolved
-                triggerPrefetchAt(0L)
+                triggerPrefetchAt(initialPositionMs)
             }
         }
     }
@@ -97,7 +116,7 @@ class HlsParallelPrefetcher(
         val currentSegments = segments
         if (currentSegments.isEmpty()) return
 
-        val metered = KiraMediaCache.isMeteredNetwork(context)
+        val metered = meteredSaverEnabled && KiraMediaCache.isMeteredNetwork(context)
         val targets = selectPrefetchWindow(
             segments = currentSegments,
             positionMs = positionMs,
@@ -105,11 +124,12 @@ class HlsParallelPrefetcher(
         )
         if (targets.isEmpty()) return
 
-        val dsFactory = KiraMediaCache.buildDataSourceFactory(
+        val dsFactory = KiraMediaCache.buildPrefetchDataSourceFactory(
             context = context,
             userAgent = activeUserAgent,
             headers = activeHeaders,
-        ) as? CacheDataSource.Factory ?: return
+        ) ?: return
+        val activeStreamScope = streamScope ?: return
 
         val gate = if (metered) meteredSemaphore else wifiSemaphore
         for (seg in targets) {
@@ -121,7 +141,7 @@ class HlsParallelPrefetcher(
             if (isAlreadyCached(cache, seg.url)) continue
             if (!inFlightUrls.add(seg.url)) continue
 
-            scope.launch {
+            activeStreamScope.launch {
                 try {
                     gate.withPermit {
                         if (isAlreadyCached(cache, seg.url)) return@withPermit
@@ -195,15 +215,16 @@ class HlsParallelPrefetcher(
             }
         }
         return runCatching {
-            KiraMediaCache.mediaOkHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            KiraMediaCache.prefetchOkHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) null else resp.body?.string()
             }
         }.getOrNull()
     }
 
     fun stop() {
-        activeJob?.cancel()
-        activeJob = null
+        streamJob?.cancel()
+        streamJob = null
+        streamScope = null
         activePlaylistUrl = ""
         segments = emptyList()
         inFlightUrls.clear()
@@ -217,8 +238,8 @@ class HlsParallelPrefetcher(
     companion object {
         internal const val WIFI_TARGET_PREFETCH_MS = 45_000L
         internal const val WIFI_MAX_SEGMENTS = 10
-        internal const val METERED_TARGET_PREFETCH_MS = 12_000L
-        internal const val METERED_MAX_SEGMENTS = 2
+        internal const val METERED_TARGET_PREFETCH_MS = 25_000L
+        internal const val METERED_MAX_SEGMENTS = 5
 
         internal fun parseM3u8Playlist(baseUrl: String, body: String): ParsedM3u8 {
             val lines = body.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
@@ -292,9 +313,10 @@ class HlsParallelPrefetcher(
             val targetDurationMs = if (isMetered) METERED_TARGET_PREFETCH_MS else WIFI_TARGET_PREFETCH_MS
             val maxSegments = if (isMetered) METERED_MAX_SEGMENTS else WIFI_MAX_SEGMENTS
 
+            // Skip both N (currently playing) and N+1 (next up for ExoPlayer) to avoid any read/write contention.
             val selected = ArrayList<HlsSegmentEntry>(maxSegments)
             var accumulatedMs = 0L
-            for (i in (currentIdx + 1) until segments.size) {
+            for (i in (currentIdx + 2) until segments.size) {
                 val seg = segments[i]
                 selected.add(seg)
                 accumulatedMs += seg.durationMs
