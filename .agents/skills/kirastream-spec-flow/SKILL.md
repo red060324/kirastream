@@ -12,6 +12,8 @@ description: >-
 
 ## 1. Intake & Triage
 
+> **自动提醒钩子**：仓库根目录 `.agents/hooks.json` 已挂载 `PreInvocation` 钩子（`./skills/kirastream-spec-flow/scripts/check_spec_reminder.sh`）。当在 `kirastream` 工作区内开启新需求且当前分支尚无活跃 `specs/*/spec.md` 时，会自动向 Agent 注入无弹窗提醒（用户若明确回复「走 Fast Path / 跳过 spec / 直接改」，同会话该分支将自动静默）。
+
 1. Read `AGENTS.md`, `ARCHITECTURE.md`, and `docs/guidance/spec-driven-development.md` from the repository root.
 2. Inspect relevant neighboring code and active specs under `specs/`. Classify existing code patterns as **reusable standard**, **tech debt**, or **uncertain** (never blindly copy tech debt).
 3. Run focused clarification rounds (at most 3 concise questions per round) until scope, non-goals, edge/degraded behavior, and acceptance criteria are unambiguous.

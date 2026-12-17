@@ -15,7 +15,7 @@
 
 ## 2. 研发工作流（SDD 三档分流）
 
-所有功能开发与重构默认由 `.agents/skills/kirastream-spec-flow/SKILL.md` 驱动：
+所有功能开发与重构默认由 `.agents/skills/kirastream-spec-flow/SKILL.md` 驱动，并由 `.agents/hooks.json`（`PreInvocation` 无弹窗提醒钩子）在未检测到活跃 `specs/*/spec.md` 时自动提示 Agent 提醒用户先走 Spec 流程：
 
 - **Fast Path**：纯样式微调、文案修正、无公共契约与行为变更的局部修复 -> 明确范围后直接修改并跑最小验证。
 - **Lite Spec**：单端内部功能迭代 -> 先产出 `specs/YYYYMMDD-<name>/{spec,tasks,test-plan}.md`，经用户批准后再写生产代码。

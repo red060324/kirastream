@@ -1,0 +1,11 @@
+{
+  "spec-first-reminder": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./skills/kirastream-spec-flow/scripts/check_spec_reminder.sh",
+        "timeout": 5
+      }
+    ]
+  }
+}
