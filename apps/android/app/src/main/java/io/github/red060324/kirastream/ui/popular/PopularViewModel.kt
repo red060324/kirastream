@@ -12,36 +12,33 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-data class PopularCategory(
-    val id: String,
-    val label: String,
-    val sort: String,
-    val tag: String,
-)
+enum class PopularSortOption(val key: String, val label: String) {
+    RECENT("recent", "近期热播"),
+    RANK("rank", "高分榜"),
+    HEAT("heat", "热度总榜"),
+}
 
-val POPULAR_CATEGORIES: List<PopularCategory> = listOf(
-    PopularCategory("heat", "热门趋势", sort = "heat", tag = ""),
-    PopularCategory("recent", "近期热播", sort = "recent", tag = ""),
-    PopularCategory("rank", "高分神作", sort = "rank", tag = ""),
-    PopularCategory("tag_daily", "日常", sort = "heat", tag = "日常"),
-    PopularCategory("tag_fantasy", "奇幻", sort = "heat", tag = "奇幻"),
-    PopularCategory("tag_school", "校园", sort = "heat", tag = "校园"),
-    PopularCategory("tag_comedy", "搞笑", sort = "heat", tag = "搞笑"),
-    PopularCategory("tag_romance", "恋爱", sort = "heat", tag = "恋爱"),
-    PopularCategory("tag_mystery", "悬疑", sort = "heat", tag = "悬疑"),
-    PopularCategory("tag_action", "热血", sort = "heat", tag = "热血"),
-    PopularCategory("tag_original", "原创", sort = "heat", tag = "原创"),
-    PopularCategory("tag_healing", "治愈", sort = "heat", tag = "治愈"),
-    PopularCategory("tag_isekai", "异世界", sort = "heat", tag = "异世界"),
-    PopularCategory("tag_scifi", "科幻", sort = "heat", tag = "科幻"),
-    PopularCategory("tag_yuri", "百合", sort = "heat", tag = "百合"),
-    PopularCategory("tag_ln", "轻改", sort = "heat", tag = "轻改"),
-    PopularCategory("tag_mecha", "机战", sort = "heat", tag = "机战"),
-    PopularCategory("tag_idol", "偶像", sort = "heat", tag = "偶像"),
+val POPULAR_GENRE_TAGS: List<String> = listOf(
+    "日常",
+    "奇幻",
+    "校园",
+    "搞笑",
+    "恋爱",
+    "悬疑",
+    "热血",
+    "原创",
+    "治愈",
+    "异世界",
+    "科幻",
+    "百合",
+    "轻改",
+    "机战",
+    "偶像",
 )
 
 data class PopularUiState(
-    val activeCategory: PopularCategory = POPULAR_CATEGORIES.first(),
+    val activeSort: PopularSortOption = PopularSortOption.RECENT,
+    val activeTag: String = "",
     val items: List<AnimeSummary> = emptyList(),
     val isLoading: Boolean = true,
     val isLoadingMore: Boolean = false,
@@ -60,33 +57,41 @@ class PopularViewModel(
     private var requestToken = 0
 
     init {
-        loadCategory(POPULAR_CATEGORIES.first(), reset = true)
+        loadFeed(PopularSortOption.RECENT, "", reset = true)
     }
 
-    fun selectCategory(category: PopularCategory) {
-        if (_uiState.value.activeCategory.id == category.id && _uiState.value.items.isNotEmpty()) {
-            return
-        }
-        loadCategory(category, reset = true)
+    fun selectSort(sort: PopularSortOption) {
+        val st = _uiState.value
+        if (st.activeSort == sort && st.items.isNotEmpty()) return
+        loadFeed(sort, st.activeTag, reset = true)
+    }
+
+    fun selectTag(tag: String) {
+        val clean = tag.trim()
+        val st = _uiState.value
+        if (st.activeTag == clean && st.items.isNotEmpty()) return
+        loadFeed(st.activeSort, clean, reset = true)
     }
 
     fun refresh() {
-        loadCategory(_uiState.value.activeCategory, reset = true)
+        val st = _uiState.value
+        loadFeed(st.activeSort, st.activeTag, reset = true)
     }
 
     fun loadMore() {
         val state = _uiState.value
         if (state.isLoading || state.isLoadingMore || !state.hasMore) return
-        loadCategory(state.activeCategory, reset = false)
+        loadFeed(state.activeSort, state.activeTag, reset = false)
     }
 
-    private fun loadCategory(category: PopularCategory, reset: Boolean) {
+    private fun loadFeed(sort: PopularSortOption, tag: String, reset: Boolean) {
         val token = ++requestToken
         if (reset) {
             currentOffset = 0
             _uiState.update {
                 it.copy(
-                    activeCategory = category,
+                    activeSort = sort,
+                    activeTag = tag,
                     isLoading = true,
                     isLoadingMore = false,
                     errorMessage = null,
@@ -101,8 +106,8 @@ class PopularViewModel(
         viewModelScope.launch {
             when (
                 val res = repository.getPopular(
-                    sort = category.sort,
-                    tag = category.tag,
+                    sort = sort.key,
+                    tag = tag,
                     limit = PAGE_SIZE,
                     offset = pageOffset,
                 )
@@ -142,7 +147,7 @@ class PopularViewModel(
     }
 
     companion object {
-        private const val PAGE_SIZE = 24
+        private const val PAGE_SIZE = 20
 
         fun factory(repository: CatalogRepository): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {

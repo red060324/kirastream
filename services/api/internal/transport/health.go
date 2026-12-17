@@ -32,7 +32,7 @@ func NewAppVersionHandler(latestVersion, downloadURL string) http.HandlerFunc {
 	}
 	changelog := strings.TrimSpace(os.Getenv("KIRASTREAM_RELEASE_CHANGELOG"))
 	if changelog == "" {
-		changelog = "修复大文件 MP4（尾部 moov / Cloudflare 冷回源）播放失败问题：按格式分流（MP4 直连 Range 播放、HLS 走本地缓存 3 路并发预取）、主播放器超时放宽至 25s、首帧就绪后启动预取防抢网，并清理详情页调试入口。"
+		changelog = "修复播放页与子页面顶部双重状态栏留白；重构推荐页为「热度总榜 / 近期热播 / 高分榜 + 题材筛选弹窗」并支持排序与题材自由叠加；修复推荐流分页截断问题，恢复无限下拉刷番。"
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
