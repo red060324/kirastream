@@ -4,6 +4,16 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
+## Before changing code
+
+Start with [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the
+[development workflow](.agents/skills/kirastream-spec-flow/SKILL.md).
+Run `make agent-check` from the repository root with Python 3 and Git.
+No personal Skill installation is required. For read-only research, keep the
+current checkout. For implementation, clarify scope, create a branch from
+current main, then draft the applicable Spec for review. Wait for explicit
+approval before implementing Lite or Full work.
+
 ## Architecture Overview
 
 KiraStream separates **cloud intelligence** from **local media playback**:

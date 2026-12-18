@@ -12,7 +12,11 @@ description: >-
 
 ## 1. Intake & Triage
 
-> **自动提醒钩子**：仓库根目录 `.agents/hooks.json` 已挂载 `PreInvocation` 钩子（`./skills/kirastream-spec-flow/scripts/check_spec_reminder.sh`）。当在 `kirastream` 工作区内开启新需求且当前分支尚无活跃 `specs/*/spec.md` 时，会自动向 Agent 注入无弹窗提醒（用户若明确回复「走 Fast Path / 跳过 spec / 直接改」，同会话该分支将自动静默）。
+Run `make agent-check` on entry and after switching tasks or branches. Read the
+[check guide](../../../docs/guidance/spec-driven-development.md) for output and
+fallbacks. The shared checker and optional PreInvocation reminder provide advice.
+Always verify the actual user approval and scope yourself. Research, questions and
+requirements discussion need neither a new branch nor a Spec.
 
 1. Read `AGENTS.md`, `ARCHITECTURE.md`, and `docs/guidance/spec-driven-development.md` from the repository root.
 2. Inspect relevant neighboring code and active specs under `specs/`. Classify existing code patterns as **reusable standard**, **tech debt**, or **uncertain** (never blindly copy tech debt).
@@ -22,11 +26,17 @@ description: >-
    - **Lite Spec**: Single-end localized feature (`spec.md`, `tasks.md`, `test-plan.md`).
    - **Full Spec**: Cross-end feature, milestone phase, new DB table / Redis key, OpenAPI / WebSocket / Electron IPC contract change, or WebGL/stream pipeline change (`spec.md`, `plan.md`, `tasks.md`, `test-plan.md`, plus final `report.md`).
 
+Once scope is clear, fetch main and create the appropriate independent branch
+from the updated base **before drafting**. Preserve unrelated work in a separate
+worktree. When resuming, verify the existing branch and Spec instead of recreating
+them. Fast Path applies only to the current change. Never inherit a skip or
+approval from another task.
+
 ## 2. Spec & Architecture Gate (Human Stop Gate)
 
 For `Lite` or `Full` work:
 
-1. Create one authoritative directory `specs/YYYYMMDD-<feature-name>/` using templates from `docs/reference/templates/`. Mark any overlapping older spec `SUPERSEDED`.
+1. Create one authoritative directory `specs/YYYYMMDD-<feature-name>/` using templates from `docs/reference/templates/`. Record `Branch`, `Tier` and `DRAFT`. On approval, mark any replaced spec `SUPERSEDED`.
 2. In `plan.md` (or `spec.md` for Lite), verify all four KiraStream architectural invariants against `docs/reference/engineering-standards.md`:
    - **Cross-End Contract Ownership**: SQL schema, `docs/api/openapi.yaml`, `packages/shared-types`, Go DTOs, and Electron `preload.ts` types align cleanly.
    - **Resource Lifecycle**: Explicit TTL on every new Redis key (`0` is forbidden for undecided TTL); stream `pipeline` teardown on `HTTP 206` disconnect; WebGL texture/shader `dispose()` and `Web Worker` termination on unmount; Go WebSocket goroutine `Context` cancellation.
@@ -45,10 +55,10 @@ For `Lite` or `Full` work:
 
 After approval:
 
-1. **Never commit feature work directly on `main`**: create and switch to a dedicated feature branch first (`git checkout -b feat/<feature-name>` from `main`).
+1. Recheck the branch and the approved scope with `make agent-check`. Never commit feature work directly on `main`.
 2. Implement strictly in **`Contract -> Core Engine/Domain -> Adapter -> UI Wiring`** order using Conventional Commits (`feat(...)`, `fix(...)`, `test(...)`, `docs(...)`).
 3. When touching cross-end contracts, activate `kirastream-contract-bridge`.
-4. If scope, schema, or contract changes mid-flight, **update the active Spec first** before modifying code.
+4. If scope, schema, or contract changes mid-flight, update the Spec first and obtain approval for the change before modifying affected code.
 5. Never place `test-only` branches, temporary hardcoded mocks, `//nolint`, or `@ts-ignore` in production paths.
 
 ## 4. Verification & Evidence Handoff
@@ -56,4 +66,6 @@ After approval:
 1. Activate `kirastream-test-guard` (and `kirastream-media-bench` when touching streaming, danmaku, or WebGL player pipelines).
 2. Run `make pre-merge` and confirm all `[PRE_MERGE]` tasks in `tasks.md` are checked off.
 3. For **Full Specs**, generate `specs/YYYYMMDD-<feature-name>/report.md` from `docs/reference/templates/report.md` with the 5-row Gate Evidence Table (`PASS` / `BLOCKED`). Any `BLOCKED` row blocks completion handoff.
-4. Push the feature branch and open a GitHub Pull Request referencing the active Spec and `report.md` evidence table (merge to `main` only after CI passes).
+4. For Android changes also run the JVM tests and both builds in the [verification guide](../../../docs/guidance/local-verification.md). Record actual outcomes per AC. Unverified required checks are `BLOCKED`. Never mark an unchecked task complete. Set `IMPLEMENTED` only after local requirements pass.
+5. Push the branch and open a PR against main with the Spec, evidence and remaining risks. Link `report.md` for Full. Record the current head and check both CI jobs again after every push. Merge only on green CI with authorization. Respect existing scoped instructions including local-only work.
+6. After merge check applicable deployment runs and health, then fetch main and fast-forward a clean local main. Only clean up this task's merged branches and worktrees when safe. Release only the explicitly authorized version. Never infer release authorization from Spec approval.
