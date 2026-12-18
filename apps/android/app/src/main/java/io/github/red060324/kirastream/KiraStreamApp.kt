@@ -120,7 +120,7 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
-            .addInterceptor(CoverFallbackInterceptor())
+            .addInterceptor(CoverFallbackInterceptor(apiBaseUrlProvider = { settingsStore.getApiBaseUrl() }))
             .build()
 
         return ImageLoader.Builder(context)

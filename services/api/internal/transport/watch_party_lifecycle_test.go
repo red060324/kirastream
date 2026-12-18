@@ -132,3 +132,66 @@ func TestWatchPartyLifecycle_DisconnectFreezesAndExplicitLeaveDestroys(t *testin
 		t.Fatalf("expected room to be deleted from Redis store on explicit leave")
 	}
 }
+
+func TestWatchPartyLifecycle_SameClientTakeoverDeduplicates(t *testing.T) {
+	store := newFakeWPStore()
+	hub := NewWatchPartyHub(store)
+	defer hub.Close()
+
+	now := time.Now().UTC()
+	hub.mu.Lock()
+	hub.rooms["DEDUP1"] = &watchPartyRoom{
+		code:       "DEDUP1",
+		hostName:   "番友_79B9",
+		episodeID:  1,
+		title:      "尼古喵喵",
+		streamURL:  "https://example.com/1.m3u8",
+		positionMs: 12_000,
+		isPlaying:  true,
+		updatedAt:  now,
+		lastActive: now,
+		clients:    make(map[*watchPartyClient]struct{}),
+	}
+	hub.mu.Unlock()
+
+	c1 := &watchPartyClient{roomCode: "DEDUP1", clientID: "dev-79b9", nickname: "番友_79B9", send: make(chan []byte, 8)}
+	if !hub.registerClient(c1) {
+		t.Fatalf("expected c1 to register")
+	}
+
+	// Simulate app returning from QQ and opening a new WS before old TCP times out
+	c2 := &watchPartyClient{roomCode: "DEDUP1", clientID: "dev-79b9", nickname: "番友_79B9", send: make(chan []byte, 8)}
+	if !hub.registerClient(c2) {
+		t.Fatalf("expected c2 to silently take over c1")
+	}
+
+	hub.mu.RLock()
+	room := hub.rooms["DEDUP1"]
+	clientCount := len(room.clients)
+	msgCount := len(room.messages)
+	members := room.view(time.Now().UTC()).Members
+	hub.mu.RUnlock()
+
+	if clientCount != 1 {
+		t.Fatalf("expected deduplicated online count 1, got %d", clientCount)
+	}
+	if len(members) != 1 || members[0] != "番友_79B9" {
+		t.Fatalf("expected single member 番友_79B9, got %v", members)
+	}
+	if msgCount != 1 {
+		t.Fatalf("expected no duplicate join message spam on takeover, got %d messages", msgCount)
+	}
+
+	// Old zombie socket eventually fires unregister -> must NOT remove c2 or freeze room!
+	hub.unregisterClient(c1)
+
+	hub.mu.RLock()
+	roomAfter := hub.rooms["DEDUP1"]
+	afterCount := len(roomAfter.clients)
+	emptySince := roomAfter.emptySince
+	hub.mu.RUnlock()
+
+	if afterCount != 1 || !emptySince.IsZero() {
+		t.Fatalf("expected old replaced client unregister to leave c2 untouched (count=%d emptySince=%v)", afterCount, emptySince)
+	}
+}

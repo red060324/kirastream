@@ -280,8 +280,8 @@ fun PlayerScreen(
     val socketClient = remember(apiBaseUrl, activeEpisodeId) {
         DanmakuSocketClient(apiBaseUrl, activeEpisodeId)
     }
-    val watchPartyClient = remember(apiBaseUrl) {
-        WatchPartyClient(apiBaseUrl)
+    val watchPartyClient = remember(apiBaseUrl, profileId) {
+        WatchPartyClient(apiBaseUrl, clientId = profileId)
     }
 
     val danmakuOnlineCount by socketClient.onlineCount.collectAsStateWithLifecycle()
@@ -339,15 +339,23 @@ fun PlayerScreen(
             url.startsWith("file:", ignoreCase = true) ||
             url.contains("m3u8", ignoreCase = true)
 
-        // Only wrap segmented HLS streams in the 256 MB SimpleCache; progressive MP4 files stream
-        // directly over OkHttp Range (206) so 200MB-2GB files never thrash or corrupt disk cache.
+        // Wrap segmented HLS streams in the 256 MB SimpleCache; use 3-way parallel HTTP Range
+        // chunk prefetching for progressive HTTP MP4 streams so per-connection CDN throttling is bypassed.
         val useDiskCache = useHls && !mode.bypassCache
-        val dataSourceFactory = KiraMediaCache.buildDataSourceFactory(
-            context = context,
-            userAgent = ua.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA },
-            headers = headers,
-            useDiskCache = useDiskCache,
-        )
+        val dataSourceFactory = if (!useHls && !mode.bypassCache && url.startsWith("http", ignoreCase = true)) {
+            KiraMediaCache.buildProgressiveDataSourceFactory(
+                context = context,
+                userAgent = ua.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA },
+                headers = headers,
+            )
+        } else {
+            KiraMediaCache.buildDataSourceFactory(
+                context = context,
+                userAgent = ua.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA },
+                headers = headers,
+                useDiskCache = useDiskCache,
+            )
+        }
         activeStreamHeaders = headers.toMap()
         activeStreamUseHls = useHls
         hlsPrefetcher.stop()
@@ -1007,21 +1015,6 @@ fun PlayerScreen(
                             color = Color.White,
                             style = MaterialTheme.typography.labelMedium,
                         )
-                        if (!isSniffing && showSlowBufferSwitch && roads.size > 1) {
-                            TextButton(
-                                onClick = {
-                                    selectedRoadIndex = (selectedRoadIndex + 1) % roads.size
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            ) {
-                                Text(
-                                    text = "切线路",
-                                    color = KiraAmber,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
-                        }
                     }
                 }
                 playerErrorMsg?.let { err ->

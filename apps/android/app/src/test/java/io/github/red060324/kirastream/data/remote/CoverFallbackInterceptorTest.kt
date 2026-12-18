@@ -48,41 +48,42 @@ class CoverFallbackInterceptorTest {
             .build()
 
     @Test
-    fun fallsBackToDirectBangumiOriginalUrlOnProxy5xx() {
-        val primary = "https://proxy.redverse.top/img/pic/cover/l/f6/0f/604826_2XWRN.jpg"
-        val expectedFallback = "https://lain.bgm.tv/pic/cover/l/f6/0f/604826_2XWRN.jpg"
+    fun routesBangumiCoverThroughEcsPassThroughFirst() {
+        val original = "https://proxy.redverse.top/img/pic/cover/l/f6/0f/604826_2XWRN.jpg"
+        val expectedEcs = "http://121.41.28.41:8080/api/v1/img/pic/cover/l/f6/0f/604826_2XWRN.jpg"
+        val chain = FakeChain(Request.Builder().url(original).build()) { req ->
+            okResponse(req, 200)
+        }
+
+        val resp = CoverFallbackInterceptor(apiBaseUrlProvider = { "http://121.41.28.41:8080/" }).intercept(chain)
+        assertEquals(200, resp.code)
+        assertEquals(listOf(expectedEcs), chain.seenUrls)
+    }
+
+    @Test
+    fun fallsBackToOriginalProxyWhenEcsFails() {
+        val original = "https://proxy.redverse.top/img/pic/cover/l/0b/24/515759_qA1Zc.jpg"
+        val expectedEcs = "http://121.41.28.41:8080/api/v1/img/pic/cover/l/0b/24/515759_qA1Zc.jpg"
+        val chain = FakeChain(Request.Builder().url(original).build()) { req ->
+            if (req.url.toString() == expectedEcs) throw IOException("ecs down")
+            okResponse(req, 200)
+        }
+
+        val resp = CoverFallbackInterceptor(apiBaseUrlProvider = { "http://121.41.28.41:8080" }).intercept(chain)
+        assertEquals(200, resp.code)
+        assertEquals(listOf(expectedEcs, original), chain.seenUrls)
+    }
+
+    @Test
+    fun fallsBackToDirectBangumiWhenNoEcsConfigured() {
+        val primary = "https://proxy.redverse.top/img/pic/cover/l/0b/24/515759_qA1Zc.jpg"
+        val expectedDirect = "https://lain.bgm.tv/pic/cover/l/0b/24/515759_qA1Zc.jpg"
         val chain = FakeChain(Request.Builder().url(primary).build()) { req ->
             if (req.url.toString() == primary) okResponse(req, 502) else okResponse(req, 200)
         }
 
         val resp = CoverFallbackInterceptor().intercept(chain)
         assertEquals(200, resp.code)
-        assertEquals(listOf(primary, expectedFallback), chain.seenUrls)
-    }
-
-    @Test
-    fun fallsBackToDirectBangumiOriginalUrlOnProxyIOException() {
-        val primary = "https://proxy.redverse.top/img/pic/cover/l/0b/24/515759_qA1Zc.jpg"
-        val expectedFallback = "https://lain.bgm.tv/pic/cover/l/0b/24/515759_qA1Zc.jpg"
-        val chain = FakeChain(Request.Builder().url(primary).build()) { req ->
-            if (req.url.toString() == primary) throw IOException("timeout")
-            okResponse(req, 200)
-        }
-
-        val resp = CoverFallbackInterceptor().intercept(chain)
-        assertEquals(200, resp.code)
-        assertEquals(listOf(primary, expectedFallback), chain.seenUrls)
-    }
-
-    @Test
-    fun passesThroughImmediatelyOnPrimary200() {
-        val primary = "https://proxy.redverse.top/img/pic/cover/l/0b/24/515759_qA1Zc.jpg"
-        val chain = FakeChain(Request.Builder().url(primary).build()) { req ->
-            okResponse(req, 200)
-        }
-
-        val resp = CoverFallbackInterceptor().intercept(chain)
-        assertEquals(200, resp.code)
-        assertEquals(listOf(primary), chain.seenUrls)
+        assertEquals(listOf(primary, expectedDirect), chain.seenUrls)
     }
 }

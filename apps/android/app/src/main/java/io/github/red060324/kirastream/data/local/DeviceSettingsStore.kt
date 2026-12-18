@@ -248,7 +248,7 @@ class DeviceSettingsStore(context: Context) {
         emit()
     }
 
-    fun isMeteredPrefetchSaverEnabled(): Boolean = prefs.getBoolean(KEY_METERED_PREFETCH_SAVER, true)
+    fun isMeteredPrefetchSaverEnabled(): Boolean = prefs.getBoolean(KEY_METERED_PREFETCH_SAVER, false)
 
     fun setMeteredPrefetchSaverEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_METERED_PREFETCH_SAVER, enabled).apply()

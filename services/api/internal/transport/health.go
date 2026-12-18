@@ -32,7 +32,7 @@ func NewAppVersionHandler(latestVersion, downloadURL string) http.HandlerFunc {
 	}
 	changelog := strings.TrimSpace(os.Getenv("KIRASTREAM_RELEASE_CHANGELOG"))
 	if changelog == "" {
-		changelog = "全面重构一起看房间可靠性：房间状态持久化到 Redis（重启不丢）、切去 QQ 分享回来自动无感重连不退房、最后一人主动退房立即销毁/断连冻结进度保活 5 分钟，并补齐底部进度条拖动全房同步。"
+		changelog = "上线二次元简约正式桌面图标、杭州 ECS 零缓存 Bangumi 原图封面透传、一起看同设备重连静默接管去重、单文件 MP4 三路并发 Range 预读与 2.5s 快速续播，并净化播放缓冲界面。"
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {

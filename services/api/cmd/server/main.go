@@ -19,7 +19,7 @@ import (
 	"github.com/red060324/kirastream/services/api/internal/transport"
 )
 
-const serverVersion = "1.5.6"
+const serverVersion = "1.5.9"
 
 func buildCatalogProvider() (service.UpstreamCatalogProvider, *repository.BangumiDatasetProvider) {
 	orderRaw := os.Getenv("KIRASTREAM_CATALOG_ORDER")
@@ -253,6 +253,7 @@ func main() {
 		log.Printf("[kirastream-api] WatchParty room persistence active (Redis + 5m empty grace window)")
 	}
 	watchPartyHub := transport.NewWatchPartyHub(wpStore)
+	imageProxyHandler := transport.NewImageProxyHandler(os.Getenv("KIRASTREAM_IMAGE_PROXY_URL"), nil)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", transport.NewHealthHandler(serverVersion))
@@ -266,6 +267,7 @@ func main() {
 	adminHandler.RegisterRoutes(mux)
 	aiHandler.RegisterRoutes(mux)
 	watchPartyHub.RegisterRoutes(mux)
+	imageProxyHandler.RegisterRoutes(mux)
 
 	rateLimiter := transport.NewIPRateLimiter(15, 30)
 	srv := &http.Server{

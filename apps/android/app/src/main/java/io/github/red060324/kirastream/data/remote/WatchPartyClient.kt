@@ -98,6 +98,7 @@ private data class WatchPartyOutboundDto(
  */
 class WatchPartyClient(
     private val apiBaseUrl: String,
+    private val clientId: String = "",
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val httpClient = OkHttpClient.Builder()
@@ -195,8 +196,11 @@ class WatchPartyClient(
             .replaceFirst("http://", "ws://")
         val encodedUser = URLEncoder.encode(nickname, StandardCharsets.UTF_8.name())
             .replace("+", "%20")
+        val clientIdParam = clientId.trim().takeIf { it.isNotEmpty() }?.let { cid ->
+            "&clientId=" + URLEncoder.encode(cid, StandardCharsets.UTF_8.name()).replace("+", "%20")
+        }.orEmpty()
         val request = Request.Builder()
-            .url("$wsBase/api/v1/watch-party/ws?room=$normalizedCode&user=$encodedUser")
+            .url("$wsBase/api/v1/watch-party/ws?room=$normalizedCode&user=$encodedUser$clientIdParam")
             .build()
 
         webSocket = httpClient.newWebSocket(
