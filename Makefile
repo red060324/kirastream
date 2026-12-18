@@ -1,4 +1,4 @@
-.PHONY: agent-check test-agent-check help infra-up infra-down test-go bench-go vet-go test-ts typecheck compliance-scan test-quick pre-merge
+.PHONY: branch-check branch-clean release-check test-lifecycle agent-check test-agent-check help infra-up infra-down test-go bench-go vet-go test-ts typecheck compliance-scan test-quick pre-merge
 
 help: ## 显示所有可用的工程与门禁命令
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -43,3 +43,15 @@ agent-check: ## 查看当前分支的 Spec 状态与下一步
 
 test-agent-check: ## 在独立 Git 仓库中验证通用检查和 Hook
 	@python3 .agents/scripts/test_agent_check.py
+
+branch-check: ## 刷新远端引用并核对本地分支与 PR
+	@python3 -B .agents/scripts/branches.py
+
+branch-clean: ## 默认预览，指定 BRANCH、TIP 和 APPLY=1 执行
+	@python3 -B .agents/scripts/branches.py $(if $(filter 1,$(APPLY)),--apply) $(if $(filter 1,$(WORKTREE)),--worktree)
+
+release-check: ## 只读核验最新正式 APK、校验和、签名与线上 OTA
+	@python3 -B .agents/scripts/release.py check
+
+test-lifecycle: ## 在临时仓库回归分支清理、发版和 OTA
+	@python3 -B .agents/scripts/test_lifecycle.py

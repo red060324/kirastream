@@ -1,138 +1,115 @@
 name: Release Android APK
 
 on:
-  push:
-    tags:
-      - "v*"
-  workflow_dispatch:
-    inputs:
-      api_base_url:
-        description: "Production API Base URL baked into APK (optional)"
-        required: false
-        default: ""
+  workflow_call:
 
 permissions:
   contents: write
+  pull-requests: read
+  actions: read
+
+concurrency:
+  group: kirastream-android-release
+  cancel-in-progress: false
 
 jobs:
-  build-and-release:
-    name: Build Signed Release APK & Publish GitHub Release
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      API_URL: ${{ vars.KIRASTREAM_API_URL }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve merged PR and version
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .agents/scripts/release.py plan
+      - name: Require matching ECS deployment when backend changed
+        if: steps.plan.outputs.ready == 'true'
+        env:
+          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git diff --name-only "$BEFORE" "$GITHUB_SHA" > "$RUNNER_TEMP/changed"
+          if grep -Eq '^(services/api/|deploy/docker-compose\.ecs\.yml$|\.github/workflows/deploy-backend\.yml$)' "$RUNNER_TEMP/changed"; then
+            for i in {1..90}; do
+              result=$(gh run list --workflow deploy-backend.yml --event push --commit "$GITHUB_SHA" --limit 1 --json conclusion --jq '.[0].conclusion // ""')
+              case "$result" in
+                success) exit 0 ;;
+                "") sleep 10 ;;
+                *) echo "Backend deployment: $result"; exit 1 ;;
+              esac
+            done
+            exit 1
+          fi
+      - uses: actions/setup-java@v4
+        if: steps.plan.outputs.ready == 'true'
         with:
           distribution: temurin
           java-version: "17"
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.plan.outputs.ready == 'true' && steps.plan.outputs.resume != 'true'
         with:
           gradle-version: "8.10.2"
-
-      - name: Decode Android Release Keystore (if configured)
-        id: keystore
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      - name: Locate Android validation tools
+        if: steps.plan.outputs.ready == 'true'
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/release.jks"
-            echo "path=${{ runner.temp }}/release.jks" >> "$GITHUB_OUTPUT"
-            echo "signed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "path=" >> "$GITHUB_OUTPUT"
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Run Unit Tests & Build Release APK
+          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          test -x "$tools"
+          echo "BUILD_TOOLS=$(dirname "$tools")" >> "$GITHUB_ENV"
+          test -n "$API_URL"
+      - name: Test and sign APK
+        if: steps.plan.outputs.ready == 'true' && steps.plan.outputs.resume != 'true'
         working-directory: apps/android
         env:
-          KIRASTREAM_KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KIRASTREAM_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
           KIRASTREAM_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KIRASTREAM_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          RELEASE_API_URL: ${{ inputs.api_base_url || vars.KIRASTREAM_API_URL || '' }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          CODE: ${{ steps.plan.outputs.code }}
         run: |
-          EXTRA_ARGS=""
-          if [ -n "$RELEASE_API_URL" ]; then
-            EXTRA_ARGS="-PKIRASTREAM_API_URL=${RELEASE_API_URL}"
-          fi
-          gradle :app:testDebugUnitTest :app:assembleRelease ${EXTRA_ARGS} --no-daemon
-
-      - name: Prepare Release APK Artifact
-        id: artifact
-        run: |
-          TAG_NAME="${GITHUB_REF_NAME:-manual}"
-          APK_SRC="apps/android/app/build/outputs/apk/release/app-release.apk"
-          if [ ! -f "$APK_SRC" ]; then
-            APK_SRC="apps/android/app/build/outputs/apk/release/app-release-unsigned.apk"
-          fi
-          OUT_NAME="KiraStream-${TAG_NAME}.apk"
-          cp "$APK_SRC" "$OUT_NAME"
-          sha256sum "$OUT_NAME" > "${OUT_NAME}.sha256"
-          echo "apk_file=${OUT_NAME}" >> "$GITHUB_OUTPUT"
-          echo "sha_file=${OUT_NAME}.sha256" >> "$GITHUB_OUTPUT"
-
-      - name: Upload APK Workflow Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: kirastream-android-release
-          path: |
-            ${{ steps.artifact.outputs.apk_file }}
-            ${{ steps.artifact.outputs.sha_file }}
-
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            ${{ steps.artifact.outputs.apk_file }}
-            ${{ steps.artifact.outputs.sha_file }}
-
-      - name: Check ECS SSH Secrets
-        id: check_ecs
-        if: startsWith(github.ref, 'refs/tags/v')
+          set -euo pipefail
+          : "${ANDROID_KEYSTORE_BASE64:?}" "${KIRASTREAM_STORE_PASSWORD:?}" "${KIRASTREAM_KEY_ALIAS:?}" "${KIRASTREAM_KEY_PASSWORD:?}"
+          umask 077
+          export KIRASTREAM_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$KIRASTREAM_KEYSTORE_PATH"' EXIT
+          printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KIRASTREAM_KEYSTORE_PATH"
+          test -s "$KIRASTREAM_KEYSTORE_PATH"
+          gradle :app:testDebugUnitTest :app:assembleRelease --no-daemon \
+            "-PKIRASTREAM_API_URL=$API_URL" "-PKIRASTREAM_VERSION_NAME=$VERSION" "-PKIRASTREAM_VERSION_CODE=$CODE"
+      - name: Verify signed build, create tag and publish assets
+        if: steps.plan.outputs.ready == 'true' && steps.plan.outputs.resume != 'true'
         env:
-          ECS_HOST: ${{ secrets.ECS_HOST }}
-          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
-        run: |
-          if [ -n "$ECS_HOST" ] && [ -n "$ECS_SSH_KEY" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Sync OTA Version to ECS Backend
-        if: startsWith(github.ref, 'refs/tags/v') && steps.check_ecs.outputs.enabled == 'true'
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .agents/scripts/release.py publish
+      - name: Verify public assets before OTA
+        id: verified
+        if: steps.plan.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .agents/scripts/release.py verify
+      - name: Sync OTA and roll back on failed health check
+        if: steps.plan.outputs.ready == 'true'
         uses: appleboy/ssh-action@v1.2.0
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          APP_VERSION: ${{ steps.verified.outputs.version }}
+          NOTES64: ${{ steps.verified.outputs.notes }}
+          SCRIPT64: ${{ steps.verified.outputs.script }}
         with:
           host: ${{ secrets.ECS_HOST }}
           username: root
           key: ${{ secrets.ECS_SSH_KEY }}
-          envs: RELEASE_TAG
+          envs: APP_VERSION,NOTES64,SCRIPT64
           script: |
             set -euo pipefail
-            APP_VER="${RELEASE_TAG#v}"
-            REL_URL="https://github.com/red060324/kirastream/releases/tag/${RELEASE_TAG}"
-            if [ -f /etc/kirastream.env ]; then
-              if grep -q '^KIRASTREAM_LATEST_APP_VERSION=' /etc/kirastream.env; then
-                sed -i "s|^KIRASTREAM_LATEST_APP_VERSION=.*|KIRASTREAM_LATEST_APP_VERSION=${APP_VER}|" /etc/kirastream.env
-              else
-                echo "KIRASTREAM_LATEST_APP_VERSION=${APP_VER}" >> /etc/kirastream.env
-              fi
-              if grep -q '^KIRASTREAM_RELEASE_URL=' /etc/kirastream.env; then
-                sed -i "s|^KIRASTREAM_RELEASE_URL=.*|KIRASTREAM_RELEASE_URL=${REL_URL}|" /etc/kirastream.env
-              else
-                echo "KIRASTREAM_RELEASE_URL=${REL_URL}" >> /etc/kirastream.env
-              fi
-              if [ -f /opt/kirastream/docker-compose.ecs.yml ]; then
-                cd /opt/kirastream
-                docker compose -f docker-compose.ecs.yml up -d --force-recreate --no-deps api
-              fi
-            fi
+            printf %s "$SCRIPT64" | base64 -d | python3 -
+      - name: Check live API and update URL
+        if: steps.plan.outputs.ready == 'true'
+        run: python3 -B .agents/scripts/release.py health

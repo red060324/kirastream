@@ -1,0 +1,265 @@
+"""Plan, verify and publish one Android release at a trusted main commit."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit, urljoin
+from urllib.request import urlopen
+import zipfile
+
+import ota
+
+REPO = "red060324/kirastream"
+CERT = "6a11cfb029f9468623dda05048736dcd0347c1b7fd2893b88441ef17af4fe3d8"
+BASELINE = "1.5.11"
+PLAN = Path("release.json")
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def api(path):
+    return json.loads(run("gh", "api", f"repos/{REPO}/{path}"))
+
+
+def policy(labels):
+    selected = [s[8:] for s in labels if s.startswith("release:")]
+    if len(selected) > 1 or any(m not in ("patch", "minor", "major", "skip") for m in selected):
+        raise ValueError("选择一个 release:patch / minor / major / skip 标签")
+    return selected[0] if selected else "skip"
+
+
+def bump(current, code, mode):
+    numbers = list(ota.version(current))
+    if tuple(numbers) < ota.version(BASELINE) or not 161 <= code < 2100000000:
+        raise ValueError("invalid release baseline")
+    i = ["major", "minor", "patch"].index(mode)
+    numbers[i] += 1
+    numbers[i + 1:] = [0] * (2 - i)
+    return ".".join(map(str, numbers)), code + 1
+
+
+def notes(body):
+    text = (body or "").replace("\r\n", "\n")
+    match = re.search(r"^## 用户更新说明[ \t]*\n", text, re.M)
+    if not match:
+        return []
+    section = re.split(r"^#{1,6} ", text[match.end():], maxsplit=1, flags=re.M)[0]
+    items = [line[2:].strip() for line in section.split("\n") if line.startswith("- ")]
+    for item in items:
+        ota.validate(item)
+    return items
+
+
+def output(key, value):
+    if "GITHUB_OUTPUT" in os.environ:
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            print(f"{key}={value}", file=f)
+
+
+def summary(message):
+    print(message)
+    if "GITHUB_STEP_SUMMARY" in os.environ:
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            print(message, file=f)
+
+
+def latest():
+    return api("releases/latest")["tag_name"]
+
+
+def metadata(tag):
+    if not tag.startswith("v"):
+        raise ValueError("invalid release tag")
+    ota.version(tag[1:])
+    if tag == "v" + BASELINE:
+        return dict(version=BASELINE, code=161)
+    data = json.loads(run("curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
+                          "--max-time", "30", "--retry", "3", "--retry-all-errors",
+                          f"https://github.com/{REPO}/releases/download/{tag}/release.json"))
+    if tag != "v" + data["version"] or data["sha"] != run("git", "rev-parse", tag + "^{commit}"):
+        raise ValueError("release metadata mismatch")
+    return data
+
+
+def merged_pr(sha):
+    matched = [p for p in api(f"commits/{sha}/pulls")
+               if p["merged_at"] and p["base"]["ref"] == "main" and p["merge_commit_sha"] == sha]
+    if len(matched) > 1:
+        raise ValueError("ambiguous PR")
+    return matched[0] if matched else None
+
+
+def guard(sha):
+    if (os.environ.get("GITHUB_REF") != "refs/heads/main" or
+            run("git", "rev-parse", "HEAD") != sha or api("commits/main")["sha"] != sha):
+        raise ValueError("release requires current main")
+
+
+def plan():
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    preview = "pull_request" in event
+    sha = os.environ["GITHUB_SHA"]
+    pr = event["pull_request"] if preview else merged_pr(sha)
+    mode = policy([item["name"] for item in pr["labels"]]) if pr else "skip"
+    if mode == "skip":
+        summary("Android · release:skip，不创建版本或发布 APK")
+        return
+    tag = latest()
+    old = metadata(tag)
+    if not preview:
+        guard(sha)
+        if old.get("sha") == sha:
+            PLAN.write_text(json.dumps(old), encoding="utf-8")
+            output("ready", "true")
+            output("resume", "true")
+            summary(f"恢复 {tag} 公开附件验证和 OTA 同步")
+            return
+    # An approved preview must not silently advance to another baseline.
+    if preview:
+        head = pr["head"]["sha"]
+        subprocess.run(["git", "merge-base", "--is-ancestor", tag, head], check=True)
+    else:
+        comparison = api(f"compare/{tag}...{pr['head']['sha']}")
+        if comparison["status"] not in ("identical", "ahead"):
+            raise ValueError("PR base predates latest release")
+    version, code = bump(old["version"], old["code"], mode)
+    current = notes(pr["body"])
+    if not current:
+        raise ValueError("在 PR 的 ## 用户更新说明 下填写 - 开头的用户可见更新")
+    summary(f"Android · {mode} · {tag} → v{version} · versionCode {code}")
+    if preview:
+        return
+    subprocess.run(["git", "merge-base", "--is-ancestor", tag, sha], check=True)
+    previous = run("git", "rev-list", "--first-parent", "--reverse", f"{tag}..{sha}^")
+    lines = []
+    for commit in previous.splitlines():
+        prior = merged_pr(commit)
+        if prior:
+            lines.extend(notes(prior["body"]))
+    lines = list(dict.fromkeys(lines + current))
+    text = "；".join(lines)
+    ota.validate(text)
+    data = dict(version=version, code=code, sha=sha, previous=tag, text=text, changes=lines)
+    PLAN.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    output("version", version)
+    output("code", code)
+    output("ready", "true")
+
+
+def check_apk(path, data, sdk, url):
+    certs = run(str(sdk / "apksigner"), "verify", "--print-certs", str(path))
+    if re.findall(r"Signer #\d+ certificate SHA-256 digest: (\w+)", certs) != [CERT]:
+        raise ValueError("APK signing certificate mismatch")
+    badging = run(str(sdk / "aapt"), "dump", "badging", str(path))
+    expected = "package: name='io.github.red060324.kirastream' versionCode='{}' versionName='{}'".format(
+        data["code"], data["version"])
+    if not badging.startswith(expected):
+        raise ValueError("APK identity mismatch")
+    parsed = urlsplit(url)
+    if (parsed.scheme not in ("https", "http") or parsed.hostname in (None, "localhost", "127.0.0.1", "10.0.2.2")
+            or parsed.username or parsed.query or parsed.fragment):
+        raise ValueError("production API URL required")
+    with zipfile.ZipFile(path) as archive:
+        if not any((url.rstrip("/") + "/").encode() in archive.read(n)
+                   for n in archive.namelist() if re.fullmatch(r"classes\d*\.dex", n)):
+            raise ValueError("APK production API missing")
+
+
+def publish(data, sdk, url):
+    guard(data["sha"])
+    tag = "v" + data["version"]
+    if latest() != data["previous"]:
+        raise ValueError("release baseline changed")
+    apk = Path(f"KiraStream-{tag}.apk")
+    apk.write_bytes(Path("apps/android/app/build/outputs/apk/release/app-release.apk").read_bytes())
+    check_apk(apk, data, sdk, url)
+    digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+    checksum = Path(str(apk) + ".sha256")
+    checksum.write_text(f"{digest}  {apk.name}\n")
+    data["sha256"] = digest
+    PLAN.write_text(json.dumps(data, ensure_ascii=False))
+    body = "\n".join("- " + line for line in data["changes"])
+    # A draft can be resumed only when it belongs to this exact commit.
+    drafts = [r for r in api("releases?per_page=100") if r["tag_name"] == tag]
+    if run("git", "ls-remote", "--tags", "origin", "refs/tags/" + tag):
+        raise ValueError("tag already exists")
+    if drafts:
+        if len(drafts) != 1 or not drafts[0]["draft"] or drafts[0]["target_commitish"] != data["sha"]:
+            raise ValueError("conflicting release")
+        run("gh", "release", "upload", tag, str(apk), str(checksum), str(PLAN), "--clobber")
+    else:
+        run("gh", "release", "create", tag, "--target", data["sha"], "--draft", "--title", tag,
+            "--notes=" + body, str(apk), str(checksum), str(PLAN))
+    guard(data["sha"])
+    if latest() != data["previous"]:
+        raise ValueError("another release was published")
+    run("gh", "release", "edit", tag, "--target", data["sha"], "--notes=" + body, "--draft=false")
+
+
+def verify(data, sdk, url):
+    tag = "v" + data["version"]
+    if latest() != tag:
+        raise ValueError("not latest")
+    with tempfile.TemporaryDirectory() as folder:
+        name = f"KiraStream-{tag}.apk"
+        for asset in (name, name + ".sha256"):
+            run("curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
+                "--max-time", "90", "--retry", "3", "--retry-all-errors",
+                "-o", str(Path(folder) / asset),
+                f"https://github.com/{REPO}/releases/download/{tag}/{asset}")
+        apk = Path(folder) / name
+        digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+        if Path(str(apk) + ".sha256").read_text().strip() != f"{digest}  {name}":
+            raise ValueError("public checksum mismatch")
+        if data.get("sha256", digest) != digest:
+            raise ValueError("uploaded APK mismatch")
+        check_apk(apk, data, sdk, url)
+    summary(f"{tag} 公开 APK 签名、版本、生产地址、SHA-256 通过 · {digest}")
+
+
+def verify_ota(data, url):
+    def get(path):
+        with urlopen(urljoin(url.rstrip("/") + "/", path), timeout=10) as response:
+            return json.load(response)
+    version = data["version"]
+    info = get("api/v1/app/version")
+    if (get("healthz")["status"] != "ok" or info["latestVersion"] != version or
+            info["downloadUrl"] != ota.URL + version or info["changelog"] != data.get("text", info["changelog"])):
+        raise ValueError("OTA mismatch")
+    summary("线上健康和 OTA 通过 · " + version)
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1]
+    if cmd == "plan":
+        plan()
+        sys.exit()
+    url = os.environ["API_URL"]
+    sdk = Path(os.environ.get("BUILD_TOOLS", "."))
+    if cmd == "check":
+        data = metadata(latest())
+        verify(data, sdk, url)
+        verify_ota(data, url)
+        sys.exit()
+    data = json.loads(PLAN.read_text())
+    if cmd == "publish":
+        publish(data, sdk, url)
+    elif cmd == "verify":
+        guard(data["sha"])
+        verify(data, sdk, url)
+        ota.validate(data["text"])
+        output("version", data["version"])
+        output("notes", base64.b64encode(data["text"].encode()).decode())
+        output("script", base64.b64encode(Path(ota.__file__).read_bytes()).decode())
+    elif cmd == "health":
+        verify_ota(data, url)
+    else:
+        raise ValueError(cmd)

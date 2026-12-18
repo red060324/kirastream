@@ -23,3 +23,11 @@ description: >-
 1. **Behavior Over Mocks**: Test observable domain behavior, HTTP/WS handler contracts, Range header byte slicing, and danmaku track layout math. Do not write tautological mock assertions.
 2. **No Silent Zero-Test Pass**: If `go test` outputs `[no test files]` on a changed core package (`service`, `pkg`, `proxy`, `player`), add real unit tests before claiming coverage.
 3. **Compliance Gate**: Always run [compliance_scan.sh](./scripts/compliance_scan.sh) (included in `make pre-merge`) to block leftover `//nolint`, `@ts-ignore`, insecure Electron flags, or temporary test fixtures in production files.
+
+## 3. Release verification
+
+Run `make test-agent-check test-lifecycle` and lint changed Actions workflows with actionlint.
+For Android version changes verify both Gradle builds and test that an unexpected signing certificate fails.
+Check skip, conflicting policies, stale main, failed OTA rollback and same-commit retries.
+The public release check verifies the APK, version, SHA-256, production endpoint and OTA.
+Never create a public release as a test. Distinguish local simulation from live verification in the report.

@@ -5,8 +5,28 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
 
 jobs:
+  release-plan:
+    name: Validate release policy and workflow tools
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: make test-agent-check test-lifecycle
+      - name: Preview Android version
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .agents/scripts/release.py plan
+
   pre-merge-gate:
     name: PRE_MERGE Gate (Compliance + Go + TypeScript)
     runs-on: ubuntu-latest
@@ -57,3 +77,13 @@ jobs:
       - name: Run Android Unit Tests & Build Debug/Release APKs
         working-directory: apps/android
         run: gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [release-plan, pre-merge-gate, android-gate]
+    uses: ./.github/workflows/release-android.yml
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: read
+    secrets: inherit

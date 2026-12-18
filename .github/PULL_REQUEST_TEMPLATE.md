@@ -7,6 +7,14 @@
 
 - 简述本次 PR 解决的问题与主要架构/功能改动。
 
+## 发布策略
+
+选择一个 GitHub 标签 `release:skip` / `release:patch` / `release:minor` / `release:major`。无标签跳过。核对 CI 预览版本和授权后再合并。
+
+## 用户更新说明
+
+<!-- 用 "- " 开头的中文纯文本逐项填写。待下次发布的用户改动也请填写。纯工程改动可留空。 -->
+
 ## PRE_MERGE 门禁核验表 (Gate Evidence)
 
 | Gate 检查项 | 证据 / 命令结果 | Status |
@@ -21,6 +29,6 @@
 ## 验收与后续
 
 - 列出各 AC 的实测结果、未验证场景和风险。必测项缺少证据时填写 BLOCKED，N/A 说明原因。
-- 每次推送后核对当前提交的 PRE_MERGE 与 Android CI。合并前确认授权范围。
+- 每次推送后核对当前提交的 发布预览、PRE_MERGE 与 Android CI。合并前确认授权范围。
 - 合入 main 时，services/api/**、deploy/docker-compose.ecs.yml 或后端部署工作流变更会触发 ECS 部署。记录适用的部署和健康检查结果。
-- v* 标签触发 Android 发布，仅按已授权版本执行。手动触发工作流也须符合授权范围。
+- 主干自动发布后验证签名、OTA 和更新说明。同步主干并执行 make branch-check，核实本次分支与工作树收尾。
