@@ -193,3 +193,5 @@ export interface KiraStreamBridge {
   getAppInfo(): Promise<AppInfo>;
   openExternal(url: string): Promise<boolean>;
 }
+
+export type CoverPath = `pic/${string}` | `r/${400 | 800}/pic/${string}`;

@@ -100,13 +100,14 @@ class CatalogTtlCache(private val cacheRoot: File) {
 
     private val json = Json { ignoreUnknownKeys = true }
 
+    @Synchronized
     fun getCalendar(maxAgeMs: Long = CALENDAR_TTL_MS, allowStale: Boolean = false): List<CalendarDay>? {
         val f = File(cacheRoot, "calendar.json")
         if (!f.exists()) return null
         return runCatching {
             val payload = json.decodeFromString<CachedCalendarPayload>(f.readText())
             val age = System.currentTimeMillis() - payload.savedAtMs
-            if (!allowStale && age > maxAgeMs) return null
+            if (age > retention(f.name) || (!allowStale && age > maxAgeMs)) return null
             payload.days.map { d ->
                 CalendarDay(
                     weekday = d.weekday,
@@ -117,6 +118,7 @@ class CatalogTtlCache(private val cacheRoot: File) {
         }.getOrNull()
     }
 
+    @Synchronized
     fun putCalendar(days: List<CalendarDay>) {
         if (days.isEmpty()) return
         runCatching {
@@ -132,16 +134,18 @@ class CatalogTtlCache(private val cacheRoot: File) {
                 },
             )
             File(cacheRoot, "calendar.json").writeText(json.encodeToString(payload))
+            prune()
         }
     }
 
+    @Synchronized
     fun getDetail(bgmId: Long, maxAgeMs: Long = DETAIL_TTL_MS, allowStale: Boolean = false): AnimeDetail? {
         val f = File(cacheRoot, "detail_$bgmId.json")
         if (!f.exists()) return null
         return runCatching {
             val p = json.decodeFromString<CachedDetailPayload>(f.readText())
             val age = System.currentTimeMillis() - p.savedAtMs
-            if (!allowStale && age > maxAgeMs) return null
+            if (age > retention(f.name) || (!allowStale && age > maxAgeMs)) return null
             AnimeDetail(
                 anime = p.anime.toDomain(),
                 aliases = p.aliases,
@@ -163,6 +167,7 @@ class CatalogTtlCache(private val cacheRoot: File) {
         }.getOrNull()
     }
 
+    @Synchronized
     fun putDetail(detail: AnimeDetail) {
         runCatching {
             cacheRoot.mkdirs()
@@ -187,6 +192,7 @@ class CatalogTtlCache(private val cacheRoot: File) {
         }
     }
 
+    @Synchronized
     fun getSeasonCalendar(
         year: Int,
         season: Int,
@@ -198,7 +204,7 @@ class CatalogTtlCache(private val cacheRoot: File) {
         return runCatching {
             val payload = json.decodeFromString<CachedCalendarPayload>(f.readText())
             val age = System.currentTimeMillis() - payload.savedAtMs
-            if (!allowStale && age > maxAgeMs) return null
+            if (age > retention(f.name) || (!allowStale && age > maxAgeMs)) return null
             payload.days.map { d ->
                 CalendarDay(
                     weekday = d.weekday,
@@ -209,6 +215,7 @@ class CatalogTtlCache(private val cacheRoot: File) {
         }.getOrNull()
     }
 
+    @Synchronized
     fun putSeasonCalendar(year: Int, season: Int, days: List<CalendarDay>) {
         if (days.isEmpty()) return
         runCatching {
@@ -224,9 +231,11 @@ class CatalogTtlCache(private val cacheRoot: File) {
                 },
             )
             File(cacheRoot, "season_${year}_${season}.json").writeText(json.encodeToString(payload))
+            prune()
         }
     }
 
+    @Synchronized
     fun getPopularPage(
         sort: String,
         tag: String,
@@ -238,7 +247,7 @@ class CatalogTtlCache(private val cacheRoot: File) {
         return runCatching {
             val payload = json.decodeFromString<CachedPopularPayload>(f.readText())
             val age = System.currentTimeMillis() - payload.savedAtMs
-            if (!allowStale && age > maxAgeMs) return null
+            if (age > retention(f.name) || (!allowStale && age > maxAgeMs)) return null
             PopularPage(
                 items = payload.items.map { it.toDomain() },
                 hasMore = payload.hasMore,
@@ -246,6 +255,7 @@ class CatalogTtlCache(private val cacheRoot: File) {
         }.getOrNull()
     }
 
+    @Synchronized
     fun putPopularPage(sort: String, tag: String, page: PopularPage) {
         if (page.items.isEmpty()) return
         runCatching {
@@ -256,6 +266,7 @@ class CatalogTtlCache(private val cacheRoot: File) {
                 hasMore = page.hasMore,
             )
             File(cacheRoot, popularCacheFileName(sort, tag)).writeText(json.encodeToString(payload))
+            prune()
         }
     }
 
@@ -265,9 +276,27 @@ class CatalogTtlCache(private val cacheRoot: File) {
         return "popular_$hex.json"
     }
 
+    private fun retention(name: String) = when {
+        name.startsWith("season_") -> 30L
+        name.startsWith("detail_") -> 7L
+        name == "calendar.json" -> 3L
+        else -> 1L
+    } * 86_400_000L
+
+    @Synchronized
+    fun prune(now: Long = System.currentTimeMillis()) {
+        var used = 0L
+        cacheRoot.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }?.forEach {
+            if (now - it.lastModified() > retention(it.name) || used + it.length() > 16L * 1024 * 1024) {
+                it.delete()
+            } else used += it.length()
+        }
+    }
+
     fun cacheSizeBytes(): Long =
         cacheRoot.walkTopDown().filter { it.isFile }.sumOf { it.length() }
 
+    @Synchronized
     fun clear() {
         runCatching { cacheRoot.deleteRecursively() }
     }

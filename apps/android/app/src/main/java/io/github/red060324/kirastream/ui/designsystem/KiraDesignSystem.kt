@@ -215,7 +215,7 @@ fun KiraBackdropHeader(
     Box(modifier = modifier.fillMaxWidth()) {
         if (coverUrl.isNotBlank()) {
             AsyncImage(
-                model = coverUrl,
+                model = previewUrl(coverUrl),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
@@ -245,6 +245,7 @@ fun KiraBackdropHeader(
  */
 @Composable
 fun KiraAnimeGridCard(
+    posterId: Long = 0L,
     title: String,
     subtitle: String = "",
     coverUrl: String,
@@ -254,11 +255,16 @@ fun KiraAnimeGridCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val posters = LocalPosters.current
+    val key = "poster:$posterId"
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick),
+            .clickable {
+                posters.last = PosterSeed(posterId, title, coverUrl, rating, key)
+                onClick()
+            },
     ) {
         Box(
             modifier = Modifier
@@ -276,12 +282,7 @@ fun KiraAnimeGridCard(
                     .size(28.dp),
             )
             if (coverUrl.isNotBlank()) {
-                AsyncImage(
-                    model = coverUrl,
-                    contentDescription = title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
+                Poster(coverUrl, title, key, Modifier.fillMaxSize())
             }
             if (rating > 0.0) {
                 Row(

@@ -44,6 +44,8 @@ class CatalogTtlCacheTest {
             val stale = cache.getPopularPage("recent", "百合", maxAgeMs = -1L, allowStale = true)
             assertNotNull(stale)
             assertEquals(604826L, stale!!.items.first().bgmId)
+            cache.prune(System.currentTimeMillis() + 86_400_001L)
+            assertNull(cache.getPopularPage("recent", "百合", allowStale = true))
         } finally {
             dir.deleteRecursively()
         }

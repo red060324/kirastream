@@ -159,6 +159,11 @@ class CalendarViewModel(
                     errorMessage = null,
                 )
             }
+            if (!forceRefresh) {
+                repository.previewCalendar(if (isCurr) null else targetSeason.year, if (isCurr) null else targetSeason.season)?.let { old ->
+                    _uiState.update { if (it.selectedSeason == targetSeason) it.copy(days = old, isLoading = false) else it }
+                }
+            }
             val res = if (isCurr) {
                 repository.getCalendar(forceRefresh = forceRefresh)
             } else {

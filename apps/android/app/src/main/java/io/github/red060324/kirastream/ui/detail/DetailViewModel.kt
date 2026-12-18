@@ -33,6 +33,7 @@ class DetailViewModel(
     fun load() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            repository.previewDetail(bgmId)?.let { old -> _uiState.update { it.copy(detail = old, isLoading = false) } }
             when (val res = repository.getAnimeDetail(bgmId)) {
                 is CatalogResult.Success -> _uiState.update {
                     it.copy(isLoading = false, detail = res.data, errorMessage = null)

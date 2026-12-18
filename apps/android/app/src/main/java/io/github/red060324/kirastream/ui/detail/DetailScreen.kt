@@ -1,5 +1,6 @@
 package io.github.red060324.kirastream.ui.detail
 
+import io.github.red060324.kirastream.ui.designsystem.*
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -122,6 +123,7 @@ private data class RulePrecheckState(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun DetailScreen(
+    seed: PosterSeed?,
     viewModel: DetailViewModel,
     ruleStore: KazumiRuleStore,
     ruleEngine: KazumiRuleEngine,
@@ -139,6 +141,9 @@ fun DetailScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    var zoom by remember { mutableStateOf(false) }
+    val posterUrl = seed?.url?.takeIf { it.isNotBlank() } ?: state.detail?.anime?.coverUrl.orEmpty()
+    if (zoom) PosterZoom(posterUrl) { zoom = false }
     val detailData = state.detail
     val currentBgmId = detailData?.anime?.bgmId ?: 0L
     val currentFavoriteStatus = favorites.firstOrNull { it.bgmId == currentBgmId }?.status
@@ -965,6 +970,18 @@ fun DetailScreen(
         },
     ) { innerPadding ->
         when {
+            detailData == null && seed != null -> {
+                Row(Modifier.fillMaxWidth().padding(innerPadding).padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Poster(posterUrl, seed.title, seed.key, Modifier.width(116.dp).aspectRatio(.72f)
+                        .clip(RoundedCornerShape(12.dp)).clickable { zoom = true })
+                    Column(Modifier.padding(start = 16.dp)) {
+                        Text(seed.title, style = MaterialTheme.typography.titleLarge)
+                        if (seed.rating > 0) Text("★ ${seed.rating}")
+                        if (state.errorMessage != null) TextButton(onClick = { viewModel.load() }) { Text("重新加载详情") }
+                        else androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 12.dp))
+                    }
+                }
+            }
             state.isLoading -> {
                 Box(
                     modifier = Modifier.fillMaxSize().padding(innerPadding),
@@ -995,7 +1012,7 @@ fun DetailScreen(
                         .padding(bottom = innerPadding.calculateBottomPadding() + 16.dp),
                 ) {
                     // 1. Immersive Mihon/Kazumi Blurred Backdrop Header
-                    KiraBackdropHeader(coverUrl = detailData.anime.coverUrl) {
+                    KiraBackdropHeader(coverUrl = posterUrl) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1013,12 +1030,8 @@ fun DetailScreen(
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                             ) {
-                                AsyncImage(
-                                    model = detailData.anime.coverUrl,
-                                    contentDescription = detailData.anime.displayTitle,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
+                                Poster(posterUrl, detailData.anime.displayTitle, seed?.key.orEmpty(),
+                                    Modifier.fillMaxSize().clickable { zoom = true })
                             }
                             Spacer(modifier = Modifier.width(16.dp))
                             Column(modifier = Modifier.weight(1f)) {

@@ -1,5 +1,6 @@
 package io.github.red060324.kirastream.ui.calendar
 
+import io.github.red060324.kirastream.ui.designsystem.*
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -333,6 +334,7 @@ fun CalendarScreen(
                     ) { pageIndex ->
                         val dayId = pageIndex + 1
                         val dayItems = state.sortedItemsFor(dayId)
+                        if (pageIndex == pagerState.currentPage) PreloadPosters(dayGridStates[pageIndex], dayItems.map { it.coverUrl })
                         if (dayItems.isEmpty()) {
                             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 KiraStateView(
@@ -352,6 +354,7 @@ fun CalendarScreen(
                             ) {
                                 items(dayItems, key = { it.bgmId }) { anime ->
                                     KiraAnimeGridCard(
+                            posterId = anime.bgmId,
                                         title = anime.displayTitle,
                                         subtitle = anime.airDate,
                                         coverUrl = anime.coverUrl,
@@ -480,6 +483,7 @@ fun AnimePosterCard(
     modifier: Modifier = Modifier,
 ) {
     KiraAnimeGridCard(
+                            posterId = anime.bgmId,
         title = anime.displayTitle,
         subtitle = anime.title,
         coverUrl = anime.coverUrl,

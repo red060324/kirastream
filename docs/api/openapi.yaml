@@ -9,6 +9,26 @@ servers:
   - url: http://localhost:8080
     description: Local development Go server
 paths:
+  /api/v1/img/{path}:
+    get:
+      summary: Stream an original cover or a 400/800 pixel variant without server storage
+      parameters:
+        - in: path
+          name: path
+          required: true
+          description: Slash-separated relative path, restricted to pic/ or r/{400,800}/pic/
+          schema:
+            type: string
+            pattern: '^(r/(400|800)/)?pic/[A-Za-z0-9_./-]+$'
+      responses:
+        "200":
+          description: Image bytes
+        "304":
+          description: Unchanged
+        "400":
+          description: Invalid path
+        "502":
+          description: Upstream unavailable
   /healthz:
     get:
       summary: Service liveness and metadata check
