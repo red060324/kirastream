@@ -23,9 +23,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -48,12 +48,15 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,7 +69,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import io.github.red060324.kirastream.data.local.LocalWatchRecord
 import io.github.red060324.kirastream.ui.designsystem.KiraAnimeGridCard
+import io.github.red060324.kirastream.ui.designsystem.KiraPosterGridSkeleton
+import io.github.red060324.kirastream.ui.designsystem.KiraScrollToTopFab
 import io.github.red060324.kirastream.ui.designsystem.KiraStateView
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -81,7 +87,12 @@ fun PopularScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val gridState = rememberLazyGridState()
+    val gridStates = remember { mutableMapOf<PopularFeedKey, LazyGridState>() }
+    val activeGridState = gridStates.getOrPut(state.activeFeedKey) { LazyGridState() }
+    val scope = rememberCoroutineScope()
+    val showScrollToTop by remember(activeGridState) {
+        derivedStateOf { activeGridState.firstVisibleItemIndex >= 6 }
+    }
     var showGenreSheet by remember { mutableStateOf(false) }
 
     if (showGenreSheet) {
@@ -221,7 +232,13 @@ fun PopularScreen(
                 PopularSortOption.entries.forEach { option ->
                     FilterChip(
                         selected = state.activeSort == option,
-                        onClick = { viewModel.selectSort(option) },
+                        onClick = {
+                            if (state.activeSort == option) {
+                                scope.launch { activeGridState.animateScrollToItem(0) }
+                            } else {
+                                viewModel.selectSort(option)
+                            }
+                        },
                         label = { Text(option.label, maxLines = 1) },
                     )
                 }
@@ -259,31 +276,37 @@ fun PopularScreen(
             )
         }
 
-        when {
-            state.isLoading && state.items.isEmpty() -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
+        PullToRefreshBox(
+            isRefreshing = state.isRefreshing,
+            onRefresh = { viewModel.refresh() },
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            when {
+                state.isLoading && state.items.isEmpty() -> {
+                    KiraPosterGridSkeleton()
                 }
-            }
-            state.errorMessage != null && state.items.isEmpty() -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    KiraStateView(
-                        icon = Icons.Rounded.CloudOff,
-                        title = "推荐片库加载失败",
-                        subtitle = state.errorMessage ?: "请检查网络连接后重试",
-                        actionLabel = "重新加载",
-                        onAction = { viewModel.refresh() },
-                    )
+                state.errorMessage != null && state.items.isEmpty() -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        KiraStateView(
+                            icon = Icons.Rounded.CloudOff,
+                            title = "推荐片库加载失败",
+                            subtitle = state.errorMessage ?: "请检查网络连接后重试",
+                            actionLabel = "重新加载",
+                            onAction = { viewModel.refresh() },
+                        )
+                    }
                 }
-            }
-            else -> {
-                LazyVerticalGrid(
-                    state = gridState,
-                    columns = GridCells.Fixed(3),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
+                else -> {
+                    LazyVerticalGrid(
+                        state = activeGridState,
+                        columns = GridCells.Fixed(3),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
                     if (installedRulesCount == 0) {
                         item(span = { GridItemSpan(3) }) {
                             Surface(
@@ -402,6 +425,15 @@ fun PopularScreen(
                     }
                 }
             }
+            }
+
+            KiraScrollToTopFab(
+                visible = showScrollToTop && state.items.isNotEmpty(),
+                onClick = { scope.launch { activeGridState.animateScrollToItem(0) } },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp),
+            )
         }
     }
 }

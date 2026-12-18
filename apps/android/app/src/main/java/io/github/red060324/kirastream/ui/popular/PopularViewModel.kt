@@ -36,63 +36,111 @@ val POPULAR_GENRE_TAGS: List<String> = listOf(
     "偶像",
 )
 
+data class PopularFeedKey(
+    val sort: PopularSortOption,
+    val tag: String,
+)
+
 data class PopularUiState(
     val activeSort: PopularSortOption = PopularSortOption.RECENT,
     val activeTag: String = "",
     val items: List<AnimeSummary> = emptyList(),
     val isLoading: Boolean = true,
+    val isRefreshing: Boolean = false,
     val isLoadingMore: Boolean = false,
     val hasMore: Boolean = true,
     val errorMessage: String? = null,
-)
+) {
+    val activeFeedKey: PopularFeedKey
+        get() = PopularFeedKey(activeSort, activeTag)
+}
 
 class PopularViewModel(
     private val repository: CatalogRepository,
 ) : ViewModel() {
 
+    private data class TabBucket(
+        val items: List<AnimeSummary>,
+        val offset: Int,
+        val hasMore: Boolean,
+    )
+
     private val _uiState = MutableStateFlow(PopularUiState())
     val uiState: StateFlow<PopularUiState> = _uiState.asStateFlow()
 
-    private var currentOffset = 0
+    private val buckets = mutableMapOf<PopularFeedKey, TabBucket>()
     private var requestToken = 0
 
     init {
-        loadFeed(PopularSortOption.RECENT, "", reset = true)
+        loadFeed(PopularSortOption.RECENT, "", reset = true, forceRefresh = false)
     }
 
     fun selectSort(sort: PopularSortOption) {
         val st = _uiState.value
         if (st.activeSort == sort && st.items.isNotEmpty()) return
-        loadFeed(sort, st.activeTag, reset = true)
+        switchFeed(sort, st.activeTag)
     }
 
     fun selectTag(tag: String) {
         val clean = tag.trim()
         val st = _uiState.value
         if (st.activeTag == clean && st.items.isNotEmpty()) return
-        loadFeed(st.activeSort, clean, reset = true)
+        switchFeed(st.activeSort, clean)
     }
 
     fun refresh() {
         val st = _uiState.value
-        loadFeed(st.activeSort, st.activeTag, reset = true)
+        loadFeed(st.activeSort, st.activeTag, reset = true, forceRefresh = true)
     }
 
     fun loadMore() {
         val state = _uiState.value
-        if (state.isLoading || state.isLoadingMore || !state.hasMore) return
-        loadFeed(state.activeSort, state.activeTag, reset = false)
+        if (state.isLoading || state.isRefreshing || state.isLoadingMore || !state.hasMore) return
+        loadFeed(state.activeSort, state.activeTag, reset = false, forceRefresh = false)
     }
 
-    private fun loadFeed(sort: PopularSortOption, tag: String, reset: Boolean) {
-        val token = ++requestToken
-        if (reset) {
-            currentOffset = 0
+    private fun switchFeed(sort: PopularSortOption, tag: String) {
+        val key = PopularFeedKey(sort, tag)
+        val cached = buckets[key]
+        if (cached != null && cached.items.isNotEmpty()) {
+            ++requestToken
             _uiState.update {
                 it.copy(
                     activeSort = sort,
                     activeTag = tag,
-                    isLoading = true,
+                    items = cached.items,
+                    isLoading = false,
+                    isRefreshing = false,
+                    isLoadingMore = false,
+                    hasMore = cached.hasMore,
+                    errorMessage = null,
+                )
+            }
+            return
+        }
+        loadFeed(sort, tag, reset = true, forceRefresh = false)
+    }
+
+    private fun loadFeed(
+        sort: PopularSortOption,
+        tag: String,
+        reset: Boolean,
+        forceRefresh: Boolean,
+    ) {
+        val key = PopularFeedKey(sort, tag)
+        val token = ++requestToken
+        val existingBucket = buckets[key]
+        val pageOffset = if (reset) 0 else (existingBucket?.offset ?: _uiState.value.items.size)
+
+        if (reset) {
+            val hasExistingInSameTab = forceRefresh && existingBucket != null && existingBucket.items.isNotEmpty()
+            _uiState.update {
+                it.copy(
+                    activeSort = sort,
+                    activeTag = tag,
+                    items = if (hasExistingInSameTab) existingBucket!!.items else emptyList(),
+                    isLoading = !hasExistingInSameTab,
+                    isRefreshing = hasExistingInSameTab,
                     isLoadingMore = false,
                     errorMessage = null,
                     hasMore = true,
@@ -102,7 +150,6 @@ class PopularViewModel(
             _uiState.update { it.copy(isLoadingMore = true, errorMessage = null) }
         }
 
-        val pageOffset = currentOffset
         viewModelScope.launch {
             when (
                 val res = repository.getPopular(
@@ -110,24 +157,35 @@ class PopularViewModel(
                     tag = tag,
                     limit = PAGE_SIZE,
                     offset = pageOffset,
+                    forceRefresh = forceRefresh,
                 )
             ) {
                 is CatalogResult.Success -> {
                     if (token != requestToken) return@launch
                     val incoming = res.data.items
-                    currentOffset = pageOffset + incoming.size
+                    val prevItems = if (reset) emptyList() else (buckets[key]?.items ?: _uiState.value.items)
+                    val merged = if (reset) {
+                        incoming
+                    } else {
+                        val seen = prevItems.map { it.bgmId }.toHashSet()
+                        prevItems + incoming.filter { seen.add(it.bgmId) }
+                    }
+                    val nextOffset = pageOffset + incoming.size
+                    val nextHasMore = res.data.hasMore && incoming.isNotEmpty()
+                    buckets[key] = TabBucket(
+                        items = merged,
+                        offset = nextOffset,
+                        hasMore = nextHasMore,
+                    )
                     _uiState.update { prev ->
-                        val merged = if (reset) {
-                            incoming
-                        } else {
-                            val seen = prev.items.map { it.bgmId }.toHashSet()
-                            prev.items + incoming.filter { seen.add(it.bgmId) }
-                        }
                         prev.copy(
+                            activeSort = sort,
+                            activeTag = tag,
                             items = merged,
                             isLoading = false,
+                            isRefreshing = false,
                             isLoadingMore = false,
-                            hasMore = res.data.hasMore && incoming.isNotEmpty(),
+                            hasMore = nextHasMore,
                             errorMessage = null,
                         )
                     }
@@ -137,6 +195,7 @@ class PopularViewModel(
                     _uiState.update { prev ->
                         prev.copy(
                             isLoading = false,
+                            isRefreshing = false,
                             isLoadingMore = false,
                             errorMessage = if (prev.items.isEmpty()) res.error.message else null,
                         )

@@ -12,13 +12,17 @@ data class PopularPage(
 
 interface CatalogRepository {
     suspend fun getCalendar(forceRefresh: Boolean = false): CatalogResult<List<CalendarDay>>
-    suspend fun getSeasonCalendar(year: Int, season: Int): CatalogResult<List<CalendarDay>> =
-        getCalendar(forceRefresh = false)
+    suspend fun getSeasonCalendar(
+        year: Int,
+        season: Int,
+        forceRefresh: Boolean = false,
+    ): CatalogResult<List<CalendarDay>> = getCalendar(forceRefresh = forceRefresh)
     suspend fun getPopular(
         sort: String = "heat",
         tag: String = "",
         limit: Int = 24,
         offset: Int = 0,
+        forceRefresh: Boolean = false,
     ): CatalogResult<PopularPage> = CatalogResult.Success(PopularPage(emptyList(), false))
     suspend fun getAnimeDetail(bgmId: Long, forceRefresh: Boolean = false): CatalogResult<AnimeDetail>
     suspend fun searchAnimes(query: String, limit: Int = 20): CatalogResult<List<AnimeSummary>>
