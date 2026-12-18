@@ -13,8 +13,8 @@ android {
         applicationId = "io.github.red060324.kirastream"
         minSdk = 26
         targetSdk = 35
-        versionCode = 158
-        versionName = "1.5.8"
+        versionCode = 159
+        versionName = "1.5.9"
 
         // Default points emulator traffic to local Go server; override via -PKIRASTREAM_API_URL=https://...
         val rawApiUrl = (project.findProperty("KIRASTREAM_API_URL") as? String)

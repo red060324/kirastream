@@ -63,11 +63,11 @@ class HlsParallelPrefetcher(
     private var activeUserAgent: String = KazumiRuleEngine.DEFAULT_BROWSER_UA
 
     private val inFlightUrls = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
-    private val wifiSemaphore = Semaphore(permits = 3)
+    private val wifiSemaphore = Semaphore(permits = 4)
     private val meteredSemaphore = Semaphore(permits = 2)
 
     @Volatile
-    var meteredSaverEnabled: Boolean = true
+    var meteredSaverEnabled: Boolean = false
 
     fun startForStream(
         streamUrl: String,

@@ -110,11 +110,13 @@ type watchPartyOutbound struct {
 
 type watchPartyClient struct {
 	roomCode      string
+	clientID      string
 	nickname      string
 	conn          *websocket.Conn
 	send          chan []byte
 	closeOnce     sync.Once
 	explicitLeave atomic.Bool
+	replaced      atomic.Bool
 }
 
 func (c *watchPartyClient) closeSend() {
@@ -514,11 +516,13 @@ func (h *WatchPartyHub) handleJoinLandingPage(w http.ResponseWriter, r *http.Req
 func (h *WatchPartyHub) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	code := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("room")))
 	nickname := sanitizeNickname(r.URL.Query().Get("user"))
+	clientID := strings.TrimSpace(r.URL.Query().Get("clientId"))
 
-	h.mu.RLock()
-	_, exists := h.rooms[code]
+	now := time.Now().UTC()
+	h.mu.Lock()
 	closed := h.closed
-	h.mu.RUnlock()
+	_, exists := h.getOrLoadRoomLocked(code, now)
+	h.mu.Unlock()
 	if closed || !exists {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Code: "NOT_FOUND", Message: "房间不存在或已关闭"})
 		return
@@ -530,6 +534,7 @@ func (h *WatchPartyHub) handleWebSocket(w http.ResponseWriter, r *http.Request) 
 	}
 	client := &watchPartyClient{
 		roomCode: code,
+		clientID: clientID,
 		nickname: nickname,
 		conn:     conn,
 		send:     make(chan []byte, wsClientSendBuf),
@@ -556,17 +561,37 @@ func (h *WatchPartyHub) registerClient(client *watchPartyClient) bool {
 		h.mu.Unlock()
 		return false
 	}
+	// Silently replace any stale/half-open connection belonging to the same clientId (or same nickname fallback)
+	// so background/foreground reconnects never duplicate members or spam "加入了房间".
+	var replacedClients []*watchPartyClient
+	for existing := range room.clients {
+		sameClient := (client.clientID != "" && existing.clientID == client.clientID) ||
+			(client.clientID == "" && existing.nickname == client.nickname)
+		if sameClient {
+			existing.replaced.Store(true)
+			delete(room.clients, existing)
+			replacedClients = append(replacedClients, existing)
+		}
+	}
+
+	wasGraceReconnect := !room.emptySince.IsZero() && len(room.messages) > 0
+	isSilentTakeover := len(replacedClients) > 0 || wasGraceReconnect
+
 	room.clients[client] = struct{}{}
 	room.emptySince = time.Time{}
 	room.lastActive = now
-	joinMsg := WatchPartyChatMessage{
-		ID:        h.msgSeq.Add(1),
-		Kind:      "system",
-		Sender:    "系统",
-		Content:   fmt.Sprintf("%s 加入了房间", client.nickname),
-		CreatedAt: now.Format(time.RFC3339),
+	var joinMsg *WatchPartyChatMessage
+	if !isSilentTakeover {
+		msg := WatchPartyChatMessage{
+			ID:        h.msgSeq.Add(1),
+			Kind:      "system",
+			Sender:    "系统",
+			Content:   fmt.Sprintf("%s 加入了房间", client.nickname),
+			CreatedAt: now.Format(time.RFC3339),
+		}
+		room.appendMessage(msg)
+		joinMsg = &msg
 	}
-	room.appendMessage(joinMsg)
 
 	view := room.view(now)
 	snap := room.snapshot()
@@ -581,6 +606,13 @@ func (h *WatchPartyHub) registerClient(client *watchPartyClient) bool {
 		}
 	}
 	h.mu.Unlock()
+
+	for _, stale := range replacedClients {
+		stale.closeSend()
+		if stale.conn != nil {
+			_ = stale.conn.Close()
+		}
+	}
 
 	h.saveRoomToStore(snap, roomIdleTTL)
 
@@ -598,16 +630,18 @@ func (h *WatchPartyHub) registerClient(client *watchPartyClient) bool {
 		}
 	}
 
-	// Notify peers of presence + system join chat
+	// Notify peers of presence + system join chat (only on genuine new joins)
 	h.sendToClients(peers, watchPartyOutbound{
 		Type:        "presence",
 		OnlineCount: &count,
 		Members:     members,
 	})
-	h.sendToClients(peers, watchPartyOutbound{
-		Type: "chat",
-		Chat: &joinMsg,
-	})
+	if joinMsg != nil {
+		h.sendToClients(peers, watchPartyOutbound{
+			Type: "chat",
+			Chat: joinMsg,
+		})
+	}
 	return true
 }
 

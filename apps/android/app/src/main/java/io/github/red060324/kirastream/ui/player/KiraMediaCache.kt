@@ -173,7 +173,7 @@ object KiraMediaCache {
                 /* minBufferMs = */ 45_000,
                 /* maxBufferMs = */ 180_000,
                 /* bufferForPlaybackMs = */ 1_500,
-                /* bufferForPlaybackAfterRebufferMs = */ 6_000,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_500,
             )
             .setBackBuffer(
                 /* backBufferDurationMs = */ 30_000,
@@ -235,6 +235,28 @@ object KiraMediaCache {
             .setCache(cache)
             .setUpstreamDataSourceFactory(upstreamFactory)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    }
+
+    /**
+     * 3-way parallel HTTP Range chunk DataSource for single-file `.mp4` streams.
+     * Seamlessly falls back to single-stream reading when origin does not support HTTP 206.
+     */
+    fun buildProgressiveDataSourceFactory(
+        context: Context,
+        userAgent: String,
+        headers: Map<String, String>,
+    ): DataSource.Factory {
+        val mergedHeaders = LinkedHashMap<String, String>(headers.size + 2)
+        mergedHeaders["Accept"] = "*/*"
+        mergedHeaders["Accept-Language"] = KazumiRuleEngine.DEFAULT_ACCEPT_LANGUAGE
+        mergedHeaders.putAll(headers)
+
+        val parallelFactory = ParallelRangeDataSource.Factory(
+            httpClient = mediaOkHttpClient,
+            userAgent = userAgent.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA },
+            defaultHeaders = mergedHeaders,
+        )
+        return DefaultDataSource.Factory(context.applicationContext, parallelFactory)
     }
 
     fun buildPrefetchDataSourceFactory(
