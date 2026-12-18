@@ -59,6 +59,7 @@ data class SeasonSelection(
 
 data class CalendarUiState(
     val isLoading: Boolean = true,
+    val isRefreshing: Boolean = false,
     val selectedWeekday: Int = LocalDate.now().dayOfWeek.value,
     val selectedSeason: SeasonSelection = SeasonSelection.current(),
     val isCurrentSeason: Boolean = true,
@@ -151,27 +152,33 @@ class CalendarViewModel(
         val isCurr = targetSeason == currentSeason
         viewModelScope.launch {
             _uiState.update {
+                val hasData = it.days.isNotEmpty()
                 it.copy(
-                    isLoading = it.days.isEmpty(),
+                    isLoading = !hasData,
+                    isRefreshing = forceRefresh && hasData,
                     errorMessage = null,
                 )
             }
             val res = if (isCurr) {
                 repository.getCalendar(forceRefresh = forceRefresh)
             } else {
-                repository.getSeasonCalendar(year = targetSeason.year, season = targetSeason.season)
+                repository.getSeasonCalendar(
+                    year = targetSeason.year,
+                    season = targetSeason.season,
+                    forceRefresh = forceRefresh,
+                )
             }
             when (res) {
                 is CatalogResult.Success -> _uiState.update {
                     if (it.selectedSeason != targetSeason) return@update it
-                    it.copy(isLoading = false, days = res.data, errorMessage = null)
+                    it.copy(isLoading = false, isRefreshing = false, days = res.data, errorMessage = null)
                 }
                 is CatalogResult.Failure -> _uiState.update {
                     if (it.selectedSeason != targetSeason) return@update it
                     if (it.days.isNotEmpty()) {
-                        it.copy(isLoading = false)
+                        it.copy(isLoading = false, isRefreshing = false)
                     } else {
-                        it.copy(isLoading = false, errorMessage = res.error.message)
+                        it.copy(isLoading = false, isRefreshing = false, errorMessage = res.error.message)
                     }
                 }
             }

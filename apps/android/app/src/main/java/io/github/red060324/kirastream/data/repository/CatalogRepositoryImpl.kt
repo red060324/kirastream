@@ -43,11 +43,31 @@ class CatalogRepositoryImpl(
         }
     }
 
-    override suspend fun getSeasonCalendar(year: Int, season: Int): CatalogResult<List<CalendarDay>> {
-        return runNormalized {
+    override suspend fun getSeasonCalendar(
+        year: Int,
+        season: Int,
+        forceRefresh: Boolean,
+    ): CatalogResult<List<CalendarDay>> {
+        if (!forceRefresh) {
+            ttlCache?.getSeasonCalendar(year, season, allowStale = false)
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { cached -> return CatalogResult.Success(cached) }
+        }
+        val remote = runNormalized {
             api.getCalendar(year = year, season = season).days.map { dayDto ->
                 val d = dayDto.toDomain()
                 d.copy(items = d.items.map { it.withAcceleratedCover() })
+            }
+        }
+        return when (remote) {
+            is CatalogResult.Success -> {
+                ttlCache?.putSeasonCalendar(year, season, remote.data)
+                remote
+            }
+            is CatalogResult.Failure -> {
+                val stale = ttlCache?.getSeasonCalendar(year, season, allowStale = true)
+                    ?.takeIf { it.isNotEmpty() }
+                if (stale != null) CatalogResult.Success(stale) else remote
             }
         }
     }
@@ -57,13 +77,35 @@ class CatalogRepositoryImpl(
         tag: String,
         limit: Int,
         offset: Int,
+        forceRefresh: Boolean,
     ): CatalogResult<PopularPage> {
-        return runNormalized {
+        if (offset == 0 && !forceRefresh) {
+            ttlCache?.getPopularPage(sort, tag, allowStale = false)
+                ?.takeIf { it.items.isNotEmpty() }
+                ?.let { cached -> return CatalogResult.Success(cached) }
+        }
+        val remote = runNormalized {
             val dto = api.getPopular(sort = sort, tag = tag, limit = limit, offset = offset)
             PopularPage(
                 items = dto.items.map { it.toDomain().withAcceleratedCover() },
                 hasMore = dto.hasMore,
             )
+        }
+        return when (remote) {
+            is CatalogResult.Success -> {
+                if (offset == 0 && remote.data.items.isNotEmpty()) {
+                    ttlCache?.putPopularPage(sort, tag, remote.data)
+                }
+                remote
+            }
+            is CatalogResult.Failure -> {
+                if (offset == 0) {
+                    val stale = ttlCache?.getPopularPage(sort, tag, allowStale = true)
+                        ?.takeIf { it.items.isNotEmpty() }
+                    if (stale != null) return CatalogResult.Success(stale)
+                }
+                remote
+            }
         }
     }
 

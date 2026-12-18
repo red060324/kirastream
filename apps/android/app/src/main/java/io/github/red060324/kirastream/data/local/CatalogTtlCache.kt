@@ -6,6 +6,7 @@ import io.github.red060324.kirastream.domain.model.AnimeSummary
 import io.github.red060324.kirastream.domain.model.CalendarDay
 import io.github.red060324.kirastream.domain.model.EpisodeItem
 import io.github.red060324.kirastream.domain.model.OfficialSiteLink
+import io.github.red060324.kirastream.domain.repository.PopularPage
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -80,6 +81,13 @@ private data class CachedEpisode(
     val titleCn: String,
     val airDate: String = "",
     val duration: String = "",
+)
+
+@Serializable
+private data class CachedPopularPayload(
+    val savedAtMs: Long,
+    val items: List<CachedAnime>,
+    val hasMore: Boolean,
 )
 
 /**
@@ -179,6 +187,84 @@ class CatalogTtlCache(private val cacheRoot: File) {
         }
     }
 
+    fun getSeasonCalendar(
+        year: Int,
+        season: Int,
+        maxAgeMs: Long = SEASON_CALENDAR_TTL_MS,
+        allowStale: Boolean = false,
+    ): List<CalendarDay>? {
+        val f = File(cacheRoot, "season_${year}_${season}.json")
+        if (!f.exists()) return null
+        return runCatching {
+            val payload = json.decodeFromString<CachedCalendarPayload>(f.readText())
+            val age = System.currentTimeMillis() - payload.savedAtMs
+            if (!allowStale && age > maxAgeMs) return null
+            payload.days.map { d ->
+                CalendarDay(
+                    weekday = d.weekday,
+                    weekdayCn = d.weekdayCn,
+                    items = d.items.map { it.toDomain() },
+                )
+            }
+        }.getOrNull()
+    }
+
+    fun putSeasonCalendar(year: Int, season: Int, days: List<CalendarDay>) {
+        if (days.isEmpty()) return
+        runCatching {
+            cacheRoot.mkdirs()
+            val payload = CachedCalendarPayload(
+                savedAtMs = System.currentTimeMillis(),
+                days = days.map { d ->
+                    CachedDay(
+                        weekday = d.weekday,
+                        weekdayCn = d.weekdayCn,
+                        items = d.items.map { it.toCached() },
+                    )
+                },
+            )
+            File(cacheRoot, "season_${year}_${season}.json").writeText(json.encodeToString(payload))
+        }
+    }
+
+    fun getPopularPage(
+        sort: String,
+        tag: String,
+        maxAgeMs: Long = POPULAR_TTL_MS,
+        allowStale: Boolean = false,
+    ): PopularPage? {
+        val f = File(cacheRoot, popularCacheFileName(sort, tag))
+        if (!f.exists()) return null
+        return runCatching {
+            val payload = json.decodeFromString<CachedPopularPayload>(f.readText())
+            val age = System.currentTimeMillis() - payload.savedAtMs
+            if (!allowStale && age > maxAgeMs) return null
+            PopularPage(
+                items = payload.items.map { it.toDomain() },
+                hasMore = payload.hasMore,
+            )
+        }.getOrNull()
+    }
+
+    fun putPopularPage(sort: String, tag: String, page: PopularPage) {
+        if (page.items.isEmpty()) return
+        runCatching {
+            cacheRoot.mkdirs()
+            val payload = CachedPopularPayload(
+                savedAtMs = System.currentTimeMillis(),
+                items = page.items.map { it.toCached() },
+                hasMore = page.hasMore,
+            )
+            File(cacheRoot, popularCacheFileName(sort, tag)).writeText(json.encodeToString(payload))
+        }
+    }
+
+    private fun popularCacheFileName(sort: String, tag: String): String {
+        val raw = "${sort.trim().lowercase()}_${tag.trim()}"
+        val hex = raw.toByteArray(Charsets.UTF_8).joinToString("") { "%02x".format(it) }
+        return "popular_$hex.json"
+    }
+
     fun cacheSizeBytes(): Long =
         cacheRoot.walkTopDown().filter { it.isFile }.sumOf { it.length() }
 
@@ -210,6 +296,8 @@ class CatalogTtlCache(private val cacheRoot: File) {
 
     companion object {
         const val CALENDAR_TTL_MS = 6L * 3600L * 1000L // 6 hours
+        const val SEASON_CALENDAR_TTL_MS = 6L * 3600L * 1000L // 6 hours
+        const val POPULAR_TTL_MS = 15L * 60L * 1000L // 15 minutes
         const val DETAIL_TTL_MS = 24L * 3600L * 1000L // 24 hours
     }
 }

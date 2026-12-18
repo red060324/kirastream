@@ -1,9 +1,17 @@
 package io.github.red060324.kirastream
 
 import android.app.Application
+import coil3.ImageLoader
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
+import coil3.disk.DiskCache
+import coil3.memory.MemoryCache
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.crossfade
 import io.github.red060324.kirastream.data.local.CatalogTtlCache
 import io.github.red060324.kirastream.data.local.DeviceSettingsStore
 import io.github.red060324.kirastream.data.local.LocalLibraryStore
+import io.github.red060324.kirastream.data.remote.CoverFallbackInterceptor
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.data.update.AppUpdater
@@ -19,9 +27,16 @@ import io.github.red060324.kirastream.domain.repository.AiRepository
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
 import io.github.red060324.kirastream.domain.repository.DanmakuRepository
 import io.github.red060324.kirastream.domain.repository.SyncRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import okhttp3.Dispatcher
+import okhttp3.OkHttpClient
+import okio.Path.Companion.toOkioPath
+import java.io.File
+import java.util.concurrent.TimeUnit
 
 class AppContainer(
     val apiBaseUrl: String,
@@ -57,7 +72,7 @@ class AppContainer(
     }
 }
 
-class KiraStreamApp : Application() {
+class KiraStreamApp : Application(), SingletonImageLoader.Factory {
     lateinit var settingsStore: DeviceSettingsStore
         private set
 
@@ -92,5 +107,40 @@ class KiraStreamApp : Application() {
 
     fun reloadContainer() {
         _containerFlow.value = AppContainer(settingsStore.getApiBaseUrl(), catalogTtlCache)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    override fun newImageLoader(context: PlatformContext): ImageLoader {
+        val imageDispatcher = Dispatcher().apply {
+            maxRequests = 16
+            maxRequestsPerHost = 6
+        }
+        val imageHttpClient = OkHttpClient.Builder()
+            .dispatcher(imageDispatcher)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .addInterceptor(CoverFallbackInterceptor())
+            .build()
+
+        return ImageLoader.Builder(context)
+            .components {
+                add(OkHttpNetworkFetcherFactory(callFactory = { imageHttpClient }))
+            }
+            .memoryCache {
+                MemoryCache.Builder()
+                    .maxSizePercent(context, 0.25)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(File(cacheDir, "kira_image_cache").toOkioPath())
+                    .maxSizeBytes(100L * 1024 * 1024)
+                    .build()
+            }
+            .fetcherCoroutineContext(Dispatchers.IO.limitedParallelism(6))
+            .decoderCoroutineContext(Dispatchers.IO.limitedParallelism(3))
+            .crossfade(200)
+            .build()
     }
 }

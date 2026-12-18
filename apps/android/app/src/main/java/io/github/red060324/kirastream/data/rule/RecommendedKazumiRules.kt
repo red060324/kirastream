@@ -42,9 +42,25 @@ object RecommendedKazumiRules {
             .replace(Regex("""\s+"""), " ")
             .trim()
 
+    private fun stripTrailingPunctuation(input: String): String =
+        input.trimEnd('!', '！', '?', '？', '.', '。', '♪', '☆', '★', '~', '～').trim()
+
+    /**
+     * Returns true when [text] contains CJK ideographs and no Japanese Hiragana/Katakana,
+     * so Chinese site aliases (e.g. "超时空辉夜姬") are prioritized ahead of romaji/Japanese titles.
+     */
+    fun isChineseCandidate(text: String): Boolean {
+        var hasCjk = false
+        for (ch in text) {
+            if (ch in '\u3040'..'\u30FF') return false
+            if (ch in '\u4E00'..'\u9FFF') hasCjk = true
+        }
+        return hasCjk
+    }
+
     /**
      * Generates prioritized clean search keywords from displayTitle, originalTitle, and Bangumi aliases
-     * so rules don't fail with 0 results due to season suffixes or region brackets.
+     * so rules don't fail with 0 results due to season suffixes, region brackets, or alternate Chinese titles.
      */
     fun deriveSearchCandidates(
         primaryTitle: String,
@@ -56,39 +72,48 @@ object RecommendedKazumiRules {
             addAll(aliases)
             add(originalTitle)
         }
-        val out = LinkedHashSet<String>()
+        val chineseOut = LinkedHashSet<String>()
+        val otherOut = LinkedHashSet<String>()
+
+        fun addVariants(raw: String, target: LinkedHashSet<String>) {
+            val t = raw.trim()
+            if (t.isEmpty()) return
+            val noBrackets = cleanBrackets(t).ifEmpty { t }
+            val stripped = seasonSuffixRegex.replace(noBrackets, "").trim()
+            val punctStripped = stripTrailingPunctuation(stripped)
+            if (punctStripped.length >= 2) target.add(punctStripped)
+            if (stripped.length >= 2) target.add(stripped)
+            if (noBrackets.length >= 2) target.add(noBrackets)
+            if (t.length >= 2) target.add(t)
+            val firstSeg = stripTrailingPunctuation(
+                noBrackets
+                    .split(' ', '　', ':', '：', '-', '－', '～', '~')
+                    .firstOrNull()
+                    ?.trim()
+                    .orEmpty(),
+            )
+            if (firstSeg.length >= 2) target.add(firstSeg)
+        }
+
+        // Primary title clean variants always go first (keep season suffix first, then season-stripped base)
+        val cleanPrimary = stripTrailingPunctuation(cleanBrackets(primaryTitle))
+        val basePrimary = stripTrailingPunctuation(seasonSuffixRegex.replace(cleanPrimary, "").trim())
+        val ordered = LinkedHashSet<String>()
+        if (cleanPrimary.length >= 2) ordered.add(cleanPrimary)
+        if (basePrimary.length >= 2) ordered.add(basePrimary)
+
         for (raw in rawPool) {
             val t = raw.trim()
             if (t.isEmpty()) continue
-            val noBrackets = cleanBrackets(t)
-            if (noBrackets.isNotEmpty() && noBrackets != t) {
-                out.add(noBrackets)
-            }
-            val stripped = seasonSuffixRegex.replace(noBrackets.ifEmpty { t }, "").trim()
-            val punctStripped = stripped.trimEnd('!', '！', '?', '？', '.', '。', '♪', '☆', '★', '~', '～').trim()
-            out.add(t)
-            if (stripped.length >= 2) {
-                out.add(stripped)
-            }
-            if (punctStripped.length >= 2) {
-                out.add(punctStripped)
-            }
-            val firstSeg = (noBrackets.ifEmpty { t })
-                .split(' ', '　', ':', '：', '-', '－', '～', '~')
-                .firstOrNull()
-                ?.trim()
-                .orEmpty()
-            if (firstSeg.length >= 2) {
-                out.add(firstSeg)
+            if (isChineseCandidate(t)) {
+                addVariants(t, chineseOut)
+            } else {
+                addVariants(t, otherOut)
             }
         }
-        // Put cleaned non-bracket title first if primaryTitle had bracket noise like "【...】" or "（仅限...）"
-        val cleanPrimary = cleanBrackets(primaryTitle)
-        val ordered = LinkedHashSet<String>()
-        if (cleanPrimary.length >= 2) ordered.add(cleanPrimary)
-        val basePrimary = seasonSuffixRegex.replace(cleanPrimary, "").trim()
-        if (basePrimary.length >= 2) ordered.add(basePrimary)
-        ordered.addAll(out)
+
+        ordered.addAll(chineseOut)
+        ordered.addAll(otherOut)
         return ordered.toList()
     }
 }

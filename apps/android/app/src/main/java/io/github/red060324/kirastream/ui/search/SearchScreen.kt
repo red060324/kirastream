@@ -29,13 +29,15 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -43,12 +45,15 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,22 +71,18 @@ import io.github.red060324.kirastream.ui.designsystem.KiraStateView
 import io.github.red060324.kirastream.ui.theme.KiraAmber
 
 private val AI_INSPIRATION_PROMPTS = listOf(
-    "慢热治愈的奇幻公路冒险番，节奏舒服不胃痛",
-    "男主智商在线、逻辑严密的时间轮回悬疑神作",
-    "适合吃饭看的爆笑沙雕日常喜剧，全程零刀子",
-    "青春少女组建摇滚乐队，音乐好听情感细腻",
-    "经费燃烧、打戏作画炸裂的近五年高分战斗番",
-    "多线叙事伏笔精妙、结局神反转的冷门佳作",
+    "慢热治愈的奇幻公路番，不胃痛",
+    "智商在线的时间轮回悬疑神作",
+    "适合下饭的爆笑沙雕日常，零刀子",
+    "青春少女组乐队，音乐好听细腻",
+    "近五年作画炸裂的高分战斗番",
+    "多线伏笔精妙、结局反转的冷门佳作",
+    "节奏轻快的异世界种田治愈番",
+    "画风唯美、情感真挚的青春恋爱电影",
+    "已完结的硬核科幻机战神作",
 )
 
-private val AI_QUICK_MODIFIERS = listOf(
-    "零刀子",
-    "智商在线",
-    "作画炸裂",
-    "已完结",
-    "节奏轻快",
-    "近五年高分",
-)
+private const val AI_VISIBLE_PROMPT_COUNT = 3
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -95,6 +96,12 @@ fun SearchScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    var promptBatchIndex by remember { mutableIntStateOf(0) }
+    val batchCount = (AI_INSPIRATION_PROMPTS.size / AI_VISIBLE_PROMPT_COUNT).coerceAtLeast(1)
+    val visiblePrompts = remember(promptBatchIndex) {
+        val start = (promptBatchIndex % batchCount) * AI_VISIBLE_PROMPT_COUNT
+        AI_INSPIRATION_PROMPTS.subList(start, (start + AI_VISIBLE_PROMPT_COUNT).coerceAtMost(AI_INSPIRATION_PROMPTS.size))
+    }
 
     LaunchedEffect(initialMode) {
         if (initialMode != null) {
@@ -168,35 +175,59 @@ fun SearchScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        Row(
+        OutlinedTextField(
+            value = state.query,
+            onValueChange = viewModel::onQueryChange,
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            OutlinedTextField(
-                value = state.query,
-                onValueChange = viewModel::onQueryChange,
-                modifier = Modifier.weight(1f),
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                placeholder = {
-                    Text(
-                        if (state.mode == SearchMode.AI_SEMANTIC) {
-                            "描述想看的剧情、氛围或排雷条件..."
-                        } else {
-                            "输入番剧中文或日文名..."
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { viewModel.submitSearch() }),
-            )
-            Button(onClick = { viewModel.submitSearch() }) {
-                Text(if (state.mode == SearchMode.AI_SEMANTIC) "寻番" else "搜索")
-            }
-        }
+            singleLine = true,
+            shape = RoundedCornerShape(999.dp),
+            placeholder = {
+                Text(
+                    if (state.mode == SearchMode.AI_SEMANTIC) {
+                        "描述想看的剧情、氛围或排雷条件..."
+                    } else {
+                        "输入番剧中文或日文名..."
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            trailingIcon = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(end = 6.dp),
+                ) {
+                    if (state.query.isNotEmpty()) {
+                        IconButton(
+                            onClick = { viewModel.onQueryChange("") },
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "清空输入",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    FilledIconButton(
+                        onClick = { viewModel.submitSearch() },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (state.mode == SearchMode.AI_SEMANTIC) {
+                                Icons.Default.AutoAwesome
+                            } else {
+                                Icons.Default.Search
+                            },
+                            contentDescription = if (state.mode == SearchMode.AI_SEMANTIC) "寻番" else "搜索",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { viewModel.submitSearch() }),
+        )
 
         Spacer(modifier = Modifier.height(12.dp))
 
@@ -266,48 +297,71 @@ fun SearchScreen(
                 }
             }
             else -> {
-                // Calm inspiration state for AI semantic discovery
-                Column(modifier = Modifier.padding(top = 6.dp)) {
-                    if (state.mode == SearchMode.AI_SEMANTIC) {
+                // Clean, low-noise inspiration list (3 concise prompts + rotate button)
+                Column(
+                    modifier = Modifier.padding(top = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
-                            text = "点选氛围 / 排雷条件快速拼装",
+                            text = if (state.mode == SearchMode.AI_SEMANTIC) "试试这样问 AI 导视" else "猜你想找",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        TextButton(
+                            onClick = { promptBatchIndex = (promptBatchIndex + 1) % batchCount },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         ) {
-                            AI_QUICK_MODIFIERS.forEach { tag ->
-                                AssistChip(
-                                    onClick = {
-                                        val next = if (state.query.isBlank()) tag else "${state.query.trim()}，$tag"
-                                        viewModel.onQueryChange(next)
-                                    },
-                                    label = { Text("+ $tag", style = MaterialTheme.typography.labelMedium) },
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("换一批", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+
+                    visiblePrompts.forEach { prompt ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { viewModel.runAiPrompt(prompt) },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = prompt,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                    modifier = Modifier.size(16.dp),
                                 )
                             }
-                        }
-                        Spacer(modifier = Modifier.height(14.dp))
-                    }
-                    Text(
-                        text = if (state.mode == SearchMode.AI_SEMANTIC) "试试这样问 AI 导视" else "热门搜索示例",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        AI_INSPIRATION_PROMPTS.forEach { prompt ->
-                            SuggestionChip(
-                                onClick = { viewModel.runAiPrompt(prompt) },
-                                label = { Text(prompt, style = MaterialTheme.typography.bodySmall) },
-                            )
                         }
                     }
                 }

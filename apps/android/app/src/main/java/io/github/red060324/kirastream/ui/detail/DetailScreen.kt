@@ -146,6 +146,7 @@ fun DetailScreen(
 
     // Per-rule precheck map (silent background concurrent search across all installed rules!)
     val ruleStates = remember { mutableStateMapOf<String, RulePrecheckState>() }
+    val ruleSearchTokens = remember(currentBgmId) { mutableMapOf<String, Int>() }
     val expandedRules = remember { mutableStateMapOf<String, Boolean>() }
     var autoExpandedFirst by remember(currentBgmId) { mutableStateOf(false) }
 
@@ -188,12 +189,16 @@ fun DetailScreen(
     suspend fun searchSingleRule(rule: KazumiRule, query: String, allowFallbackAlias: Boolean) {
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty()) return
+        val sessionToken = (ruleSearchTokens[rule.name] ?: 0) + 1
+        ruleSearchTokens[rule.name] = sessionToken
+
         ruleStates[rule.name] = RulePrecheckState(
             rule = rule,
             keyword = cleanQuery,
             status = SourceSearchStatus.PENDING,
         )
         val firstRes = ruleEngine.search(rule, cleanQuery)
+        if (ruleSearchTokens[rule.name] != sessionToken) return
         val firstHits = firstRes.getOrNull().orEmpty()
         if (firstHits.isNotEmpty()) {
             ruleStates[rule.name] = RulePrecheckState(
@@ -209,29 +214,55 @@ fun DetailScreen(
             return
         }
 
-        val fallback = if (allowFallbackAlias) {
-            candidateKeywords.firstOrNull { it != cleanQuery && it.length >= 2 }
+        val normalizedPrimary = cleanQuery.trimEnd('!', '！', '?', '？', '.', '。').trim()
+        val fallbacks = if (allowFallbackAlias) {
+            val distinct = candidateKeywords.filter { cand ->
+                cand.length >= 2 &&
+                    cand != cleanQuery &&
+                    cand.trimEnd('!', '！', '?', '？', '.', '。').trim() != normalizedPrimary
+            }
+            val chineseFallbacks = distinct.filter { RecommendedKazumiRules.isChineseCandidate(it) }
+            (chineseFallbacks.ifEmpty { distinct }).take(2)
         } else {
-            null
+            emptyList()
         }
-        if (fallback != null) {
-            ruleEngine.search(rule, fallback)
-                .onSuccess { secondHits ->
+
+        if (fallbacks.isNotEmpty()) {
+            var lastRes = firstRes
+            var lastKeyword = cleanQuery
+            for (fallback in fallbacks) {
+                if (ruleSearchTokens[rule.name] != sessionToken) return
+                lastKeyword = fallback
+                val res = ruleEngine.search(rule, fallback)
+                if (ruleSearchTokens[rule.name] != sessionToken) return
+                lastRes = res
+                val hits = res.getOrNull().orEmpty()
+                if (hits.isNotEmpty()) {
                     ruleStates[rule.name] = RulePrecheckState(
                         rule = rule,
                         keyword = fallback,
-                        status = if (secondHits.isEmpty()) SourceSearchStatus.NO_RESULT else SourceSearchStatus.SUCCESS,
-                        hits = secondHits,
+                        status = SourceSearchStatus.SUCCESS,
+                        hits = hits,
                     )
-                    if (secondHits.isNotEmpty() && !autoExpandedFirst) {
+                    if (!autoExpandedFirst) {
                         autoExpandedFirst = true
                         expandedRules[rule.name] = true
                     }
+                    return
+                }
+            }
+            lastRes
+                .onSuccess {
+                    ruleStates[rule.name] = RulePrecheckState(
+                        rule = rule,
+                        keyword = cleanQuery,
+                        status = SourceSearchStatus.NO_RESULT,
+                    )
                 }
                 .onFailure { err ->
                     ruleStates[rule.name] = RulePrecheckState(
                         rule = rule,
-                        keyword = fallback,
+                        keyword = lastKeyword,
                         status = SourceSearchStatus.ERROR,
                         errorMsg = err.message,
                     )

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -44,8 +45,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,6 +62,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.red060324.kirastream.domain.model.AnimeSummary
 import io.github.red060324.kirastream.ui.designsystem.KiraAnimeGridCard
+import io.github.red060324.kirastream.ui.designsystem.KiraPosterGridSkeleton
+import io.github.red060324.kirastream.ui.designsystem.KiraScrollToTopFab
 import io.github.red060324.kirastream.ui.designsystem.KiraStateView
 import kotlinx.coroutines.launch
 import java.time.LocalDate
@@ -108,6 +113,11 @@ fun CalendarScreen(
         pageCount = { 7 },
     )
     val weekRowState = rememberLazyListState()
+    val dayGridStates = remember { List(7) { LazyGridState() } }
+    val activeDayGridState = dayGridStates[pagerState.currentPage.coerceIn(0, 6)]
+    val showScrollToTop by remember(activeDayGridState) {
+        derivedStateOf { activeDayGridState.firstVisibleItemIndex >= 6 }
+    }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(pagerState.currentPage) {
@@ -116,6 +126,10 @@ fun CalendarScreen(
             viewModel.selectWeekday(targetWeekday)
         }
         weekRowState.animateScrollToItem(pagerState.currentPage)
+    }
+
+    LaunchedEffect(state.sortMode, state.selectedSeason) {
+        dayGridStates.forEach { it.scrollToItem(0) }
     }
 
     if (showJoinDialog) {
@@ -275,76 +289,93 @@ fun CalendarScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
         ) {
             items(WEEKDAY_LABELS) { (dayId, label) ->
-                val count = state.days.firstOrNull { it.weekday == dayId }?.items?.size ?: 0
                 val dayText = buildString {
                     append(label)
                     if (state.isCurrentSeason && dayId == todayWeekday) append(" · 今日")
-                    if (count > 0) append(" ($count)")
                 }
                 FilterChip(
                     selected = state.selectedWeekday == dayId,
                     onClick = {
-                        viewModel.selectWeekday(dayId)
-                        scope.launch { pagerState.animateScrollToPage(dayId - 1) }
+                        if (state.selectedWeekday == dayId) {
+                            scope.launch { dayGridStates[(dayId - 1).coerceIn(0, 6)].animateScrollToItem(0) }
+                        } else {
+                            viewModel.selectWeekday(dayId)
+                            scope.launch { pagerState.animateScrollToPage(dayId - 1) }
+                        }
                     },
                     label = { Text(dayText) },
                 )
             }
         }
 
-        when {
-            state.isLoading -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
+        PullToRefreshBox(
+            isRefreshing = state.isRefreshing,
+            onRefresh = { viewModel.refresh() },
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            when {
+                state.isLoading -> {
+                    KiraPosterGridSkeleton()
                 }
-            }
-            state.errorMessage != null -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    KiraStateView(
-                        icon = Icons.Rounded.CloudOff,
-                        title = "时间表加载失败",
-                        subtitle = state.errorMessage ?: "请检查网络连接后重试",
-                        actionLabel = "重新加载",
-                        onAction = { viewModel.refresh() },
-                    )
+                state.errorMessage != null -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        KiraStateView(
+                            icon = Icons.Rounded.CloudOff,
+                            title = "时间表加载失败",
+                            subtitle = state.errorMessage ?: "请检查网络连接后重试",
+                            actionLabel = "重新加载",
+                            onAction = { viewModel.refresh() },
+                        )
+                    }
                 }
-            }
-            else -> {
-                HorizontalPager(
-                    state = pagerState,
-                    modifier = Modifier.fillMaxSize(),
-                ) { pageIndex ->
-                    val dayId = pageIndex + 1
-                    val dayItems = state.sortedItemsFor(dayId)
-                    if (dayItems.isEmpty()) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            KiraStateView(
-                                icon = Icons.Rounded.CalendarMonth,
-                                title = "这一天暂无放送",
-                                subtitle = "可左右滑动查看其他星期，或点击顶部切换历史季度",
-                            )
-                        }
-                    } else {
-                        LazyVerticalGrid(
-                            columns = GridCells.Fixed(3),
-                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
-                            modifier = Modifier.fillMaxSize(),
-                        ) {
-                            items(dayItems, key = { it.bgmId }) { anime ->
-                                KiraAnimeGridCard(
-                                    title = anime.displayTitle,
-                                    subtitle = anime.airDate,
-                                    coverUrl = anime.coverUrl,
-                                    rating = anime.rating,
-                                    onClick = { onAnimeClick(anime.bgmId) },
+                else -> {
+                    HorizontalPager(
+                        state = pagerState,
+                        modifier = Modifier.fillMaxSize(),
+                    ) { pageIndex ->
+                        val dayId = pageIndex + 1
+                        val dayItems = state.sortedItemsFor(dayId)
+                        if (dayItems.isEmpty()) {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                KiraStateView(
+                                    icon = Icons.Rounded.CalendarMonth,
+                                    title = "这一天暂无放送",
+                                    subtitle = "可左右滑动查看其他星期，或点击顶部切换历史季度",
                                 )
+                            }
+                        } else {
+                            LazyVerticalGrid(
+                                state = dayGridStates[pageIndex],
+                                columns = GridCells.Fixed(3),
+                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                items(dayItems, key = { it.bgmId }) { anime ->
+                                    KiraAnimeGridCard(
+                                        title = anime.displayTitle,
+                                        subtitle = anime.airDate,
+                                        coverUrl = anime.coverUrl,
+                                        rating = anime.rating,
+                                        onClick = { onAnimeClick(anime.bgmId) },
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
+
+            KiraScrollToTopFab(
+                visible = showScrollToTop && !state.isLoading && state.errorMessage == null,
+                onClick = { scope.launch { activeDayGridState.animateScrollToItem(0) } },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp),
+            )
         }
     }
 }
