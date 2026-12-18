@@ -1,14 +1,19 @@
 package io.github.red060324.kirastream.ui.player
 
-import android.app.Activity
-import android.app.PictureInPictureParams
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Tab
+import androidx.compose.material3.Surface
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
-import android.util.Rational
 import androidx.annotation.OptIn
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -44,12 +49,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.Fullscreen
-import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Groups
-import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -169,7 +170,7 @@ fun PlayerScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
-    val activity = context as? Activity
+    val activity = context as? ComponentActivity
     val audioManager = remember(context) {
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     }
@@ -249,30 +250,23 @@ fun PlayerScreen(
     var partyErrorMsg by remember { mutableStateOf<String?>(null) }
     var isBuffering by remember { mutableStateOf(false) }
     var showDebouncedBuffering by remember { mutableStateOf(false) }
-    var showSlowBufferSwitch by remember { mutableStateOf(false) }
     var liveSpeedLabel by remember { mutableStateOf("") }
     var isAutoRetrying by remember { mutableStateOf(false) }
     var playerErrorMsg by remember { mutableStateOf<String?>(null) }
     var activeRetryMode by remember { mutableStateOf(PlaybackRetryMode.DEFAULT) }
     var autoFallbackStep by remember { mutableIntStateOf(0) }
 
-    // Debounce transient sub-550ms buffering; while buffering, refresh live speed and show quick road-switch after 3s.
+    // Debounce transient sub-550ms buffering; while buffering, refresh live speed.
     LaunchedEffect(isBuffering) {
         if (isBuffering) {
             delay(550L)
             showDebouncedBuffering = true
-            var elapsedMs = 550L
             while (true) {
                 liveSpeedLabel = KiraMediaCache.formatSpeedLabel(KiraMediaCache.currentSpeedBytesPerSec())
-                if (elapsedMs >= 3_000L) {
-                    showSlowBufferSwitch = true
-                }
                 delay(500L)
-                elapsedMs += 500L
             }
         } else {
             showDebouncedBuffering = false
-            showSlowBufferSwitch = false
             liveSpeedLabel = ""
         }
     }
@@ -284,7 +278,6 @@ fun PlayerScreen(
         WatchPartyClient(apiBaseUrl, clientId = profileId)
     }
 
-    val danmakuOnlineCount by socketClient.onlineCount.collectAsStateWithLifecycle()
     val connectedRoomCode by watchPartyClient.connectedRoomCode.collectAsStateWithLifecycle()
     val isPartyReconnecting by watchPartyClient.isReconnecting.collectAsStateWithLifecycle()
     val partyOnlineCount by watchPartyClient.onlineCount.collectAsStateWithLifecycle()
@@ -454,7 +447,7 @@ fun PlayerScreen(
         activity?.requestedOrientation = if (next) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
     }
 
@@ -842,9 +835,26 @@ fun PlayerScreen(
 
     val hasNextEpisode = activeRoad != null && selectedEpisodeIndex + 1 < activeRoad.episodes.size
 
+    var isInPipMode by remember(activity) { mutableStateOf(activity?.isInPictureInPictureMode == true) }
+    PlayerWindow(activity, exoPlayer, isFullscreen, isInPipMode) { isInPipMode = it }
+    BackHandler(enabled = isFullscreen && !isInPipMode) { toggleFullscreen() }
+    val videoOnly = isFullscreen || isInPipMode
+    val enterPip: () -> Unit = {
+        if (activity?.enterPlayerPip(exoPlayer) == true) {
+            isInPipMode = true
+        } else {
+            gestureHudText = "画中画不可用，请检查系统权限"
+        }
+    }
+    val skipIntro: () -> Unit = {
+        val target = exoPlayer.currentPosition + 85_000L
+        exoPlayer.seekTo(if (exoPlayer.duration > 0) target.coerceAtMost(exoPlayer.duration) else target)
+        gestureHudText = "已跳过片头"
+    }
+
     Scaffold(
         topBar = {
-            if (!isFullscreen) {
+            if (!videoOnly) {
                 TopAppBar(
                     title = {
                         Column {
@@ -874,37 +884,7 @@ fun PlayerScreen(
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                         }
                     },
-                    actions = {
-                        TextButton(
-                            onClick = {
-                                val nextPos = (exoPlayer.currentPosition + 85_000L)
-                                    .let { p -> if (exoPlayer.duration > 0L) p.coerceAtMost(exoPlayer.duration) else p }
-                                exoPlayer.seekTo(nextPos)
-                                gestureHudText = "已快进 +85s (跳过OP)"
-                            },
-                        ) {
-                            Text("+85s")
-                        }
-                        if (hasNextEpisode) {
-                            IconButton(onClick = { selectedEpisodeIndex += 1 }) {
-                                Icon(Icons.Default.SkipNext, contentDescription = "下一集")
-                            }
-                        }
-                        IconButton(onClick = { toggleFullscreen() }) {
-                            Icon(Icons.Default.Fullscreen, contentDescription = "全屏横屏")
-                        }
-                        IconButton(
-                            onClick = {
-                                val act = activity ?: return@IconButton
-                                val params = PictureInPictureParams.Builder()
-                                    .setAspectRatio(Rational(16, 9))
-                                    .build()
-                                act.enterPictureInPictureMode(params)
-                            },
-                        ) {
-                            Icon(Icons.Default.PictureInPictureAlt, contentDescription = "画中画")
-                        }
-                    },
+                    actions = { PlayerActions(enterPip, skipIntro, { resolveNonce++ }) },
                 )
             }
         },
@@ -912,11 +892,11 @@ fun PlayerScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(if (isFullscreen) PaddingValues(0.dp) else innerPadding),
+                .padding(if (videoOnly) PaddingValues(0.dp) else innerPadding),
         ) {
             var accumulatedSeekMs by remember { mutableLongStateOf(0L) }
             Box(
-                modifier = (if (isFullscreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+                modifier = (if (videoOnly) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(16f / 9f))
                     .background(Color.Black)
                     .pointerInput(exoPlayer, connectedRoomCode) {
                         detectHorizontalDragGestures(
@@ -970,7 +950,7 @@ fun PlayerScreen(
                     factory = { ctx ->
                         PlayerView(ctx).apply {
                             player = exoPlayer
-                            useController = true
+                            useController = false
                             setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                         }
                     },
@@ -981,184 +961,178 @@ fun PlayerScreen(
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
-                DanmakuOverlay(
-                    scheduled = scheduledDanmakus,
-                    positionMs = currentPositionMs,
-                    visible = danmakuVisible,
-                    hideSpoilers = hideSpoilers,
-                    opacity = danmakuOpacity,
-                    enabledSources = enabledDanmakuSources,
-                    modifier = Modifier.fillMaxSize(),
-                )
-                if (isSniffing || isAutoRetrying || (showDebouncedBuffering && playerErrorMsg == null)) {
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(Color(0xA6090B10))
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 2.5.dp,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        val bufferLabel = when {
-                            isSniffing -> sniffingHint
-                            liveSpeedLabel.isNotBlank() -> "缓冲中 · $liveSpeedLabel"
-                            else -> "缓冲中…"
-                        }
-                        Text(
-                            text = bufferLabel,
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-                }
-                playerErrorMsg?.let { err ->
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .padding(16.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xEB10131C))
-                            .padding(horizontal = 18.dp, vertical = 14.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            text = err,
-                            color = Color.White,
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 2,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = { resolveNonce++ },
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                            ) {
-                                Text("重试", style = MaterialTheme.typography.labelMedium)
+                if (!isInPipMode) {
+                    DanmakuOverlay(
+                        scheduled = scheduledDanmakus,
+                        positionMs = currentPositionMs,
+                        visible = danmakuVisible,
+                        hideSpoilers = hideSpoilers,
+                        opacity = danmakuOpacity,
+                        enabledSources = enabledDanmakuSources,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    if (isSniffing || isAutoRetrying || (showDebouncedBuffering && playerErrorMsg == null)) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(Color(0xA6090B10))
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            val bufferLabel = when {
+                                isSniffing -> sniffingHint
+                                liveSpeedLabel.isNotBlank() -> "缓冲中 · $liveSpeedLabel"
+                                else -> "缓冲中…"
                             }
-                            if (roads.size > 1) {
-                                OutlinedButton(
-                                    onClick = {
-                                        selectedRoadIndex = (selectedRoadIndex + 1) % roads.size
-                                    },
+                            Text(
+                                text = bufferLabel,
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
+                    playerErrorMsg?.let { err ->
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(16.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0xEB10131C))
+                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = err,
+                                color = Color.White,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 2,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { resolveNonce++ },
                                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                 ) {
-                                    Text("切换下一线路", color = Color.White, style = MaterialTheme.typography.labelMedium)
+                                    Text("重试", style = MaterialTheme.typography.labelMedium)
+                                }
+                                if (roads.size > 1) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            selectedRoadIndex = (selectedRoadIndex + 1) % roads.size
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                    ) {
+                                        Text("切换下一线路", color = Color.White, style = MaterialTheme.typography.labelMedium)
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                gestureHudText?.let { hud ->
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = 14.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color(0xB3000000))
-                            .padding(horizontal = 14.dp, vertical = 6.dp),
-                    ) {
-                        Text(hud, color = Color.White, style = MaterialTheme.typography.labelMedium)
+                    gestureHudText?.let { hud ->
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 14.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0xB3000000))
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                        ) {
+                            Text(hud, color = Color.White, style = MaterialTheme.typography.labelMedium)
+                        }
                     }
-                }
-                if (isFullscreen) {
-                    IconButton(
-                        onClick = { toggleFullscreen() },
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(12.dp),
-                    ) {
-                        Icon(
-                            Icons.Default.FullscreenExit,
-                            contentDescription = "退出全屏",
-                            tint = Color.White,
+                    if (playerErrorMsg == null) {
+                        VideoControls(
+                            player = exoPlayer,
+                            title = displayTitle,
+                            fullscreen = isFullscreen,
+                            busy = isBuffering || isSniffing || isAutoRetrying || showDebouncedBuffering,
+                            speed = playbackSpeed,
+                            danmaku = danmakuVisible,
+                            onSpeed = {
+                                playbackSpeed = PLAYER_SPEEDS[(PLAYER_SPEEDS.indexOf(playbackSpeed) + 1) % PLAYER_SPEEDS.size]
+                                exoPlayer.setPlaybackSpeed(playbackSpeed)
+                            },
+                            onDanmaku = { danmakuVisible = !danmakuVisible },
+                            onNext = if (hasNextEpisode) ({ selectedEpisodeIndex += 1 }) else null,
+                            onFullscreen = { toggleFullscreen() },
+                            onPip = enterPip,
+                            onSkip = skipIntro,
+                            onRetry = { resolveNonce++ },
                         )
+                    } else if (isFullscreen) {
+                        IconButton(onClick = { toggleFullscreen() }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "退出全屏", tint = Color.White)
+                        }
                     }
                 }
             }
 
-            if (!isFullscreen) {
+            if (!videoOnly) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (roads.isNotEmpty()) {
-                            FilterChip(
-                                selected = activeTab == PlayerPanelTab.EPISODES,
-                                onClick = { activeTab = PlayerPanelTab.EPISODES },
-                                label = { Text("选集 (${activeRoad?.episodes?.size ?: 0})") },
+                    PrimaryTabRow(selectedTabIndex = activeTab.ordinal) {
+                        PlayerPanelTab.entries.forEach { tab ->
+                            Tab(
+                                selected = activeTab == tab,
+                                onClick = { activeTab = tab },
+                                text = {
+                                    val label = when (tab) {
+                                        PlayerPanelTab.EPISODES -> "选集"
+                                        PlayerPanelTab.DANMAKU -> "弹幕"
+                                        PlayerPanelTab.WATCH_PARTY -> when {
+                                            connectedRoomCode == null -> "一起看"
+                                            isPartyReconnecting -> "重连中…"
+                                            else -> "一起看 ($partyOnlineCount)"
+                                        }
+                                    }
+                                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                },
                             )
                         }
-                        FilterChip(
-                            selected = activeTab == PlayerPanelTab.DANMAKU,
-                            onClick = { activeTab = PlayerPanelTab.DANMAKU },
-                            label = { Text("弹幕 ($danmakuOnlineCount)") },
-                        )
-                        FilterChip(
-                            selected = activeTab == PlayerPanelTab.WATCH_PARTY,
-                            onClick = { activeTab = PlayerPanelTab.WATCH_PARTY },
-                            leadingIcon = {
-                                if (connectedRoomCode != null && isPartyReconnecting) {
-                                    ReconnectingPulseDot()
-                                } else {
-                                    Icon(Icons.Default.Groups, contentDescription = null, modifier = Modifier.size(16.dp))
-                                }
-                            },
-                            label = {
-                                Text(
-                                    when {
-                                        connectedRoomCode != null && isPartyReconnecting -> "重连中…"
-                                        connectedRoomCode != null -> "一起看 $connectedRoomCode ($partyOnlineCount)"
-                                        else -> "一起看"
-                                    },
-                                )
-                            },
-                        )
-                        FilterChip(
-                            selected = playbackSpeed != 1.0f,
-                            onClick = {
-                                val nextIdx = (PLAYER_SPEEDS.indexOf(playbackSpeed) + 1) % PLAYER_SPEEDS.size
-                                playbackSpeed = PLAYER_SPEEDS[nextIdx]
-                                exoPlayer.setPlaybackSpeed(playbackSpeed)
-                            },
-                            label = { Text("${playbackSpeed}x") },
-                        )
-                        FilterChip(
-                            selected = danmakuVisible,
-                            onClick = { danmakuVisible = !danmakuVisible },
-                            label = { Text(if (danmakuVisible) "弹幕开" else "弹幕关") },
-                        )
                     }
 
                     when (activeTab) {
                         PlayerPanelTab.EPISODES -> {
-                            // Kazumi-aligned EpisodeSelectionPanel: Road switcher + Episode Grid
-                            if (roads.size > 1) {
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    roads.forEachIndexed { idx, r ->
-                                        FilterChip(
-                                            selected = idx == selectedRoadIndex,
-                                            onClick = {
-                                                selectedRoadIndex = idx
-                                                val maxEp = (r.episodes.size - 1).coerceAtLeast(0)
-                                                selectedEpisodeIndex = selectedEpisodeIndex.coerceAtMost(maxEp)
-                                            },
-                                            label = { Text("${r.name} (${r.episodes.size})") },
-                                        )
+                            val episodes = activeRoad?.episodes.orEmpty()
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(if (episodes.isEmpty()) "当前视频没有选集" else "共 ${episodes.size} 集",
+                                    Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                                if (roads.size > 1) {
+                                    var open by remember { mutableStateOf(false) }
+                                    Box {
+                                        TextButton(onClick = { open = true }) {
+                                            Text("线路 ${selectedRoadIndex + 1}")
+                                            Icon(Icons.Default.KeyboardArrowDown, "切换线路")
+                                        }
+                                        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                                            roads.forEachIndexed { idx, road ->
+                                                DropdownMenuItem(
+                                                    text = { Text("线路 ${idx + 1} · ${road.episodes.size} 集") },
+                                                    enabled = road.episodes.isNotEmpty(),
+                                                    onClick = {
+                                                        open = false
+                                                        selectedRoadIndex = idx
+                                                        selectedEpisodeIndex = selectedEpisodeIndex.coerceAtMost(road.episodes.lastIndex)
+                                                    },
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            val episodes = activeRoad?.episodes.orEmpty()
                             LazyVerticalGrid(
-                                columns = GridCells.Adaptive(minSize = 86.dp),
+                                columns = GridCells.Fixed(4),
                                 modifier = Modifier.weight(1f).fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1166,19 +1140,16 @@ fun PlayerScreen(
                             ) {
                                 itemsIndexed(episodes) { idx, ep ->
                                     val isCurrent = idx == selectedEpisodeIndex
-                                    if (isCurrent) {
-                                        Button(
-                                            onClick = { resolveNonce++ },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                                        ) {
-                                            Text(ep.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        }
-                                    } else {
-                                        OutlinedButton(
-                                            onClick = { selectedEpisodeIndex = idx },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                                        ) {
-                                            Text(ep.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    val colors = MaterialTheme.colorScheme
+                                    Surface(
+                                        onClick = { if (isCurrent) resolveNonce++ else selectedEpisodeIndex = idx },
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (isCurrent) colors.primary else colors.surfaceContainerHigh,
+                                        contentColor = if (isCurrent) colors.onPrimary else colors.onSurface,
+                                    ) {
+                                        Box(Modifier.height(48.dp).padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
+                                            Text(ep.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                                style = MaterialTheme.typography.labelLarge)
                                         }
                                     }
                                 }
@@ -1485,7 +1456,7 @@ fun PlayerScreen(
         }
     }
 
-    if (showDanmakuSourceSheet) {
+    if (showDanmakuSourceSheet && !videoOnly) {
         ModalBottomSheet(
             onDismissRequest = { showDanmakuSourceSheet = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
