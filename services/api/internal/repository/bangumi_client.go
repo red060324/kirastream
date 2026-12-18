@@ -94,7 +94,9 @@ type bgmSubjectDetail struct {
 }
 
 type bgmEpisodesResponse struct {
-	Data []struct {
+	Total int `json:"total"`
+	Data  []struct {
+		Type     int     `json:"type"`
 		ID       int64   `json:"id"`
 		Sort     float64 `json:"sort"`
 		Ep       float64 `json:"ep"`
@@ -320,24 +322,35 @@ func (c *BangumiClient) FetchAnimeDetail(ctx context.Context, bgmID int64) (*dom
 		return nil, err
 	}
 
-	var epResp bgmEpisodesResponse
-	// Episodes fetch degrades gracefully to an empty list if upstream has no episodes yet.
-	_ = c.getJSON(ctx, fmt.Sprintf("/v0/episodes?subject_id=%d&type=0&limit=100", bgmID), &epResp)
-
-	episodes := make([]domain.EpisodeItem, 0, len(epResp.Data))
-	for _, ep := range epResp.Data {
-		epNum := ep.Ep
-		if epNum == 0 {
-			epNum = ep.Sort
+	// A partial episode catalog is usable when the upstream stops paging.
+	episodes := make([]domain.EpisodeItem, 0)
+	seen := make(map[int64]bool)
+	pageCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for offset := 0; offset < 10000; {
+		var page bgmEpisodesResponse
+		if err := c.getJSON(pageCtx, fmt.Sprintf("/v0/episodes?subject_id=%d&limit=100&offset=%d", bgmID, offset), &page); err != nil {
+			break
 		}
-		episodes = append(episodes, domain.EpisodeItem{
-			BgmEpID:  ep.ID,
-			EpNumber: epNum,
-			Title:    ep.Name,
-			TitleCn:  ep.NameCn,
-			AirDate:  ep.AirDate,
-			Duration: ep.Duration,
-		})
+		before := len(episodes)
+		for _, ep := range page.Data {
+			if ep.ID <= 0 || seen[ep.ID] {
+				continue
+			}
+			seen[ep.ID] = true
+			number := ep.Ep
+			if number == 0 {
+				number = ep.Sort
+			}
+			episodes = append(episodes, domain.EpisodeItem{
+				BgmEpID: ep.ID, EpNumber: number, SortNumber: ep.Sort, EpisodeType: ep.Type,
+				Title: ep.Name, TitleCn: ep.NameCn, AirDate: ep.AirDate, Duration: ep.Duration,
+			})
+		}
+		offset += len(page.Data)
+		if len(episodes) == before || offset >= page.Total && (page.Total > 0 || len(page.Data) < 100) {
+			break
+		}
 	}
 
 	tags := make([]string, 0, min(len(subj.Tags), 8))

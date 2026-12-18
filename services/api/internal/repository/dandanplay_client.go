@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/red060324/kirastream/services/api/internal/domain"
 	"github.com/red060324/kirastream/services/api/internal/pkg/singleflight"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -28,11 +28,12 @@ const (
 // DanDanPlayClient integrates with the official DanDanPlay OpenAPI v2 (withRelated=true)
 // to aggregate BiliBili, Bahamut (Gamer), and DanDanPlay community danmakus with Redis caching.
 type DanDanPlayClient struct {
-	baseURL    string
-	appID      string
-	appSecret  string
-	httpClient *http.Client
-	rdb        *redis.Client
+	LookupDetail func(context.Context, int64) (*domain.AnimeDetail, error)
+	baseURL      string
+	appID        string
+	appSecret    string
+	httpClient   *http.Client
+	rdb          *redis.Client
 
 	sfComments singleflight.Group[[]domain.DanmakuItem]
 	sfBgmMap   singleflight.Group[*domain.ExternalDanmakuAnime]
@@ -172,11 +173,30 @@ func (c *DanDanPlayClient) FetchEpisodeCommentsByBgm(ctx context.Context, bgmID 
 	if err != nil || anime == nil || anime.AnimeID <= 0 {
 		return nil, err
 	}
-	var dandanEpID int64
-	if episodeNum >= 1 && episodeNum <= len(anime.Episodes) {
-		dandanEpID = anime.Episodes[episodeNum-1].EpisodeID
-	} else {
-		dandanEpID = anime.AnimeID*10000 + int64(episodeNum)
+	target := domain.EpisodeItem{EpNumber: float64(episodeNum)}
+	if targetEpisodeID >= 1_000_000_000_000_000 {
+		if c.LookupDetail == nil {
+			return nil, nil
+		}
+		detail, e := c.LookupDetail(ctx, bgmID)
+		if e != nil || detail == nil {
+			return nil, e
+		}
+		found := false
+		for _, ep := range detail.Episodes {
+			if ep.BgmEpID == int64(episodeNum) {
+				target = ep
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, nil
+		}
+	}
+	dandanEpID := matchExternalEpisode(target, anime.Episodes)
+	if dandanEpID <= 0 {
+		return nil, nil
 	}
 	return c.FetchCommentsByDanDanEpisode(ctx, dandanEpID, targetEpisodeID)
 }

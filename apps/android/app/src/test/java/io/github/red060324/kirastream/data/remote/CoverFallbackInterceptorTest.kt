@@ -15,6 +15,17 @@ import java.util.concurrent.TimeUnit
 
 class CoverFallbackInterceptorTest {
 
+    @Test fun previewsUseOnlySupportedWidths() {
+        val raw = "https://lain.bgm.tv/pic/cover/l/f6/test.jpg"
+        for (wide in listOf(false, true)) {
+            val url = CoverFallbackInterceptor.preview(raw, wide)
+            assertEquals("r/" + (if (wide) "800" else "400") + "/pic/cover/l/f6/test.jpg",
+                CoverFallbackInterceptor.extractBangumiCoverPath(url))
+            assertEquals(url, CoverFallbackInterceptor.preview(url, wide))
+        }
+        assertEquals(null, CoverFallbackInterceptor.extractBangumiCoverPath("https://lain.bgm.tv/r/900/pic/a"))
+    }
+
     private class FakeChain(
         private val initialRequest: Request,
         private val responder: (Request) -> Response,

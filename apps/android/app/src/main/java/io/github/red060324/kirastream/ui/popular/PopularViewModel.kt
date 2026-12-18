@@ -62,6 +62,7 @@ class PopularViewModel(
     private data class TabBucket(
         val items: List<AnimeSummary>,
         val offset: Int,
+        val loaded: Long = System.currentTimeMillis(),
         val hasMore: Boolean,
     )
 
@@ -102,7 +103,7 @@ class PopularViewModel(
     private fun switchFeed(sort: PopularSortOption, tag: String) {
         val key = PopularFeedKey(sort, tag)
         val cached = buckets[key]
-        if (cached != null && cached.items.isNotEmpty()) {
+        if (cached != null && cached.items.isNotEmpty() && System.currentTimeMillis() - cached.loaded < 900_000) {
             ++requestToken
             _uiState.update {
                 it.copy(
@@ -151,6 +152,13 @@ class PopularViewModel(
         }
 
         viewModelScope.launch {
+            if (reset && !forceRefresh) {
+                repository.previewPopular(sort.key, tag)?.let { old ->
+                    if (token == requestToken && old.items.isNotEmpty()) {
+                        _uiState.update { it.copy(items = old.items, isLoading = false, isRefreshing = true) }
+                    }
+                }
+            }
             when (
                 val res = repository.getPopular(
                     sort = sort.key,

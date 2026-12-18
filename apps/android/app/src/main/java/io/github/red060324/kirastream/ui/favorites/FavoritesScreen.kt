@@ -1,5 +1,6 @@
 package io.github.red060324.kirastream.ui.favorites
 
+import io.github.red060324.kirastream.ui.designsystem.*
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -88,6 +89,7 @@ fun FavoritesScreen(
                 items(filtered, key = { it.bgmId }) { fav ->
                     val rec = historyByBgm[fav.bgmId]
                     KiraAnimeGridCard(
+                            posterId = fav.bgmId,
                         title = fav.title,
                         subtitle = rec?.let { "看到 ${it.episodeTitle}" } ?: fav.originalTitle,
                         coverUrl = fav.coverUrl,

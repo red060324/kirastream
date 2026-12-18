@@ -8,6 +8,10 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Surface
+import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.*
+import io.github.red060324.kirastream.ui.player.danmaku.DanmakuPanel
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -21,6 +25,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -132,7 +137,7 @@ import kotlin.math.abs
 
 private val PLAYER_SPEEDS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
-private enum class PlayerPanelTab { EPISODES, DANMAKU, WATCH_PARTY }
+private enum class PlayerPanelTab { EPISODES, WATCH_PARTY }
 
 private enum class PlaybackRetryMode(
     val refererMode: String,
@@ -194,7 +199,11 @@ fun PlayerScreen(
     val activeRoad = roads.getOrNull(selectedRoadIndex)
     val activeEpisodeObj = activeRoad?.episodes?.getOrNull(selectedEpisodeIndex)
     val activeEpisodeId = if (payload.bgmId > 0L && activeEpisodeObj != null) {
-        payload.bgmId * 100L + (selectedEpisodeIndex + 1L)
+        remember(payload, activeEpisodeObj, selectedEpisodeIndex) {
+            io.github.red060324.kirastream.domain.model.resolveEpisode(
+                payload.bgmId, activeEpisodeObj.title, selectedEpisodeIndex, payload.catalogEpisodes
+            ).key
+        }
     } else {
         payload.episodeId
     }
@@ -213,19 +222,21 @@ fun PlayerScreen(
     var isSniffing by remember(payload) { mutableStateOf(payload.streamUrl.isBlank() && rule != null && activeEpisodeObj != null) }
     var sniffingHint by remember { mutableStateOf("正在解析视频流...") }
 
-    val scheduler = remember { DanmakuTrackScheduler() }
-    val scheduledDanmakus = remember { mutableStateListOf<ScheduledDanmaku>() }
-    val loadedBuckets = remember { mutableSetOf<Int>() }
-    var heatmap by remember { mutableStateOf<DanmakuHeatmap?>(null) }
+    val scheduler = remember(activeEpisodeId) { DanmakuTrackScheduler() }
+    val scheduledDanmakus = remember(activeEpisodeId) { mutableStateListOf<ScheduledDanmaku>() }
+    val loadedBuckets = remember(activeEpisodeId) { mutableSetOf<Int>() }
+    var heatmap by remember(activeEpisodeId) { mutableStateOf<DanmakuHeatmap?>(null) }
     var danmakuVisible by remember { mutableStateOf(initialDanmakuEnabled) }
-    var hideSpoilers by remember { mutableStateOf(initialSpoilerShield) }
-    var enabledDanmakuSources by remember(initialEnabledDanmakuSources) { mutableStateOf(initialEnabledDanmakuSources) }
-    var manualDandanEpisodeId by remember(activeEpisodeId) { mutableStateOf<Long?>(null) }
-    var manualDandanLabel by remember(activeEpisodeId) { mutableStateOf<String?>(null) }
-    var showDanmakuSourceSheet by remember { mutableStateOf(false) }
-    var danmakuSearchQuery by remember(payload.title) { mutableStateOf(payload.title) }
-    var danmakuSearchResults by remember { mutableStateOf<List<ExternalDanmakuAnime>>(emptyList()) }
-    var isSearchingDanmaku by remember { mutableStateOf(false) }
+    val store = (context.applicationContext as io.github.red060324.kirastream.KiraStreamApp).settingsStore
+    val dm by store.settingsFlow.collectAsStateWithLifecycle()
+    var showPanel by remember { mutableStateOf(false) }
+    var composeMessage by remember { mutableStateOf(false) }
+    val sources = buildSet {
+        if (dm.danmakuSourceBilibili) add("bilibili")
+        if (dm.danmakuSourceGamer) add("gamer")
+        if (dm.danmakuSourceDandan) add("dandanplay")
+        if (dm.danmakuSourceKirastream) add("kirastream")
+    }
     var isFullscreen by remember { mutableStateOf(false) }
     var hasAppliedInitialResume by remember(payload) { mutableStateOf(false) }
     var playbackSpeed by remember { mutableFloatStateOf(defaultPlaybackSpeed) }
@@ -240,7 +251,7 @@ fun PlayerScreen(
             when {
                 !payload.watchRoomCode.isNullOrBlank() -> PlayerPanelTab.WATCH_PARTY
                 roads.isNotEmpty() -> PlayerPanelTab.EPISODES
-                else -> PlayerPanelTab.DANMAKU
+                else -> PlayerPanelTab.EPISODES
             },
         )
     }
@@ -548,11 +559,12 @@ fun PlayerScreen(
     }
 
     // Monitor ExoPlayer buffering, errors (with automatic Referer/HLS fallback), and Watch Party sync
-    DisposableEffect(exoPlayer, connectedRoomCode, resolvedStreamUrl) {
+    DisposableEffect(exoPlayer, connectedRoomCode, resolvedStreamUrl, activeEpisodeId) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
+                    PlaybackTrace.finish("就绪")
                     watchPartySyncController.onPlaybackReady(System.currentTimeMillis())
                     isAutoRetrying = false
                     playerErrorMsg = null
@@ -589,6 +601,7 @@ fun PlayerScreen(
 
             override fun onPlayerError(error: PlaybackException) {
                 isBuffering = false
+                PlaybackTrace.finish(error.errorCodeName)
                 val cause = error.cause
                 val httpCode = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode ?: 0
                 ruleEngine?.recordDiagnostic(
@@ -667,6 +680,9 @@ fun PlayerScreen(
                 reason: Int,
             ) {
                 if (reason != Player.DISCONTINUITY_REASON_SEEK) return
+                if (activeStreamUseHls) hlsPrefetcher.onSeek(newPosition.positionMs)
+                PlaybackTrace.start(if (activeStreamUseHls) "HLS" else "MP4", newPosition.positionMs)
+                if (exoPlayer.playbackState == Player.STATE_READY) PlaybackTrace.finish("已就绪")
                 if (connectedRoomCode == null) return
                 val now = System.currentTimeMillis()
                 if (!watchPartySyncController.shouldBroadcastLocalEvent(now)) return
@@ -696,6 +712,7 @@ fun PlayerScreen(
 
     // Connect real-time episode danmaku WebSocket, pull full Redis ZSET episode danmakus, & load heatmap
     LaunchedEffect(activeEpisodeId, profileId) {
+        heatmap = null
         scheduledDanmakus.clear()
         loadedBuckets.clear()
         socketClient.connect()
@@ -776,7 +793,7 @@ fun PlayerScreen(
             val bucket = DanmakuConstants.bucketForPosition(pos)
             if (loadedBuckets.add(bucket)) {
                 launch {
-                    val res = danmakuRepository.getBucket(activeEpisodeId, bucket, manualDandanEpisodeId)
+                    val res = danmakuRepository.getBucket(activeEpisodeId, bucket, null)
                     if (res is CatalogResult.Success) {
                         res.data.forEach { item ->
                             scheduler.scheduleOne(item)?.let { scheduledDanmakus.add(it) }
@@ -829,6 +846,7 @@ fun PlayerScreen(
             lifecycleOwner.lifecycle.removeObserver(observer)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             watchPartyClient.shutdown()
+            PlaybackTrace.finish("离开")
             exoPlayer.release()
         }
     }
@@ -966,9 +984,10 @@ fun PlayerScreen(
                         scheduled = scheduledDanmakus,
                         positionMs = currentPositionMs,
                         visible = danmakuVisible,
-                        hideSpoilers = hideSpoilers,
-                        opacity = danmakuOpacity,
-                        enabledSources = enabledDanmakuSources,
+                        hideSpoilers = dm.spoilerShieldEnabled,
+                        opacity = dm.danmakuOpacity,
+                        enabledSources = sources, scale = dm.textScale, area = dm.danmakuAreaFraction,
+                        speed = dm.scrollSpeed, modes = dm.visibleModes,
                         modifier = Modifier.fillMaxSize(),
                     )
                     if (isSniffing || isAutoRetrying || (showDebouncedBuffering && playerErrorMsg == null)) {
@@ -1047,7 +1066,7 @@ fun PlayerScreen(
                             Text(hud, color = Color.White, style = MaterialTheme.typography.labelMedium)
                         }
                     }
-                    if (playerErrorMsg == null) {
+                    if (playerErrorMsg == null && !showPanel && !composeMessage) {
                         VideoControls(
                             player = exoPlayer,
                             title = displayTitle,
@@ -1060,13 +1079,15 @@ fun PlayerScreen(
                                 exoPlayer.setPlaybackSpeed(playbackSpeed)
                             },
                             onDanmaku = { danmakuVisible = !danmakuVisible },
+                            onSettings = { showPanel = true }, onSend = { composeMessage = true },
+                            onPrevious = if (selectedEpisodeIndex > 0) ({ selectedEpisodeIndex-- }) else null,
                             onNext = if (hasNextEpisode) ({ selectedEpisodeIndex += 1 }) else null,
                             onFullscreen = { toggleFullscreen() },
                             onPip = enterPip,
                             onSkip = skipIntro,
                             onRetry = { resolveNonce++ },
                         )
-                    } else if (isFullscreen) {
+                    } else if (isFullscreen && playerErrorMsg != null) {
                         IconButton(onClick = { toggleFullscreen() }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, "退出全屏", tint = Color.White)
                         }
@@ -1081,6 +1102,14 @@ fun PlayerScreen(
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Surface(onClick = { composeMessage = true }, modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(24.dp),color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                            Text("发一条弹幕吧…", Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        IconButton(onClick = { showPanel = true }) { Icon(Icons.Default.Tune, "弹幕设置") }
+                    }
                     PrimaryTabRow(selectedTabIndex = activeTab.ordinal) {
                         PlayerPanelTab.entries.forEach { tab ->
                             Tab(
@@ -1089,7 +1118,6 @@ fun PlayerScreen(
                                 text = {
                                     val label = when (tab) {
                                         PlayerPanelTab.EPISODES -> "选集"
-                                        PlayerPanelTab.DANMAKU -> "弹幕"
                                         PlayerPanelTab.WATCH_PARTY -> when {
                                             connectedRoomCode == null -> "一起看"
                                             isPartyReconnecting -> "重连中…"
@@ -1123,7 +1151,11 @@ fun PlayerScreen(
                                                     onClick = {
                                                         open = false
                                                         selectedRoadIndex = idx
-                                                        selectedEpisodeIndex = selectedEpisodeIndex.coerceAtMost(road.episodes.lastIndex)
+                                                        selectedEpisodeIndex = road.episodes.indices.singleOrNull { i ->
+                                                            io.github.red060324.kirastream.domain.model.resolveEpisode(
+                                                                payload.bgmId, road.episodes[i].title, i, payload.catalogEpisodes
+                                                            ).key == activeEpisodeId
+                                                        } ?: selectedEpisodeIndex.coerceAtMost(road.episodes.lastIndex)
                                                     },
                                                 )
                                             }
@@ -1154,94 +1186,6 @@ fun PlayerScreen(
                                     }
                                 }
                             }
-                        }
-
-                        PlayerPanelTab.DANMAKU -> {
-                            DanmakuHeatmapBar(heatmap = heatmap)
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                OutlinedTextField(
-                                    value = danmakuInput,
-                                    onValueChange = { danmakuInput = it },
-                                    modifier = Modifier.weight(1f),
-                                    singleLine = true,
-                                    placeholder = { Text("发一条实时弹幕一起吐槽...") },
-                                )
-                                IconButton(
-                                    onClick = {
-                                        val text = danmakuInput.trim()
-                                        if (text.isEmpty()) return@IconButton
-                                        danmakuInput = ""
-                                        scope.launch {
-                                            danmakuRepository.sendDanmaku(
-                                                episodeId = activeEpisodeId,
-                                                timeMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                                                content = text,
-                                            )
-                                        }
-                                    },
-                                ) {
-                                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "发送弹幕")
-                                }
-                            }
-
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                FilterChip(
-                                    selected = hideSpoilers,
-                                    onClick = { hideSpoilers = !hideSpoilers },
-                                    label = { Text(if (hideSpoilers) "防剧透护盾：开" else "防剧透护盾：关") },
-                                )
-                                FilterChip(
-                                    selected = manualDandanEpisodeId != null,
-                                    onClick = { showDanmakuSourceSheet = true },
-                                    label = {
-                                        Text(
-                                            text = manualDandanLabel?.let { "弹幕源：$it" } ?: "手动换弹幕源",
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    },
-                                )
-                            }
-
-                            Text(
-                                text = "可见弹幕来源",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                DanmakuSourceOption.entries.forEach { src ->
-                                    val count = scheduledDanmakus.count { it.item.source == src.key }
-                                    val isOn = src.key in enabledDanmakuSources
-                                    FilterChip(
-                                        selected = isOn,
-                                        onClick = {
-                                            enabledDanmakuSources = if (isOn) {
-                                                enabledDanmakuSources - src.key
-                                            } else {
-                                                enabledDanmakuSources + src.key
-                                            }
-                                        },
-                                        label = { Text("${src.label} ($count)") },
-                                    )
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = displayTitle,
-                                style = MaterialTheme.typography.titleMedium,
-                            )
                         }
 
                         PlayerPanelTab.WATCH_PARTY -> {
@@ -1456,118 +1400,44 @@ fun PlayerScreen(
         }
     }
 
-    if (showDanmakuSourceSheet && !videoOnly) {
-        ModalBottomSheet(
-            onDismissRequest = { showDanmakuSourceSheet = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    text = "手动匹配全网弹幕源（弹弹play）",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedTextField(
-                        value = danmakuSearchQuery,
-                        onValueChange = { danmakuSearchQuery = it },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true,
-                        placeholder = { Text("输入番剧名称搜索...") },
-                    )
-                    Button(
-                        enabled = !isSearchingDanmaku && danmakuSearchQuery.isNotBlank(),
-                        onClick = {
-                            scope.launch {
-                                isSearchingDanmaku = true
-                                val res = danmakuRepository.searchExternalAnimes(danmakuSearchQuery)
-                                isSearchingDanmaku = false
-                                if (res is CatalogResult.Success) {
-                                    danmakuSearchResults = res.data
-                                }
-                            }
-                        },
-                    ) {
-                        Text(if (isSearchingDanmaku) "搜索中" else "搜索")
+    if (showPanel && !isInPipMode) {
+        val close = { showPanel = false }
+        val panel: @Composable () -> Unit = {
+            DanmakuPanel(store, danmakuVisible, { danmakuVisible = it }, close, heatmap)
+        }
+        if (isFullscreen) {
+            BackHandler { close() }
+            Box(Modifier.fillMaxSize()) {
+                Box(Modifier.matchParentSize().clickable(
+                    interactionSource = null, indication = null, onClickLabel = "关闭设置", onClick = close
+                ))
+                Surface(Modifier.align(Alignment.CenterEnd).fillMaxHeight().widthIn(min = 286.dp,max = 358.dp)
+                    .fillMaxWidth(.37f),color = Color(0xF5101929),contentColor = Color.White) {
+                    MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xff82ceff))) {
+                        Box(Modifier.displayCutoutPadding()) { panel() }
                     }
                 }
-                if (danmakuSearchResults.isEmpty() && !isSearchingDanmaku) {
-                    Text(
-                        text = "点击「搜索」从弹弹play 开放弹幕网络匹配番剧与分集（聚合 BiliBili / 巴哈姆特 / 弹弹play）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(320.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    items(danmakuSearchResults) { anime ->
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    text = anime.animeTitle,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    anime.episodes.take(24).forEach { ep ->
-                                        FilterChip(
-                                            selected = manualDandanEpisodeId == ep.episodeId,
-                                            onClick = {
-                                                manualDandanEpisodeId = ep.episodeId
-                                                manualDandanLabel = "${anime.animeTitle} · ${ep.episodeTitle}"
-                                                showDanmakuSourceSheet = false
-                                                scope.launch {
-                                                    scheduler.reset()
-                                                    scheduledDanmakus.clear()
-                                                    loadedBuckets.clear()
-                                                    val res = danmakuRepository.getAllEpisodeDanmakus(activeEpisodeId, ep.episodeId)
-                                                    if (res is CatalogResult.Success) {
-                                                        res.data.forEach { item ->
-                                                            scheduler.scheduleOne(item)?.let { scheduledDanmakus.add(it) }
-                                                        }
-                                                        gestureHudText = "已切换弹幕源，共加载 ${res.data.size} 条弹幕"
-                                                    }
-                                                }
-                                            },
-                                            label = {
-                                                Text(
-                                                    text = ep.episodeTitle,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Spacer(modifier = Modifier.height(12.dp))
+            }
+        } else {
+            ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+                panel()
             }
         }
+    }
+    if (composeMessage && !isInPipMode) {
+        AlertDialog(onDismissRequest = { composeMessage = false },
+            title = { Text("发送弹幕") },
+            text = { OutlinedTextField(danmakuInput, { danmakuInput = it.take(120) }, singleLine = true) },
+            confirmButton = {
+                TextButton(enabled = danmakuInput.isNotBlank(), onClick = {
+                    val text = danmakuInput.trim()
+                    val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    composeMessage = false
+                    danmakuInput = ""
+                    scope.launch { danmakuRepository.sendDanmaku(episodeId = activeEpisodeId, timeMs = pos, content = text) }
+                }) { Text("发送") }
+            },
+            dismissButton = { TextButton(onClick = { composeMessage = false }) { Text("取消") } })
     }
 }
 

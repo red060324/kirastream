@@ -117,6 +117,7 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
         }
         val imageHttpClient = OkHttpClient.Builder()
             .dispatcher(imageDispatcher)
+            .eventListenerFactory { io.github.red060324.kirastream.data.remote.HttpTiming("封面") }
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
@@ -124,6 +125,7 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
             .build()
 
         return ImageLoader.Builder(context)
+            .eventListenerFactory { io.github.red060324.kirastream.data.remote.PosterTiming() }
             .components {
                 add(OkHttpNetworkFetcherFactory(callFactory = { imageHttpClient }))
             }
@@ -139,7 +141,7 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
                     .build()
             }
             .fetcherCoroutineContext(Dispatchers.IO.limitedParallelism(6))
-            .decoderCoroutineContext(Dispatchers.IO.limitedParallelism(3))
+
             .crossfade(200)
             .build()
     }

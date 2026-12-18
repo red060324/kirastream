@@ -1,5 +1,6 @@
 package io.github.red060324.kirastream.ui.history
 
+import io.github.red060324.kirastream.ui.designsystem.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -56,6 +57,7 @@ fun HistoryScreen(
     onOpenAnime: (bgmId: Long) -> Unit,
     onBack: (() -> Unit)? = null,
 ) {
+    val posters = LocalPosters.current
     val records by libraryStore.historyFlow.collectAsStateWithLifecycle()
     var showClearConfirm by remember { mutableStateOf(false) }
 
@@ -125,7 +127,7 @@ fun HistoryScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { onOpenAnime(rec.bgmId) }
+                            .clickable { posters.last = PosterSeed(rec.bgmId, rec.title, rec.coverUrl, 0.0, "history:${rec.bgmId}"); onOpenAnime(rec.bgmId) }
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -137,12 +139,7 @@ fun HistoryScreen(
                                 .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                         ) {
                             if (rec.coverUrl.isNotBlank()) {
-                                AsyncImage(
-                                    model = rec.coverUrl,
-                                    contentDescription = rec.title,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
+                                Poster(rec.coverUrl, rec.title, "history:${rec.bgmId}", Modifier.fillMaxSize())
                             }
                         }
                         Spacer(modifier = Modifier.width(14.dp))
