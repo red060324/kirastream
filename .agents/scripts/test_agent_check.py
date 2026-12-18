@@ -100,6 +100,13 @@ class Workflow(unittest.TestCase):
         self.assertIn("起草", self.check())
         self.assertIn("injectSteps", self.hook())
 
+    def test_release_and_cleanup_advice(self):
+        self.spec("APPROVED")
+        self.assertIn("release-check", str(self.hook(lastUserInput="准备发布")))
+        self.assertEqual(self.hook(lastUserInput="检查 UI"), {})
+        self.git("switch", "main")
+        self.assertIn("branch-check", self.check())
+
     def test_multiple_approved(self):
         self.spec("APPROVED")
         self.spec("APPROVED", "other")

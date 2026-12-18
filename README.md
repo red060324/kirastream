@@ -14,6 +14,13 @@ current checkout. For implementation, clarify scope, create a branch from
 current main, then draft the applicable Spec for review. Wait for explicit
 approval before implementing Lite or Full work.
 
+## Android releases and branch cleanup
+
+Read the [release runbook](docs/guidance/production-deploy.md) before merging.
+Use `make branch-check` for branch inventory, `make branch-clean` for a preview and
+`make release-check` for read-only production validation. A merged PR with a release
+label can publish automatically. No label means skip.
+
 ## Architecture Overview
 
 KiraStream separates **cloud intelligence** from **local media playback**:

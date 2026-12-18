@@ -13,8 +13,12 @@ android {
         applicationId = "io.github.red060324.kirastream"
         minSdk = 26
         targetSdk = 35
-        versionCode = 161
-        versionName = "1.5.11"
+        // Local builds can use the migration baseline. Releases always inject both values.
+        val releaseName = providers.gradleProperty("KIRASTREAM_VERSION_NAME").orNull
+        val releaseCode = providers.gradleProperty("KIRASTREAM_VERSION_CODE").orNull
+        require((releaseName == null) == (releaseCode == null))
+        versionCode = releaseCode?.toInt() ?: 161
+        versionName = releaseName ?: "1.5.11"
 
         // Default points emulator traffic to local Go server; override via -PKIRASTREAM_API_URL=https://...
         val rawApiUrl = (project.findProperty("KIRASTREAM_API_URL") as? String)

@@ -88,11 +88,16 @@ def inspect(cwd):
         if issues:
             needs_review = True
         lines.append(f"{folder} {status} {'，'.join(issues)}".rstrip())
+    if not active and branch == "main":
+        lines.append("拉取主干后用 make branch-check 核对遗留；清理前先预览，不自动删除。")
+    if not active and branch and branch != "main":
+        lines.append("交付前核对 PR 的 release 标签和版本预览；发布后运行 make release-check 和 make branch-check。")
     if not active:
         lines.append("只读讨论无需 Spec。需求明确后按 kirastream-spec-flow 分档，主动起草 Lite / Full 并等待批准。")
     elif active > 1:
         lines.append("多份候选，逐项核对任务和授权。")
     if active:
+        lines.append("PR 选择 release:skip/patch/minor/major；合并前核对版本与授权，收尾先 make branch-check。")
         lines.append("只实施本次明确批准且材料齐全的范围。范围变化先更新并确认 Spec。")
     quiet = bool(base and branch and branch != "main" and active == 1 and not needs_review)
     return "\n".join(lines), quiet
@@ -113,7 +118,9 @@ def hook(event):
         return {}
     message, quiet = inspect(cwd)
     if quiet:
-        return {}
+        if not isinstance(prompt, str) or not re.search(r"合并|发布|发版|清理分支|merge|release", prompt, re.I):
+            return {}
+        message = "合入前核对 PR 版本预览、授权、主干与 CI。发布后执行 make release-check，收尾先 make branch-check。"
     return {"injectSteps": [{"systemMessage": {"systemMessage": message}}], "terminationBehavior": ""}
 
 

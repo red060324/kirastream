@@ -27,17 +27,33 @@ keytool -genkeypair -v \
 
 > **安全铁律**：严禁将 `.jks` 文件提交到 Git！请妥善备份，以后每次升级新版都需同一把密钥签名。
 
-## 三、 通过 GitHub Releases 自动编译并发布 v1.0 APK
+## 三、Android 发布与回滚
 
-1. 在 GitHub 仓库 **Settings -> Secrets and variables -> Actions** 中配置以下 Secrets：
-   - `ANDROID_KEYSTORE_BASE64`：`base64 -i kirastream-release.jks | pbcopy`
-   - `ANDROID_STORE_PASSWORD`：你的 Keystore 密码
-   - `ANDROID_KEY_ALIAS`：`kirastream`
-   - `ANDROID_KEY_PASSWORD`：你的 Key 密码
-   - `KIRASTREAM_PROD_API_URL`：`https://api.your-domain.com/`
-2. 推送版本标签即可自动触发 `.github/workflows/release-android.yml` 编译签名并创建公开下载页：
-   ```bash
-   git tag v1.0.0
-   git push origin v1.0.0
-   ```
-3. 几分钟后打开 `https://github.com/red060324/kirastream/releases`，任何人点击下载 `KiraStream-v1.0.0-release.apk` 即可直接安装使用！
+### 提交前
+
+仓库使用 `release:patch`、`release:minor`、`release:major` 和 `release:skip`。示例基线 v1.5.11 / 161，三种递增分别得到 1.5.12、1.6.0 和 2.0.0，版本码均为 162。缺标签跳过，多个标签或未知策略报错。纯工程 PR 明确选 skip。跳过发布的业务 PR 也应填写中文更新说明，下次按主干顺序收集。
+
+在 PR 的 `## 用户更新说明` 下写单行 `- ` 列表。仅使用纯文本，不放凭据、控制字符、引号、反斜线、美元符号、反引号或井号。合并后的 OTA 文案上限 1200 字符。核对最新 CI 的流程摘要。若版本基线变化，在合并前重新检查预览和授权。紧邻发版的 PR 按顺序合入，先等上一版完成。直接推送、手动 Tag 或事后改标签均不是发布入口。
+
+### CI 和发布
+
+- 仓库配置四项 Android 签名 Secrets（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEY_ALIAS`、`ANDROID_STORE_PASSWORD`、`ANDROID_KEY_PASSWORD`）、`ECS_HOST`、`ECS_SSH_KEY` 和 Actions 变量 `KIRASTREAM_API_URL`。仓库启用合并后自动删除 PR 分支。
+- 主干流程检查、全仓门禁和 Android 构建成功后调用 release-android.yml。若本次触发了 ECS，等待相同提交部署通过。只接受最新 main 的已合入 PR。后端版本独立。发布队列串行，旧提交退出，不能覆盖新版本。
+- 正式版从最新 Release 的 release.json 获取版本，仅 v1.5.11 以 161 引导。Gradle 通过 KIRASTREAM_VERSION_NAME / KIRASTREAM_VERSION_CODE 注入；普通本地构建保留开发基线。公开前验证正式证书指纹、包名、生产地址、版本和校验和。保留迁移基线版本的签名身份，合法轮换前先单独评审。
+- 同一任务创建草稿、上传 APK、SHA-256 和 release.json，发布时创建标签，随后下载核验。更新 ECS 的版本、链接和中文文案，重建 API，核验健康和更新接口。更新失败恢复原环境文件并重建 API。客户端可能在 OTA 同步前从 GitHub 看到正式版。
+- 失败后检查日志及 GitHub 发布状态。若仍是最新 main，重跑同一次主干工作流的失败任务。已有同提交正式版只复核并同步，匹配的未发布草稿可重新上传。遇到陌生 Tag、版本冲突或旧提交时保留现场，使用新 PR 解决，禁止覆盖已发版本。需要回退代码走 revert PR 和更高版本码，不让已安装用户降级。
+
+### 本地验收与收尾
+
+在项目根目录使用 Git、gh（已登录）、Python 3.9+、Make、JDK 17 和 Android SDK，确保已获取正式标签。下列版本检查只读。
+
+```bash
+git fetch --prune --tags origin
+git switch main
+git merge --ff-only origin/main
+API_URL="$(gh variable get KIRASTREAM_API_URL)" BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0" make release-check
+make branch-check
+make branch-clean BRANCH=feat/example
+```
+
+将 SDK 目录改为已安装的构建工具版本。分支检查刷新远端引用，列出远端、工作树和 PR 证据。核对本次 PR 对应的分支及完整提交号后，用 `make branch-clean BRANCH=feat/example TIP=<完整SHA> APPLY=1` 清理本地引用。仅在本次临时工作树确认无任何改动和忽略文件时追加 `WORKTREE=1`。再次运行 `make branch-check` 验证。GitHub 只自动处理已合入 PR 的远端分支，其他远端分支或无法核实的本地分支保留，另行核对。不要用强制清理代替审核。

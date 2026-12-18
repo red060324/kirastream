@@ -41,7 +41,9 @@
    - 缺陷修复：`fix/<issue-summary>`
    - 工程/文档：`chore/<topic>` 或 `docs/<topic>`
 2. **Conventional Commits**：所有提交遵循 `<type>(<scope>): <subject>` 格式（如 `feat(danmaku): add time-bucket sharding`、`test(proxy): verify HTTP 206 range slicing`），保证 GitHub 历史清晰可追溯。
-3. **Pull Request 合入**：推送分支到 GitHub 后，通过 PR 关联对应 `specs/YYYYMMDD-<feature>/`，核对最新提交的 PRE_MERGE 和 Android 两项 CI。全绿且已获合并授权后合入 `main`。发布须有对应版本的授权，已明确授权的步骤无需重复确认。
+3. **Pull Request 合入**：推送分支到 GitHub 后，通过 PR 关联对应 `specs/YYYYMMDD-<feature>/`，核对最新提交的流程检查、PRE_MERGE 和 Android 三项 CI。全绿且已获合并授权后合入 `main`。发布须有对应版本的授权，已明确授权的步骤无需重复确认。
+
+4. **版本与收尾**：按[发布手册](docs/guidance/production-deploy.md)选择一个 `release:skip`、`release:patch`、`release:minor` 或 `release:major`。默认跳过。合并发版 PR 会自动发布，须先核对预览及版本授权。后端单独部署。合入后检查主干结果、适用的 ECS 和 OTA，再从干净 main 执行 `make branch-check`。只有确认已合入且属于当前任务时才定向清理，不得按分支前缀或日期批量删除。
 
 ## 5. 标准验证入口
 

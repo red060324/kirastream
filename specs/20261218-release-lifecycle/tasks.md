@@ -1,0 +1,5 @@
+- [x] [PRE_MERGE] AC-1 分支检查、保守清理与隔离回归
+- [x] [PRE_MERGE] AC-2 标签策略、预览和 Gradle 版本注入
+- [x] [PRE_MERGE] AC-3 发布编排、构建验证、并发与重试
+- [x] [PRE_MERGE] AC-4 中文说明、OTA 同步与验收
+- [x] [PRE_MERGE] AC-5 开发入口、Skill、Hook 与门禁证据
