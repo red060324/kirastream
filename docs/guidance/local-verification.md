@@ -32,6 +32,17 @@ make pre-merge
 4. `typecheck`：全 Workspace TypeScript 严格类型检查（`tsc --noEmit`）。
 5. `test-ts`：前端与客户端核心逻辑单元测试。
 
+### Android 与开发工具
+
+`make pre-merge` 不包含 Android。涉及 Android 时对齐 [.github/workflows/ci.yml](../../.github/workflows/ci.yml)，另执行
+
+```bash
+cd apps/android
+gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
+```
+
+变更流程脚本时运行 `make test-agent-check`。每个验收项记录命令、结果和未测范围。仅有构建成功不能证明真机交互通过，必测项未验证时保留 `BLOCKED`。
+
 ## 3. 专项性能与流媒体基准验证
 
 触及弹幕引擎、AC 自动机或本地流媒体代理时，额外运行 `.agents/skills/kirastream-media-bench/SKILL.md` 中的基准命令：

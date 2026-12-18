@@ -2,7 +2,7 @@
 
 - **Spec ID**: `20261217-spec-gate-hooks`
 - **Tier**: `Lite`
-- **Status**: `IMPLEMENTED`
+- **Status**: `SUPERSEDED`
 - **Supersedes**: `None`
 
 ## 1. 背景与目标 (Goals)

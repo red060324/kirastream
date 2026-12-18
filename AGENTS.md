@@ -15,13 +15,13 @@
 
 ## 2. 研发工作流（SDD 三档分流）
 
-所有功能开发与重构默认由 `.agents/skills/kirastream-spec-flow/SKILL.md` 驱动，并由 `.agents/hooks.json`（`PreInvocation` 无弹窗提醒钩子）在未检测到活跃 `specs/*/spec.md` 时自动提示 Agent 提醒用户先走 Spec 流程：
+以 [kirastream-spec-flow](.agents/skills/kirastream-spec-flow/SKILL.md) 为统一流程入口。接手时阅读 [架构](ARCHITECTURE.md)，在仓库根目录运行 `make agent-check`，核对当前任务和授权。仅调研、咨询无需新建分支或 Spec。需求明确后先从最新 main 建独立分支，再主动起草对应材料供用户评审。客户端支持 `.agents/hooks.json` 时可自动提醒，无法执行时按 Skill 人工核对。
 
 - **Fast Path**：纯样式微调、文案修正、无公共契约与行为变更的局部修复 -> 明确范围后直接修改并跑最小验证。
 - **Lite Spec**：单端内部功能迭代 -> 先产出 `specs/YYYYMMDD-<name>/{spec,tasks,test-plan}.md`，经用户批准后再写生产代码。
 - **Full Spec**：跨三端特性、新增表/Redis Key、变更 OpenAPI/WS/IPC 契约或渲染管线 -> 必须额外产出 `plan.md`（含资源生命周期与契约对齐审查），完工时产出含 5 项门禁证据表的 `report.md`。
 
-> **铁律**：当实现过程中发现需求范围、表结构或跨端接口需调整时，**必须先更新活跃 Spec，再修改生产代码**。严禁在生产路径遗留 `test-only`、硬编码 Mock 或 `//nolint` / `@ts-ignore`。
+> **铁律**：当实现过程中发现需求范围、表结构或跨端接口需调整时，**必须先更新活跃 Spec，确认新增范围后再修改生产代码**。严禁在生产路径遗留 `test-only`、硬编码 Mock 或 `//nolint` / `@ts-ignore`。
 
 ## 3. 三端分层与资源生命周期底线
 
@@ -41,7 +41,7 @@
    - 缺陷修复：`fix/<issue-summary>`
    - 工程/文档：`chore/<topic>` 或 `docs/<topic>`
 2. **Conventional Commits**：所有提交遵循 `<type>(<scope>): <subject>` 格式（如 `feat(danmaku): add time-bucket sharding`、`test(proxy): verify HTTP 206 range slicing`），保证 GitHub 历史清晰可追溯。
-3. **Pull Request 合入**：推送分支到 GitHub 后，通过 PR 关联对应 `specs/YYYYMMDD-<feature>/`，等待 GitHub Actions CI (`make pre-merge`) 全绿后合入 `main`。
+3. **Pull Request 合入**：推送分支到 GitHub 后，通过 PR 关联对应 `specs/YYYYMMDD-<feature>/`，核对最新提交的 PRE_MERGE 和 Android 两项 CI。全绿且已获合并授权后合入 `main`。发布须有对应版本的授权，已明确授权的步骤无需重复确认。
 
 ## 5. 标准验证入口
 

@@ -1,0 +1,128 @@
+"""Read-only KiraStream workflow advice for Make and PreInvocation."""
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+
+def metadata(path):
+    fields = {}
+    if not path.is_symlink() and path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines()[:20]:
+            key, _, value = line.partition(":")
+            fields[key.strip(" -*").lower()] = value.strip().strip("`")
+    return fields
+
+
+def evaluate(folder, fields):
+    status = fields.get("status", "").upper()
+    tier = fields.get("tier", "").lower()
+    if status in ("IMPLEMENTED", "SUPERSEDED"):
+        return status, [], True
+    issues = []
+    if status == "DRAFT":
+        issues.append("提交评审并等待明确批准")
+    elif status != "APPROVED":
+        status = "UNKNOWN"
+        issues.append("状态未知，核对 Status")
+    if tier not in ("lite", "full"):
+        issues.append("核对 Tier")
+    required = ["tasks.md", "test-plan.md"]
+    if tier == "full":
+        required.append("plan.md")
+    for name in required:
+        file = folder / name
+        if file.is_symlink() or not file.is_file() or not file.read_text(encoding="utf-8").strip():
+            issues.append("缺少 " + name)
+    return status, issues, False
+
+
+def inspect(cwd):
+    deadline = time.monotonic() + 3
+
+    def git(*args, optional=False):
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(cwd), *args],
+            capture_output=True, text=True, timeout=max(.01, deadline - time.monotonic()))
+        if result.returncode and not (optional and result.returncode == 1):
+            raise RuntimeError("Git 查询失败")
+        return result.stdout.rstrip("\n")
+
+    cwd = Path(git("rev-parse", "--show-toplevel"))
+    branch = git("symbolic-ref", "-q", "--short", "HEAD", optional=True)
+    base = next((ref for ref in ("origin/main", "main")
+                 if git("rev-parse", "--verify", "--quiet", ref, optional=True)), "")
+    lines = [f"分支 {branch or '分离 HEAD'} | 基线 {base or '基线缺失，请获取 origin/main'}"]
+    if not branch or branch == "main":
+        lines.append("实施前从最新 main 创建独立分支。")
+    paths = set()
+    if base:
+        ancestor = git("merge-base", base, "HEAD", optional=True)
+        if not ancestor:
+            lines.append("无法确定共同基线，请补全历史。")
+            base = ""
+        else:
+            paths.update(git("diff", "--name-only", "-z", ancestor, "HEAD", "--", "specs").split("\0"))
+    paths.update(git("diff", "--name-only", "-z", "HEAD", "--", "specs").split("\0"))
+    paths.update(git("ls-files", "-oz", "--exclude-standard", "--", "specs").split("\0"))
+    folders = {Path(*Path(p).parts[:2]) for p in paths if len(Path(p).parts) >= 3}
+    active = 0
+    needs_review = False
+    for folder in sorted(folders):
+        path = cwd / folder
+        if path.is_symlink() or not path.is_dir():
+            continue
+        fields = metadata(path / "spec.md")
+        status, issues, historical = evaluate(path, fields)
+        if historical:
+            lines.append(f"{folder} {status}（历史）")
+            continue
+        active += 1
+        expected = fields.get("branch")
+        if not expected:
+            issues.append("缺少 Branch，人工核对归属")
+        elif expected != branch:
+            issues.append("分支不符")
+        if issues:
+            needs_review = True
+        lines.append(f"{folder} {status} {'，'.join(issues)}".rstrip())
+    if not active:
+        lines.append("只读讨论无需 Spec。需求明确后按 kirastream-spec-flow 分档，主动起草 Lite / Full 并等待批准。")
+    elif active > 1:
+        lines.append("多份候选，逐项核对任务和授权。")
+    if active:
+        lines.append("只实施本次明确批准且材料齐全的范围。范围变化先更新并确认 Spec。")
+    quiet = bool(base and branch and branch != "main" and active == 1 and not needs_review)
+    return "\n".join(lines), quiet
+
+
+FAST = re.compile(r"(?:这次|本次)?\s*(?:直接改[，, ]*)?(?:走\s*)?(?:fast[ _-]*path|跳过\s*spec|skip[ _-]*spec)[。!！]?", re.I)
+
+
+def hook(event):
+    if not isinstance(event, dict) or event.get("invocationNum", 0) != 0:
+        return {}
+    paths = event.get("workspacePaths")
+    cwd = event.get("cwd") or (paths[0] if isinstance(paths, list) and paths else None)
+    if not isinstance(cwd, str) or not cwd:
+        return {}
+    prompt = event.get("lastUserInput")
+    if isinstance(prompt, str) and FAST.fullmatch(prompt.strip()):
+        return {}
+    message, quiet = inspect(cwd)
+    if quiet:
+        return {}
+    return {"injectSteps": [{"systemMessage": {"systemMessage": message}}], "terminationBehavior": ""}
+
+
+if __name__ == "__main__":
+    as_hook = sys.argv[1:] == ["--hook"]
+    try:
+        if as_hook:
+            print(json.dumps(hook(json.load(sys.stdin)), ensure_ascii=False))
+        else:
+            print(inspect(Path.cwd())[0])
+    except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired):
+        print("{}" if as_hook else "无法检查 Git 或 Spec，请按 kirastream-spec-flow 人工核对。")

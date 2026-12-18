@@ -1,6 +1,7 @@
 # Spec: <特性名称>
 
 - **Spec ID**: `YYYYMMDD-<feature-name>`
+- **Branch**: `<current-branch>`
 - **Tier**: `Lite` | `Full`
 - **Status**: `DRAFT` | `APPROVED` | `IMPLEMENTED` | `SUPERSEDED`
 - **Supersedes**: `None`
