@@ -12,6 +12,8 @@ description: >-
 
 ## 1. Intake & Triage
 
+> **自动提醒钩子**：仓库根目录 `.agents/hooks.json` 已挂载 `PreInvocation` 钩子（`./skills/kirastream-spec-flow/scripts/check_spec_reminder.sh`）。当在 `kirastream` 工作区内开启新需求且当前分支尚无活跃 `specs/*/spec.md` 时，会自动向 Agent 注入无弹窗提醒（用户若明确回复「走 Fast Path / 跳过 spec / 直接改」，同会话该分支将自动静默）。
+
 1. Read `AGENTS.md`, `ARCHITECTURE.md`, and `docs/guidance/spec-driven-development.md` from the repository root.
 2. Inspect relevant neighboring code and active specs under `specs/`. Classify existing code patterns as **reusable standard**, **tech debt**, or **uncertain** (never blindly copy tech debt).
 3. Run focused clarification rounds (at most 3 concise questions per round) until scope, non-goals, edge/degraded behavior, and acceptance criteria are unambiguous.
@@ -31,7 +33,13 @@ For `Lite` or `Full` work:
    - **Boundary Error Normalization**: Driver sentinels (`pgx.ErrNoRows`, `redis.Nil`) and raw third-party HTTP errors normalize inside `repository` / `provider` adapters.
    - **Compliance Purity**: Zero hardcoded pirated site URLs in repo; zero video hosting/proxying on the Go cloud server.
 3. Classify every task in `tasks.md` as `[PRE_MERGE]` or `[FOLLOW_UP]`.
-4. **STOP before editing production code** and present the spec artifacts for explicit user approval.
+4. **Pre-Approval Spec Quality Gate** (self-check before showing `DRAFT` to user, grounded in ISO/IEEE 29148, Google Design Docs, and BDD/RTM):
+   - **Code-Grounded**: References real affected files/contracts and explicitly separates reusable patterns from existing tech debt.
+   - **Explicit Boundaries**: Defines concrete `Non-Goals` and at least one failure/degraded path (network timeout, empty data, concurrency/reconnect).
+   - **Verifiable AC (No Fluff)**: Every `AC-N` states a deterministic trigger -> observable result (no vague adjectives like "faster", "smoother", "handle properly").
+   - **AC <-> Test Plan Traceability**: Every `AC-N` in `spec.md` maps to at least one concrete test case in `test-plan.md`.
+   - **Invariant & Approval Check**: All 4 architectural invariants above are verified, and `Status` remains `DRAFT` until explicit user approval.
+5. **STOP before editing production code** and present the spec artifacts for explicit user approval (update `Status` to `APPROVED` only after user confirms).
 
 ## 3. Controlled Implementation
 
