@@ -5,6 +5,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
+import java.io.IOException
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -18,6 +19,34 @@ import org.junit.Test
 
 @OptIn(UnstableApi::class)
 class ParallelRangeDataSourceTest {
+
+    @Test fun rejectsWrongOffsetAndIgnoredRange() {
+        for (status in listOf(200, 206, 416)) {
+            val ds = ParallelRangeDataSource(buildClient { chain ->
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(status).message("reply").header("Content-Range", "bytes 0-3/8")
+                    .body(ByteArray(4).toResponseBody()).build()
+            }, "test", onBytesDownloaded = {})
+            try {
+                ds.openUrl("https://test.invalid/x", 4)
+                org.junit.Assert.fail("accepted $status")
+            } catch (_: IOException) { } finally { ds.close() }
+        }
+    }
+
+    @Test fun openDoesNotConsumeTheFirstChunk() {
+        var consumed = false
+        val ds = ParallelRangeDataSource(buildClient { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(206).message("ok").header("Content-Range", "bytes 4-7/8")
+                .body(byteArrayOf(1,2,3,4).toResponseBody()).build()
+        }, "test", onBytesDownloaded = { consumed = true })
+        ds.openUrl("https://test.invalid/x", 4)
+        assertTrue(!consumed)
+        assertEquals(1, ds.read(ByteArray(1),0,1))
+        assertTrue(consumed)
+        ds.close()
+    }
 
     private fun buildClient(interceptor: Interceptor): OkHttpClient =
         OkHttpClient.Builder().addInterceptor(interceptor).build()

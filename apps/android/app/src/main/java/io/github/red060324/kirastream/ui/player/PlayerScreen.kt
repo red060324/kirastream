@@ -553,6 +553,7 @@ fun PlayerScreen(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
+                    PlaybackTrace.finish("就绪")
                     watchPartySyncController.onPlaybackReady(System.currentTimeMillis())
                     isAutoRetrying = false
                     playerErrorMsg = null
@@ -589,6 +590,7 @@ fun PlayerScreen(
 
             override fun onPlayerError(error: PlaybackException) {
                 isBuffering = false
+                PlaybackTrace.finish(error.errorCodeName)
                 val cause = error.cause
                 val httpCode = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode ?: 0
                 ruleEngine?.recordDiagnostic(
@@ -667,6 +669,9 @@ fun PlayerScreen(
                 reason: Int,
             ) {
                 if (reason != Player.DISCONTINUITY_REASON_SEEK) return
+                if (activeStreamUseHls) hlsPrefetcher.onSeek(newPosition.positionMs)
+                PlaybackTrace.start(if (activeStreamUseHls) "HLS" else "MP4", newPosition.positionMs)
+                if (exoPlayer.playbackState == Player.STATE_READY) PlaybackTrace.finish("已就绪")
                 if (connectedRoomCode == null) return
                 val now = System.currentTimeMillis()
                 if (!watchPartySyncController.shouldBroadcastLocalEvent(now)) return
@@ -829,6 +834,7 @@ fun PlayerScreen(
             lifecycleOwner.lifecycle.removeObserver(observer)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             watchPartyClient.shutdown()
+            PlaybackTrace.finish("离开")
             exoPlayer.release()
         }
     }
@@ -1060,6 +1066,7 @@ fun PlayerScreen(
                                 exoPlayer.setPlaybackSpeed(playbackSpeed)
                             },
                             onDanmaku = { danmakuVisible = !danmakuVisible },
+                            onPrevious = if (selectedEpisodeIndex > 0) ({ selectedEpisodeIndex-- }) else null,
                             onNext = if (hasNextEpisode) ({ selectedEpisodeIndex += 1 }) else null,
                             onFullscreen = { toggleFullscreen() },
                             onPip = enterPip,

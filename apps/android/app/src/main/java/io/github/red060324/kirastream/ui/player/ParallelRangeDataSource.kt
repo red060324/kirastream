@@ -53,232 +53,153 @@ class ParallelRangeDataSource(
     }
 
     private var currentUri: Uri? = null
-    private var currentUrl: String = ""
-    private var requestHeaders: Map<String, String> = emptyMap()
+    private var session: Session? = null
+    private var started = false
 
-    // Fallback single-stream state (when server returns 200 instead of 206)
-    private var fallbackResponse: Response? = null
-    private var fallbackStream: InputStream? = null
+    private inner class Session(val url: String, val start: Long, val headers: Map<String,String>) {
+        val calls = ConcurrentHashMap.newKeySet<okhttp3.Call>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val chunks = mutableMapOf<Long, Deferred<ByteArray>>()
+        var response: Response? = null
+        var first: InputStream? = null
+        var total = -1L
+        var length = -1L
+        var cursor = 0L
+        @Volatile var closed = false
 
-    // Parallel Range state
-    private var parallelMode: Boolean = false
-    private var baseOffset: Long = 0L
-    private var readCursor: Long = 0L
-    private var endOffsetExclusive: Long = C.LENGTH_UNSET.toLong()
-    private var totalResourceLength: Long = C.LENGTH_UNSET.toLong()
-    private var activeScope: CoroutineScope? = null
-    private val chunkDeferreds = ConcurrentHashMap<Int, Deferred<ByteArray>>()
+        fun call(from: Long, to: Long): okhttp3.Call {
+            val builder = Request.Builder().url(url).header("User-Agent", userAgent)
+            headers.forEach { (k,v) -> if (v.isNotBlank()) builder.header(k,v) }
+            val call = httpClient.newCall(builder.header("Range", "bytes=$from-$to")
+                .header("Accept-Encoding","identity").build())
+            calls.add(call)
+            if (closed) call.cancel()
+            return call
+        }
+
+        fun verify(resp: Response, from: Long, to: Long): Long {
+            val parts = range.matchEntire(resp.header("Content-Range").orEmpty())?.groupValues
+                ?: throw IOException("Missing byte range")
+            val size = parts[3].toLongOrNull() ?: throw IOException("Invalid resource length")
+            val end = minOf(to, size - 1)
+            val declared = resp.body?.contentLength() ?: -1
+            if (resp.code != 206 || from >= size || parts[1].toLongOrNull() != from ||
+                parts[2].toLongOrNull() != end || (total >= 0 && total != size) ||
+                (declared >= 0 && declared != end-from+1)) throw IOException("Invalid range response")
+            return size
+        }
+
+        fun schedule(index: Long) {
+            for (i in maxOf(index,1L) until index+windowChunks) {
+                val from = start + i * chunkSizeBytes
+                if (from >= start+length) break
+                val to = minOf(from+chunkSizeBytes-1,start+length-1)
+                chunks.getOrPut(i) {
+                    scope.async {
+                        val request = call(from,to)
+                        try {
+                            request.execute().use { resp ->
+                                verify(resp,from,to)
+                                val bytes = ByteArray((to-from+1).toInt())
+                                java.io.DataInputStream(resp.body!!.byteStream()).readFully(bytes)
+                                onBytesDownloaded(bytes.size.toLong())
+                                bytes
+                            }
+                        } finally { calls.remove(request) }
+                    }
+                }
+            }
+        }
+
+        fun cancel() {
+            closed = true
+            scope.cancel()
+            calls.forEach { it.cancel() }
+            response?.close()
+        }
+    }
 
     override fun getUri(): Uri? = currentUri
 
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
         currentUri = dataSpec.uri
-        val len = openUrl(
-            url = dataSpec.uri.toString(),
-            startPos = dataSpec.position.coerceAtLeast(0L),
-            requestedLen = dataSpec.length,
-            extraHeaders = dataSpec.httpRequestHeaders,
-        )
+        val len = openUrl(dataSpec.uri.toString(), dataSpec.position, dataSpec.length, dataSpec.httpRequestHeaders)
         transferStarted(dataSpec)
+        started = true
         return len
     }
 
-    internal fun openUrl(
-        url: String,
-        startPos: Long = 0L,
-        requestedLen: Long = C.LENGTH_UNSET.toLong(),
-        extraHeaders: Map<String, String> = emptyMap(),
-    ): Long {
-        currentUrl = url
-        val merged = LinkedHashMap<String, String>(defaultHeaders.size + extraHeaders.size)
-        merged.putAll(defaultHeaders)
-        merged.putAll(extraHeaders)
-        requestHeaders = merged
-
-        val firstChunkEnd = if (requestedLen != C.LENGTH_UNSET.toLong() && requestedLen < chunkSizeBytes) {
-            startPos + requestedLen - 1L
-        } else {
-            startPos + chunkSizeBytes - 1L
-        }
-
-        val probeReq = buildRangeRequest(currentUrl, startPos, firstChunkEnd)
-        val probeResp = try {
-            httpClient.newCall(probeReq).execute()
-        } catch (e: IOException) {
+    internal fun openUrl(url: String, startPos: Long = 0L, requestedLen: Long = -1L,
+                         extraHeaders: Map<String,String> = emptyMap()): Long {
+        require(startPos >= 0 && requestedLen >= -1 && chunkSizeBytes > 0 && windowChunks > 0)
+        session?.cancel()
+        val s = Session(url,startPos,defaultHeaders + extraHeaders)
+        session = s
+        if (requestedLen == 0L) return 0L.also { s.length = 0 }
+        val end = startPos + minOf(chunkSizeBytes.toLong(), if (requestedLen < 0) Long.MAX_VALUE else requestedLen) - 1
+        try {
+            val resp = s.call(startPos,end).execute()
+            PlaybackTrace.response(resp.code)
+            s.response = resp
+            val body = resp.body ?: throw IOException("Empty media response")
+            when {
+                resp.code == 206 -> {
+                    s.total = s.verify(resp,startPos,end)
+                    s.length = s.total - startPos
+                }
+                resp.code == 200 && startPos == 0L -> s.length = body.contentLength()
+                else -> throw IOException("Cannot read media at offset $startPos (HTTP ${resp.code})")
+            }
+            if (requestedLen >= 0) s.length = if (s.length < 0) requestedLen else minOf(requestedLen,s.length)
+            s.first = body.byteStream()
+            if (s.total > 0) s.schedule(0)
+            return s.length
+        } catch (e: Exception) {
+            s.cancel()
             throw e
         }
-
-        if (probeResp.code == 206) {
-            val contentRange = probeResp.header("Content-Range").orEmpty()
-            val totalLen = parseTotalLength(contentRange)
-            val firstBytes = probeResp.use { resp ->
-                resp.body?.bytes() ?: ByteArray(0)
-            }
-            if (firstBytes.isNotEmpty()) {
-                onBytesDownloaded(firstBytes.size.toLong())
-            }
-
-            if (totalLen > 0L) {
-                parallelMode = true
-                baseOffset = startPos
-                readCursor = startPos
-                totalResourceLength = totalLen
-                val remaining = (totalLen - startPos).coerceAtLeast(0L)
-                val effectiveLen = if (requestedLen != C.LENGTH_UNSET.toLong()) {
-                    minOf(requestedLen, remaining)
-                } else {
-                    remaining
-                }
-                endOffsetExclusive = startPos + effectiveLen
-
-                val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-                activeScope = scope
-                chunkDeferreds.clear()
-                chunkDeferreds[0] = scope.async { firstBytes }
-                scheduleWindowLocked(0)
-                return effectiveLen
-            } else {
-                // 206 without parseable total length: serve the bytes we already read via fallback stream
-                parallelMode = false
-                fallbackStream = firstBytes.inputStream()
-                return firstBytes.size.toLong()
-            }
-        }
-
-        if (probeResp.isSuccessful) {
-            // Origin returned 200 OK (does not support Range) -> stream directly without overhead
-            parallelMode = false
-            fallbackResponse = probeResp
-            fallbackStream = probeResp.body?.byteStream()
-            return probeResp.body?.contentLength() ?: C.LENGTH_UNSET.toLong()
-        }
-
-        val code = probeResp.code
-        probeResp.close()
-        throw IOException("Unexpected HTTP status $code for $currentUrl")
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
-        if (!parallelMode) {
-            val stream = fallbackStream ?: return C.RESULT_END_OF_INPUT
-            val n = stream.read(buffer, offset, length)
-            if (n == -1) return C.RESULT_END_OF_INPUT
-            bytesTransferred(n)
-            onBytesDownloaded(n.toLong())
-            return n
+        val s = session ?: return C.RESULT_END_OF_INPUT
+        if (s.length >= 0 && s.cursor >= s.length) return C.RESULT_END_OF_INPUT
+        val maxRead = minOf(length.toLong(), if (s.length < 0) Long.MAX_VALUE else s.length-s.cursor).toInt()
+        val idx = s.cursor / chunkSizeBytes
+        val n = if (idx == 0L || s.total < 0) {
+            val count = s.first!!.read(buffer,offset,if (s.total < 0) maxRead else minOf(maxRead,chunkSizeBytes-s.cursor.toInt()))
+            if (count < 0) {
+                if (s.length >= 0) throw java.io.EOFException("Truncated initial range")
+                return C.RESULT_END_OF_INPUT
+            }
+            PlaybackTrace.bytes()
+            onBytesDownloaded(count.toLong())
+            count
+        } else {
+            s.schedule(idx)
+            val chunk = try { runBlocking { s.chunks.getValue(idx).await() } }
+                catch (e: Exception) { throw IOException("Range read interrupted",e) }
+            val pos = (s.cursor % chunkSizeBytes).toInt()
+            val count = minOf(maxRead, chunk.size-pos)
+            chunk.copyInto(buffer,offset,pos,pos+count)
+            if (pos+count == chunk.size) s.chunks.remove(idx)
+            count
         }
-
-        if (readCursor >= endOffsetExclusive) {
-            return C.RESULT_END_OF_INPUT
-        }
-
-        val relOffset = readCursor - baseOffset
-        val chunkIndex = (relOffset / chunkSizeBytes).toInt()
-        val offsetInChunk = (relOffset % chunkSizeBytes).toInt()
-
-        scheduleWindowLocked(chunkIndex)
-        val deferred = chunkDeferreds[chunkIndex] ?: return C.RESULT_END_OF_INPUT
-        val chunkBytes = try {
-            runBlocking { deferred.await() }
-        } catch (e: Exception) {
-            throw (e as? IOException) ?: IOException("Parallel range chunk #$chunkIndex failed", e)
-        }
-
-        if (offsetInChunk >= chunkBytes.size) {
-            return C.RESULT_END_OF_INPUT
-        }
-
-        val maxByEnd = (endOffsetExclusive - readCursor).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        val available = chunkBytes.size - offsetInChunk
-        val toCopy = minOf(length, available, maxByEnd)
-        System.arraycopy(chunkBytes, offsetInChunk, buffer, offset, toCopy)
-        readCursor += toCopy
-        bytesTransferred(toCopy)
-
-        // Evict fully consumed chunk immediately to keep memory strictly bounded
-        if (offsetInChunk + toCopy >= chunkBytes.size) {
-            chunkDeferreds.remove(chunkIndex)
-            scheduleWindowLocked(chunkIndex + 1)
-        }
-        return toCopy
+        s.cursor += n
+        if (started) bytesTransferred(n)
+        return n
     }
 
     override fun close() {
-        val wasOpen = currentUri != null
-        activeScope?.cancel()
-        activeScope = null
-        chunkDeferreds.clear()
-        runCatching { fallbackStream?.close() }
-        runCatching { fallbackResponse?.close() }
-        fallbackStream = null
-        fallbackResponse = null
-        parallelMode = false
+        session?.cancel()
+        session = null
         currentUri = null
-        if (wasOpen) {
-            transferEnded()
-        }
-    }
-
-    private fun scheduleWindowLocked(currentChunkIndex: Int) {
-        val scope = activeScope ?: return
-        for (i in 0 until windowChunks) {
-            val idx = currentChunkIndex + i
-            val chunkStart = baseOffset + idx.toLong() * chunkSizeBytes
-            if (chunkStart >= endOffsetExclusive) break
-            val chunkEnd = minOf(chunkStart + chunkSizeBytes - 1L, endOffsetExclusive - 1L)
-            chunkDeferreds.computeIfAbsent(idx) {
-                scope.async {
-                    fetchRangeChunk(chunkStart, chunkEnd)
-                }
-            }
-        }
-    }
-
-    private fun fetchRangeChunk(start: Long, end: Long): ByteArray {
-        var lastError: IOException? = null
-        repeat(2) {
-            val req = buildRangeRequest(currentUrl, start, end)
-            try {
-                httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        throw IOException("Range HTTP ${resp.code} for bytes=$start-$end")
-                    }
-                    val bytes = resp.body?.bytes() ?: ByteArray(0)
-                    if (bytes.isNotEmpty()) {
-                        onBytesDownloaded(bytes.size.toLong())
-                    }
-                    return bytes
-                }
-            } catch (e: IOException) {
-                lastError = e
-            }
-        }
-        throw lastError ?: IOException("Range fetch failed for bytes=$start-$end")
-    }
-
-    private fun buildRangeRequest(url: String, start: Long, end: Long): Request {
-        val builder = Request.Builder()
-            .url(url)
-            .header("Range", "bytes=$start-$end")
-            .header("User-Agent", userAgent)
-        for ((k, v) in requestHeaders) {
-            if (!k.equals("Range", ignoreCase = true) && !k.equals("User-Agent", ignoreCase = true)) {
-                builder.header(k, v)
-            }
-        }
-        return builder.build()
-    }
-
-    private fun buildMergedHeaders(dataSpec: DataSpec): Map<String, String> {
-        val merged = LinkedHashMap<String, String>(defaultHeaders.size + dataSpec.httpRequestHeaders.size)
-        merged.putAll(defaultHeaders)
-        merged.putAll(dataSpec.httpRequestHeaders)
-        return merged
+        if (started) { started = false; transferEnded() }
     }
 
     companion object {
+        private val range = Regex("""bytes ([0-9]+)-([0-9]+)/([0-9]+)""",RegexOption.IGNORE_CASE)
         const val DEFAULT_CHUNK_SIZE_BYTES = 2 * 1024 * 1024 // 2 MB per Range chunk
         const val DEFAULT_WINDOW_CHUNKS = 3 // 3 concurrent chunks = 6 MB max RAM window
 
