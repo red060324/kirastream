@@ -161,6 +161,7 @@ object KiraMediaCache {
         override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
         override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
             if (isNetwork && bytesTransferred > 0) {
+                PlaybackTrace.bytes()
                 recordDownloadedBytes(bytesTransferred.toLong())
             }
         }

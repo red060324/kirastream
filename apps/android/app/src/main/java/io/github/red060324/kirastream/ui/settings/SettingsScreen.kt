@@ -773,6 +773,11 @@ fun SettingsDetailSubScreen(
                             Text(if (expandedTiming) "收起" else "查看最近请求")
                         }
                         if (expandedTiming) Text(timings.joinToString("\n"), Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+                        val seeks by io.github.red060324.kirastream.ui.player.PlaybackTrace.records.collectAsStateWithLifecycle()
+                        if (seeks.isNotEmpty()) {
+                            KiraPreferenceGroupHeader("本次跳播记录")
+                            Text(seeks.joinToString("\n"), Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+                        }
                         KiraPreferenceGroupHeader("访问加速")
                         KiraSwitchPreferenceRow(
                             title = "规则仓库与安装包镜像加速",

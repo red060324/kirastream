@@ -11,6 +11,9 @@ import android.graphics.drawable.Icon as AndroidIcon
 import android.os.Build
 import android.util.Rational
 import androidx.activity.ComponentActivity
+import androidx.compose.animation.core.animateIntAsState
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.AnimatedVisibility
@@ -148,7 +151,7 @@ internal fun playerClock(ms: Long): String {
 internal fun VideoControls(
     player: Player, title: String, fullscreen: Boolean, busy: Boolean,
     speed: Float, danmaku: Boolean, onSpeed: () -> Unit, onDanmaku: () -> Unit,
-    onNext: (() -> Unit)?, onFullscreen: () -> Unit,
+    onPrevious: (() -> Unit)?, onNext: (() -> Unit)?, onFullscreen: () -> Unit,
     onPip: () -> Unit, onSkip: () -> Unit, onRetry: () -> Unit,
 ) {
     var visible by remember(fullscreen) { mutableStateOf(!fullscreen) }
@@ -184,25 +187,21 @@ internal fun VideoControls(
         Box(Modifier.matchParentSize().clickable(
             interactionSource = null, indication = null, onClickLabel = "切换播放控件",
         ) { visible = !visible })
+        var top by remember(fullscreen) { mutableIntStateOf(0) }
+        var bottom by remember(fullscreen) { mutableIntStateOf(0) }
+        val shift by animateIntAsState(if (visible) (top-bottom)/2 else 0, label = "playOffset")
         AnimatedVisibility(visible, enter = fadeIn(), exit = fadeOut()) {
             CompositionLocalProvider(LocalContentColor provides Color.White) {
                 Box(Modifier.fillMaxSize().displayCutoutPadding()) {
                     if (fullscreen) {
-                        Row(Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Black.copy(.75f), Color.Transparent))),
+                        Row(Modifier.fillMaxWidth().onSizeChanged { top = it.height }.background(Brush.verticalGradient(listOf(Color.Black.copy(.75f), Color.Transparent))),
                             verticalAlignment = Alignment.CenterVertically) {
                             IconButton(onClick = onFullscreen) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "退出全屏") }
                             Text(title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             PlayerActions(onPip, onSkip, onRetry) { menuOpen = it }
                         }
                     }
-                    if (!busy) {
-                        IconButton(onClick = { revision++; player.togglePlayback() },
-                            modifier = Modifier.align(Alignment.Center).background(Color.Black.copy(.48f), CircleShape)) {
-                            Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                if (playing) "暂停" else "播放", Modifier.size(32.dp))
-                        }
-                    }
-                    Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { bottom = it.height }
                         .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(.86f))))
                         .padding(horizontal = 8.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -214,13 +213,16 @@ internal fun VideoControls(
                                 enabled = duration > 0,
                                 modifier = Modifier.weight(1f).padding(horizontal = 10.dp).height(32.dp),
                                 thumb = {
-                                    Box(Modifier.size(if (preview == null) 12.dp else 16.dp)
-                                        .background(Color.White, CircleShape))
+                                    Spacer(Modifier.size(16.dp))
                                 },
                                 track = { slider ->
-                                    Box(Modifier.fillMaxWidth().height(4.dp).background(Color.White.copy(.35f), CircleShape)) {
-                                        Box(Modifier.fillMaxWidth(slider.value).height(4.dp)
-                                            .background(Color(0xFF72C6FF), CircleShape))
+                                    androidx.compose.foundation.Canvas(Modifier.fillMaxWidth().height(16.dp)) {
+                                        val mid = size.height / 2
+                                        val end = androidx.compose.ui.geometry.Offset(slider.value * size.width, mid)
+                                        val start = androidx.compose.ui.geometry.Offset(0f, mid)
+                                        drawLine(Color.White.copy(.35f), start, androidx.compose.ui.geometry.Offset(size.width, mid), 4.dp.toPx())
+                                        drawLine(Color(0xFF72C6FF), start, end, 4.dp.toPx())
+                                        drawCircle(Color.White, (if (preview == null) 6.dp else 8.dp).toPx(), end)
                                     }
                                 },
                                 onValueChangeFinished = {
@@ -234,8 +236,13 @@ internal fun VideoControls(
                             Text(playerClock(duration), style = MaterialTheme.typography.labelSmall)
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (onNext != null) IconButton(onClick = { revision++; onNext() }) {
-                                Icon(Icons.Default.SkipNext, "下一集")
+                            if (onPrevious != null || onNext != null) {
+                                IconButton(enabled = onPrevious != null, onClick = { revision++; onPrevious?.invoke() }) {
+                                    Icon(Icons.Default.SkipPrevious, "上一集", tint = Color.White.copy(if (onPrevious == null) .38f else 1f))
+                                }
+                                IconButton(enabled = onNext != null, onClick = { revision++; onNext?.invoke() }) {
+                                    Icon(Icons.Default.SkipNext, "下一集", tint = Color.White.copy(if (onNext == null) .38f else 1f))
+                                }
                             }
                             Spacer(Modifier.weight(1f))
                             IconButton(onClick = { revision++; onDanmaku() }) {
@@ -250,6 +257,14 @@ internal fun VideoControls(
                         }
                     }
                 }
+            }
+        }
+        if (!busy && (visible || !playing)) {
+            IconButton(onClick = { revision++; player.togglePlayback() },
+                modifier = Modifier.align(Alignment.Center).offset { IntOffset(0, shift) }
+                    .background(Color.Black.copy(.48f), CircleShape)) {
+                Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    if (playing) "暂停" else "播放", Modifier.size(32.dp), tint = Color.White)
             }
         }
     }
