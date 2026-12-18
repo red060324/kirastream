@@ -10,6 +10,11 @@ import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.util.Rational
 import androidx.annotation.OptIn
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -34,6 +39,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -226,7 +232,7 @@ fun PlayerScreen(
     var currentPositionMs by remember { mutableLongStateOf(0L) }
     var syncVersion by remember { mutableLongStateOf(0L) }
     var gestureHudText by remember { mutableStateOf<String?>(null) }
-    var suppressSyncUntilMs by remember { mutableLongStateOf(0L) }
+    val watchPartySyncController = remember { WatchPartySyncController() }
 
     var activeTab by remember(payload) {
         mutableStateOf(
@@ -280,6 +286,7 @@ fun PlayerScreen(
 
     val danmakuOnlineCount by socketClient.onlineCount.collectAsStateWithLifecycle()
     val connectedRoomCode by watchPartyClient.connectedRoomCode.collectAsStateWithLifecycle()
+    val isPartyReconnecting by watchPartyClient.isReconnecting.collectAsStateWithLifecycle()
     val partyOnlineCount by watchPartyClient.onlineCount.collectAsStateWithLifecycle()
     val partyMembers by watchPartyClient.members.collectAsStateWithLifecycle()
     val partyMessages by watchPartyClient.messages.collectAsStateWithLifecycle()
@@ -457,8 +464,15 @@ fun PlayerScreen(
     // Align local player immediately when initial room_state arrives
     LaunchedEffect(watchPartyClient, exoPlayer) {
         watchPartyClient.initialRoomState.collect { roomState ->
-            suppressSyncUntilMs = System.currentTimeMillis() + 1_200L
-            if (roomState.positionMs > 1_000L && abs(exoPlayer.currentPosition - roomState.positionMs) > 1_500L) {
+            val needSeek = roomState.positionMs > 1_000L && abs(exoPlayer.currentPosition - roomState.positionMs) > 1_500L
+            watchPartySyncController.onRemoteSyncApplied(
+                nowMs = System.currentTimeMillis(),
+                isPlaying = roomState.isPlaying,
+                positionMs = roomState.positionMs,
+                didSeek = needSeek,
+                suppressWindowMs = 1_200L,
+            )
+            if (needSeek) {
                 exoPlayer.seekTo(roomState.positionMs)
             }
             if (roomState.isPlaying) {
@@ -466,16 +480,28 @@ fun PlayerScreen(
             } else {
                 exoPlayer.pause()
             }
-            gestureHudText = "已同步至房主进度"
+            gestureHudText = "已同步至房间进度"
         }
     }
 
     // Receive real-time play / pause / seek sync frames from private Watch Party room peers
     LaunchedEffect(watchPartyClient, exoPlayer) {
         watchPartyClient.syncEvents.collect { evt ->
-            suppressSyncUntilMs = System.currentTimeMillis() + 900L
             val localPos = exoPlayer.currentPosition.coerceAtLeast(0L)
-            if (abs(localPos - evt.positionMs) > 1_500L || evt.action == "seek") {
+            val needSeek = abs(localPos - evt.positionMs) > 1_500L || evt.action == "seek"
+            val targetPlaying = when (evt.action) {
+                "play" -> true
+                "pause" -> false
+                else -> exoPlayer.isPlaying
+            }
+            watchPartySyncController.onRemoteSyncApplied(
+                nowMs = System.currentTimeMillis(),
+                isPlaying = targetPlaying,
+                positionMs = evt.positionMs,
+                didSeek = needSeek,
+                suppressWindowMs = 900L,
+            )
+            if (needSeek) {
                 exoPlayer.seekTo(evt.positionMs)
             }
             when (evt.action) {
@@ -492,12 +518,41 @@ fun PlayerScreen(
         }
     }
 
+    // Conservative 20s drift calibration: only align when drift exceeds 2.5s and player is steadily playing.
+    LaunchedEffect(connectedRoomCode, exoPlayer) {
+        if (connectedRoomCode == null) {
+            watchPartySyncController.reset()
+            return@LaunchedEffect
+        }
+        while (true) {
+            delay(20_000L)
+            val nowMs = System.currentTimeMillis()
+            val targetMs = watchPartySyncController.evaluateDrift(
+                nowMs = nowMs,
+                localPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                localIsPlaying = exoPlayer.isPlaying,
+                localIsBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING,
+            )
+            if (targetMs != null) {
+                watchPartySyncController.onRemoteSyncApplied(
+                    nowMs = nowMs,
+                    isPlaying = true,
+                    positionMs = targetMs,
+                    didSeek = true,
+                )
+                exoPlayer.seekTo(targetMs)
+                gestureHudText = "已自动对齐房间进度"
+            }
+        }
+    }
+
     // Monitor ExoPlayer buffering, errors (with automatic Referer/HLS fallback), and Watch Party sync
     DisposableEffect(exoPlayer, connectedRoomCode, resolvedStreamUrl) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
+                    watchPartySyncController.onPlaybackReady(System.currentTimeMillis())
                     isAutoRetrying = false
                     playerErrorMsg = null
                     // Start 3-way parallel HLS prefetch ONLY after first frame is ready so it never steals startup bandwidth.
@@ -596,8 +651,9 @@ fun PlayerScreen(
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (connectedRoomCode == null) return
                 val now = System.currentTimeMillis()
-                if (now < suppressSyncUntilMs) return
+                if (!watchPartySyncController.shouldBroadcastLocalEvent(now)) return
                 val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                watchPartySyncController.onLocalUserEvent(now, isPlaying, pos)
                 watchPartyClient.sendSync(
                     action = if (isPlaying) "play" else "pause",
                     positionMs = pos,
@@ -612,8 +668,9 @@ fun PlayerScreen(
                 if (reason != Player.DISCONTINUITY_REASON_SEEK) return
                 if (connectedRoomCode == null) return
                 val now = System.currentTimeMillis()
-                if (now < suppressSyncUntilMs) return
+                if (!watchPartySyncController.shouldBroadcastLocalEvent(now)) return
                 val targetMs = newPosition.positionMs.coerceAtLeast(0L)
+                watchPartySyncController.onLocalUserEvent(now, exoPlayer.isPlaying, targetMs)
                 watchPartyClient.sendSync(action = "seek", positionMs = targetMs)
             }
         }
@@ -753,7 +810,7 @@ fun PlayerScreen(
                     persistLocalWatchSnapshot()
                     if (!inPip) {
                         // Suppress sync broadcast when pausing passively due to backgrounding (e.g., QQ share sheet).
-                        suppressSyncUntilMs = System.currentTimeMillis() + 1_500L
+                        watchPartySyncController.onLocalPauseForBackground(System.currentTimeMillis(), 1_500L)
                         exoPlayer.pause()
                         hlsPrefetcher.stop()
                     }
@@ -1055,13 +1112,19 @@ fun PlayerScreen(
                         FilterChip(
                             selected = activeTab == PlayerPanelTab.WATCH_PARTY,
                             onClick = { activeTab = PlayerPanelTab.WATCH_PARTY },
-                            leadingIcon = { Icon(Icons.Default.Groups, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            leadingIcon = {
+                                if (connectedRoomCode != null && isPartyReconnecting) {
+                                    ReconnectingPulseDot()
+                                } else {
+                                    Icon(Icons.Default.Groups, contentDescription = null, modifier = Modifier.size(16.dp))
+                                }
+                            },
                             label = {
                                 Text(
-                                    if (connectedRoomCode != null) {
-                                        "一起看 $connectedRoomCode ($partyOnlineCount)"
-                                    } else {
-                                        "一起看"
+                                    when {
+                                        connectedRoomCode != null && isPartyReconnecting -> "重连中…"
+                                        connectedRoomCode != null -> "一起看 $connectedRoomCode ($partyOnlineCount)"
+                                        else -> "一起看"
                                     },
                                 )
                             },
@@ -1312,12 +1375,24 @@ fun PlayerScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = "房间号 $connectedRoomCode · 在线 $partyOnlineCount 人",
-                                                style = MaterialTheme.typography.titleSmall,
-                                                fontWeight = FontWeight.Bold,
-                                                color = KiraAmber,
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                if (isPartyReconnecting) {
+                                                    ReconnectingPulseDot()
+                                                }
+                                                Text(
+                                                    text = if (isPartyReconnecting) {
+                                                        "房间号 $connectedRoomCode · 重连中…"
+                                                    } else {
+                                                        "房间号 $connectedRoomCode · 在线 $partyOnlineCount 人"
+                                                    },
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = KiraAmber,
+                                                )
+                                            }
                                             if (partyMembers.isNotEmpty()) {
                                                 Text(
                                                     text = "成员：${partyMembers.joinToString("、")}",
@@ -1341,6 +1416,7 @@ fun PlayerScreen(
                                             TextButton(
                                                 onClick = {
                                                     persistLocalWatchSnapshot()
+                                                    watchPartySyncController.reset()
                                                     watchPartyClient.disconnectRoom()
                                                     gestureHudText = "已退出房间，进度已保存，可继续单独观看"
                                                 },
@@ -1529,4 +1605,24 @@ fun PlayerScreen(
             }
         }
     }
+}
+
+@Composable
+private fun ReconnectingPulseDot() {
+    val transition = rememberInfiniteTransition(label = "watchPartyReconnectPulse")
+    val alpha by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 700),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "watchPartyReconnectAlpha",
+    )
+    Box(
+        modifier = Modifier
+            .size(8.dp)
+            .clip(CircleShape)
+            .background(KiraAmber.copy(alpha = alpha)),
+    )
 }
