@@ -77,6 +77,8 @@ private data class CachedDetailPayload(
 private data class CachedEpisode(
     val bgmEpId: Long,
     val epNumber: Double,
+    val sortNumber: Double = 0.0,
+    val episodeType: Int = 0,
     val title: String,
     val titleCn: String,
     val airDate: String = "",
@@ -154,7 +156,7 @@ class CatalogTtlCache(private val cacheRoot: File) {
                 episodes = p.episodes.map {
                     EpisodeItem(
                         bgmEpId = it.bgmEpId,
-                        epNumber = it.epNumber,
+                        epNumber = it.epNumber, sortNumber = it.sortNumber, episodeType = it.episodeType,
                         title = it.title,
                         titleCn = it.titleCn,
                         airDate = it.airDate,
@@ -180,7 +182,7 @@ class CatalogTtlCache(private val cacheRoot: File) {
                 episodes = detail.episodes.map {
                     CachedEpisode(
                         bgmEpId = it.bgmEpId,
-                        epNumber = it.epNumber,
+                        epNumber = it.epNumber, sortNumber = it.sortNumber, episodeType = it.episodeType,
                         title = it.title,
                         titleCn = it.titleCn,
                         airDate = it.airDate,

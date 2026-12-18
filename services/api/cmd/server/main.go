@@ -12,11 +12,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/redis/go-redis/v9"
 	"github.com/red060324/kirastream/services/api/internal/pkg/rag"
 	"github.com/red060324/kirastream/services/api/internal/repository"
 	"github.com/red060324/kirastream/services/api/internal/service"
 	"github.com/red060324/kirastream/services/api/internal/transport"
+	"github.com/redis/go-redis/v9"
 )
 
 const serverVersion = "1.5.9"
@@ -166,6 +166,7 @@ func main() {
 		nil,
 	)
 	if dandanClient.Enabled() {
+		dandanClient.LookupDetail = catalogSvc.GetAnimeDetail
 		danmakuSvc.SetExternalProvider(dandanClient)
 		log.Printf("[kirastream-api] DanDanPlay OpenAPI multi-source danmaku enabled (BiliBili + Gamer + DanDanPlay)")
 	}

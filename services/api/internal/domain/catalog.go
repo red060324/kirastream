@@ -29,12 +29,14 @@ type CalendarDay struct {
 }
 
 type EpisodeItem struct {
-	BgmEpID  int64   `json:"bgmEpId"`
-	EpNumber float64 `json:"epNumber"`
-	Title    string  `json:"title"`
-	TitleCn  string  `json:"titleCn"`
-	AirDate  string  `json:"airDate"`
-	Duration string  `json:"duration"`
+	SortNumber  float64 `json:"sortNumber,omitempty"`
+	EpisodeType int     `json:"episodeType,omitempty"`
+	BgmEpID     int64   `json:"bgmEpId"`
+	EpNumber    float64 `json:"epNumber"`
+	Title       string  `json:"title"`
+	TitleCn     string  `json:"titleCn"`
+	AirDate     string  `json:"airDate"`
+	Duration    string  `json:"duration"`
 }
 
 type OfficialSiteLink struct {

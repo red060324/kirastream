@@ -17,7 +17,8 @@ fun DanmakuOverlay(
     visible: Boolean,
     hideSpoilers: Boolean,
     opacity: Float,
-    enabledSources: Set<String> = emptySet(),
+    enabledSources: Set<String>,
+    scale: Float, area: Float, speed: Float, modes: Int,
     modifier: Modifier = Modifier,
 ) {
     if (!visible) return
@@ -42,14 +43,17 @@ fun DanmakuOverlay(
     Canvas(modifier = modifier) {
         val width = size.width
         val height = size.height
-        val trackHeight = 50f
+        val trackHeight = 50f * scale
+        fillPaint.textSize = 40f * scale
+        strokePaint.textSize = fillPaint.textSize
         val alphaInt = (opacity.coerceIn(0.1f, 1f) * 255).toInt()
         strokePaint.alpha = alphaInt
 
         for (entry in scheduled) {
             if (hideSpoilers && entry.item.isSpoiler) continue
-            if (enabledSources.isNotEmpty() && entry.item.source !in enabledSources) continue
-            val elapsed = positionMs - entry.item.timeMs
+            if (entry.item.source !in enabledSources || modes and (1 shl entry.item.mode.ordinal) == 0) continue
+            if (entry.item.mode == DanmakuMode.SCROLL && entry.trackIndex >= (height*area/trackHeight).toInt().coerceAtLeast(1)) continue
+            val elapsed = ((positionMs - entry.item.timeMs) * (if (entry.item.mode == DanmakuMode.SCROLL) speed else 1f)).toLong()
             if (elapsed < 0L || elapsed > entry.durationMs) continue
 
             val progress = elapsed.toFloat() / entry.durationMs.toFloat()
@@ -64,12 +68,12 @@ fun DanmakuOverlay(
             val (x, y) = when (entry.item.mode) {
                 DanmakuMode.SCROLL -> {
                     val curX = width - (width + textWidth) * progress
-                    val curY = 46f + entry.trackIndex * trackHeight
+                    val curY = 46f * scale + entry.trackIndex * trackHeight
                     curX to curY
                 }
                 DanmakuMode.TOP -> {
                     val curX = (width - textWidth) / 2f
-                    val curY = 46f + entry.trackIndex * trackHeight
+                    val curY = 46f * scale + entry.trackIndex * trackHeight
                     curX to curY
                 }
                 DanmakuMode.BOTTOM -> {

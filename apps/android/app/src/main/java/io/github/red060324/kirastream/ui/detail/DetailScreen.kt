@@ -336,8 +336,13 @@ fun DetailScreen(
                     showSourceSheet = false
                     val safeRoad = preferredRoadIdx.coerceIn(0, roads.lastIndex)
                     val maxEp = (roads[safeRoad].episodes.size - 1).coerceAtLeast(0)
-                    val safeEp = preferredEpIdx.coerceIn(0, maxEp)
-                    val epId = detail.anime.bgmId * 100L + (safeEp + 1L)
+                    val list = roads[safeRoad].episodes
+                    val saved = savedWatchRecord?.takeIf { resumePosMs > 0 }
+                    val safeEp = list.indices.singleOrNull { list[it].title == saved?.episodeTitle }
+                        ?: preferredEpIdx.coerceIn(0, maxEp)
+                    val epId = io.github.red060324.kirastream.domain.model.resolveEpisode(
+                        detail.anime.bgmId, list.getOrNull(safeEp)?.title.orEmpty(), safeEp, detail.episodes
+                    ).key
                     onLaunchPlayback(
                         PlaybackLaunchPayload(
                             bgmId = detail.anime.bgmId,
@@ -347,6 +352,7 @@ fun DetailScreen(
                             detailUrl = detailUrl,
                             rule = rule,
                             roads = roads,
+                            catalogEpisodes = detail.episodes,
                             initialRoadIndex = safeRoad,
                             initialEpisodeIndex = safeEp,
                             initialPositionMs = resumePosMs,

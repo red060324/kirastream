@@ -62,3 +62,18 @@ func TestDanDanPlayClient_SignatureAndCommentParsing(t *testing.T) {
 		t.Fatalf("unexpected item[2]: %+v", items[2])
 	}
 }
+
+func TestMatchExternalEpisode(t *testing.T) {
+	list := []domain.ExternalDanmakuEpisode{{EpisodeID: 70, EpisodeTitle: "SP 1"}, {EpisodeID: 44, EpisodeTitle: "第2话 前篇"}, {EpisodeID: 66, EpisodeTitle: "第14话 归途"}}
+	for _, tc := range []struct {
+		num, sort float64
+		title     string
+		want      int64
+	}{
+		{2, 14, "归途", 66}, {2, 14, "", 0}, {2, 2, "", 44}, {3, 3, "", 0}, {1, 1, "", 0},
+	} {
+		if got := matchExternalEpisode(domain.EpisodeItem{EpNumber: tc.num, SortNumber: tc.sort, TitleCn: tc.title}, list); got != tc.want {
+			t.Errorf("%+v got %d", tc, got)
+		}
+	}
+}

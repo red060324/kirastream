@@ -151,6 +151,7 @@ internal fun playerClock(ms: Long): String {
 internal fun VideoControls(
     player: Player, title: String, fullscreen: Boolean, busy: Boolean,
     speed: Float, danmaku: Boolean, onSpeed: () -> Unit, onDanmaku: () -> Unit,
+    onSettings: () -> Unit, onSend: () -> Unit,
     onPrevious: (() -> Unit)?, onNext: (() -> Unit)?, onFullscreen: () -> Unit,
     onPip: () -> Unit, onSkip: () -> Unit, onRetry: () -> Unit,
 ) {
@@ -244,7 +245,11 @@ internal fun VideoControls(
                                     Icon(Icons.Default.SkipNext, "下一集", tint = Color.White.copy(if (onNext == null) .38f else 1f))
                                 }
                             }
+                            if (fullscreen) TextButton(onClick = onSend) { Text("发弹幕", color=Color.White) }
                             Spacer(Modifier.weight(1f))
+                            if (fullscreen) IconButton(onClick = onSettings) {
+                                Icon(Icons.Default.Tune, "弹幕设置")
+                            }
                             IconButton(onClick = { revision++; onDanmaku() }) {
                                 Icon(if (danmaku) Icons.Default.Subtitles else Icons.Default.SubtitlesOff,
                                     if (danmaku) "关闭弹幕" else "打开弹幕")

@@ -3,7 +3,10 @@ info:
   title: KiraStream Cloud Service API
   version: 0.1.0
   description: >-
-    REST & WebSocket contract between KiraStream Desktop Client and Go Backend.
+    Treat episodeId as an opaque positive safe integer in REST and WebSocket frames.
+    Legacy keys remain readable. From 10^15 to below 8*10^15, the key is
+    10^15 + subjectId * 10^8 + Bangumi episode ID. Higher keys are isolated
+    identities without automatic external matching.
     Contains zero copyrighted video hosting endpoints by architectural design.
 servers:
   - url: http://localhost:8080
@@ -299,6 +302,12 @@ components:
         bgmEpId:
           type: integer
           format: int64
+        episodeType:
+          type: integer
+          description: Bangumi type, zero denotes regular episodes
+        sortNumber:
+          type: number
+          description: Continuous episode number when available
         epNumber:
           type: number
         title:

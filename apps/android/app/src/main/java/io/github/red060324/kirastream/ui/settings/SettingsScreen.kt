@@ -457,56 +457,9 @@ fun SettingsDetailSubScreen(
             }
 
             SettingsSubRoute.DANMAKU -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                        .verticalScroll(rememberScrollState()),
-                ) {
-                    KiraPreferenceGroupHeader("显示与屏蔽")
-                    KiraSwitchPreferenceRow(
-                        title = "默认开启弹幕",
-                        subtitle = "进入播放器时自动加载并展示实时滚动弹幕",
-                        checked = settings.danmakuEnabled,
-                        onCheckedChange = { settingsStore.setDanmakuEnabled(it) },
-                    )
-                    KiraSwitchPreferenceRow(
-                        title = "智能防剧透护盾",
-                        subtitle = "自动隐藏已被服务端标记为剧透的高危弹幕",
-                        checked = settings.spoilerShieldEnabled,
-                        onCheckedChange = { settingsStore.setSpoilerShieldEnabled(it) },
-                    )
-                    KiraPreferenceGroupHeader("可见弹幕来源")
-                    KiraSwitchPreferenceRow(
-                        title = "BiliBili",
-                        subtitle = "显示通过弹弹play 聚合的 B 站弹幕",
-                        checked = settings.danmakuSourceBilibili,
-                        onCheckedChange = { settingsStore.setDanmakuSourceBilibili(it) },
-                    )
-                    KiraSwitchPreferenceRow(
-                        title = "巴哈姆特 (Gamer)",
-                        subtitle = "显示通过弹弹play 聚合的巴哈姆特动画疯弹幕",
-                        checked = settings.danmakuSourceGamer,
-                        onCheckedChange = { settingsStore.setDanmakuSourceGamer(it) },
-                    )
-                    KiraSwitchPreferenceRow(
-                        title = "弹弹play",
-                        subtitle = "显示弹弹play 官方社区弹幕池",
-                        checked = settings.danmakuSourceDandan,
-                        onCheckedChange = { settingsStore.setDanmakuSourceDandan(it) },
-                    )
-                    KiraSwitchPreferenceRow(
-                        title = "KiraStream 社区",
-                        subtitle = "显示 KiraStream 自有实时弹幕",
-                        checked = settings.danmakuSourceKirastream,
-                        onCheckedChange = { settingsStore.setDanmakuSourceKirastream(it) },
-                    )
-                    KiraSliderPreferenceRow(
-                        title = "弹幕不透明度",
-                        valueLabel = "${(settings.danmakuOpacity * 100).toInt()}%",
-                        value = settings.danmakuOpacity,
-                        valueRange = 0.3f..1.0f,
-                        onValueChange = { settingsStore.setDanmakuOpacity(it) },
+                Box(Modifier.fillMaxSize().padding(innerPadding)) {
+                    io.github.red060324.kirastream.ui.player.danmaku.DanmakuPanel(
+                        settingsStore, settings.danmakuEnabled, settingsStore::setDanmakuEnabled
                     )
                 }
             }

@@ -40,6 +40,8 @@ export interface CalendarResponse {
 export interface EpisodeItem {
   bgmEpId: number;
   epNumber: number;
+  sortNumber?: number;
+  episodeType?: number;
   title: string;
   titleCn: string;
   airDate: string;
