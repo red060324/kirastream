@@ -12,6 +12,8 @@ import io.github.red060324.kirastream.domain.model.CatalogResult
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
 import io.github.red060324.kirastream.domain.repository.PopularPage
 import retrofit2.HttpException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.IOException
 
 class CatalogRepositoryImpl(
@@ -19,9 +21,20 @@ class CatalogRepositoryImpl(
     private val ttlCache: CatalogTtlCache? = null,
 ) : CatalogRepository {
 
+    override suspend fun previewPopular(sort: String, tag: String) = withContext(Dispatchers.IO) {
+        ttlCache?.getPopularPage(sort, tag, allowStale = true)
+    }
+    override suspend fun previewCalendar(year: Int?, season: Int?) = withContext(Dispatchers.IO) {
+        if (year == null || season == null) ttlCache?.getCalendar(allowStale = true)
+        else ttlCache?.getSeasonCalendar(year, season, allowStale = true)
+    }
+    override suspend fun previewDetail(id: Long) = withContext(Dispatchers.IO) {
+        ttlCache?.getDetail(id, allowStale = true)
+    }
+
     override suspend fun getCalendar(forceRefresh: Boolean): CatalogResult<List<CalendarDay>> {
         if (!forceRefresh) {
-            ttlCache?.getCalendar(allowStale = false)?.takeIf { it.isNotEmpty() }?.let { cached ->
+            withContext(Dispatchers.IO) { ttlCache?.getCalendar(allowStale = false) }?.takeIf { it.isNotEmpty() }?.let { cached ->
                 return CatalogResult.Success(cached)
             }
         }
@@ -33,11 +46,11 @@ class CatalogRepositoryImpl(
         }
         return when (remote) {
             is CatalogResult.Success -> {
-                ttlCache?.putCalendar(remote.data)
+                withContext(Dispatchers.IO) { ttlCache?.putCalendar(remote.data) }
                 remote
             }
             is CatalogResult.Failure -> {
-                val stale = ttlCache?.getCalendar(allowStale = true)?.takeIf { it.isNotEmpty() }
+                val stale = withContext(Dispatchers.IO) { ttlCache?.getCalendar(allowStale = true) }?.takeIf { it.isNotEmpty() }
                 if (stale != null) CatalogResult.Success(stale) else remote
             }
         }
@@ -49,7 +62,7 @@ class CatalogRepositoryImpl(
         forceRefresh: Boolean,
     ): CatalogResult<List<CalendarDay>> {
         if (!forceRefresh) {
-            ttlCache?.getSeasonCalendar(year, season, allowStale = false)
+            withContext(Dispatchers.IO) { ttlCache?.getSeasonCalendar(year, season, allowStale = false) }
                 ?.takeIf { it.isNotEmpty() }
                 ?.let { cached -> return CatalogResult.Success(cached) }
         }
@@ -61,11 +74,11 @@ class CatalogRepositoryImpl(
         }
         return when (remote) {
             is CatalogResult.Success -> {
-                ttlCache?.putSeasonCalendar(year, season, remote.data)
+                withContext(Dispatchers.IO) { ttlCache?.putSeasonCalendar(year, season, remote.data) }
                 remote
             }
             is CatalogResult.Failure -> {
-                val stale = ttlCache?.getSeasonCalendar(year, season, allowStale = true)
+                val stale = withContext(Dispatchers.IO) { ttlCache?.getSeasonCalendar(year, season, allowStale = true) }
                     ?.takeIf { it.isNotEmpty() }
                 if (stale != null) CatalogResult.Success(stale) else remote
             }
@@ -80,7 +93,7 @@ class CatalogRepositoryImpl(
         forceRefresh: Boolean,
     ): CatalogResult<PopularPage> {
         if (offset == 0 && !forceRefresh) {
-            ttlCache?.getPopularPage(sort, tag, allowStale = false)
+            withContext(Dispatchers.IO) { ttlCache?.getPopularPage(sort, tag, allowStale = false) }
                 ?.takeIf { it.items.isNotEmpty() }
                 ?.let { cached -> return CatalogResult.Success(cached) }
         }
@@ -94,13 +107,13 @@ class CatalogRepositoryImpl(
         return when (remote) {
             is CatalogResult.Success -> {
                 if (offset == 0 && remote.data.items.isNotEmpty()) {
-                    ttlCache?.putPopularPage(sort, tag, remote.data)
+                    withContext(Dispatchers.IO) { ttlCache?.putPopularPage(sort, tag, remote.data) }
                 }
                 remote
             }
             is CatalogResult.Failure -> {
                 if (offset == 0) {
-                    val stale = ttlCache?.getPopularPage(sort, tag, allowStale = true)
+                    val stale = withContext(Dispatchers.IO) { ttlCache?.getPopularPage(sort, tag, allowStale = true) }
                         ?.takeIf { it.items.isNotEmpty() }
                     if (stale != null) return CatalogResult.Success(stale)
                 }
@@ -114,7 +127,7 @@ class CatalogRepositoryImpl(
             return CatalogResult.Failure(CatalogError.InvalidQuery("无效的番剧 ID"))
         }
         if (!forceRefresh) {
-            ttlCache?.getDetail(bgmId, allowStale = false)?.let { cached ->
+            withContext(Dispatchers.IO) { ttlCache?.getDetail(bgmId, allowStale = false) }?.let { cached ->
                 return CatalogResult.Success(cached)
             }
         }
@@ -124,11 +137,11 @@ class CatalogRepositoryImpl(
         }
         return when (remote) {
             is CatalogResult.Success -> {
-                ttlCache?.putDetail(remote.data)
+                withContext(Dispatchers.IO) { ttlCache?.putDetail(remote.data) }
                 remote
             }
             is CatalogResult.Failure -> {
-                val stale = ttlCache?.getDetail(bgmId, allowStale = true)
+                val stale = withContext(Dispatchers.IO) { ttlCache?.getDetail(bgmId, allowStale = true) }
                 if (stale != null) CatalogResult.Success(stale) else remote
             }
         }

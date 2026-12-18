@@ -66,3 +66,16 @@ func TestImageProxyHandler_AllowsBangumiPicAndRejectsUnsafePaths(t *testing.T) {
 		t.Fatalf("expected 400 for traversal path, got %d", recTrav.Code)
 	}
 }
+
+func TestCoverSizes(t *testing.T) {
+	for _, path := range []string{"pic/cover/l/x.jpg", "r/400/pic/cover/l/x.jpg", "r/800/pic/cover/l/x.jpg"} {
+		if !isAllowedBangumiCoverPath(path) {
+			t.Error(path)
+		}
+	}
+	for _, path := range []string{"r/900/pic/a", "r/400/pic/../x", "pic/http://example.com", "r/400/pic/%2f", "pic/a?b"} {
+		if isAllowedBangumiCoverPath(path) {
+			t.Error(path)
+		}
+	}
+}

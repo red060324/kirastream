@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -107,8 +108,10 @@ func (h *ImageProxyHandler) handleGetImage(w http.ResponseWriter, r *http.Reques
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, maxImageProxyBytes))
 }
 
+var coverPath = regexp.MustCompile(`^(r/(400|800)/)?pic/([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_.-]+$`)
+
 func isAllowedBangumiCoverPath(p string) bool {
-	if p == "" || !strings.HasPrefix(p, "pic/") {
+	if p == "" || !coverPath.MatchString(p) {
 		return false
 	}
 	if strings.Contains(p, "..") || strings.Contains(p, "\\") || strings.Contains(p, "://") {

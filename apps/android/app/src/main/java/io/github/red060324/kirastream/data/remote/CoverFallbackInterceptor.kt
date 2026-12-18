@@ -82,7 +82,15 @@ class CoverFallbackInterceptor(
                 url.startsWith(BGM_IMG_HTTPS) -> url.removePrefix(BGM_IMG_HTTPS)
                 else -> return null
             }
-            return path.takeIf { it.startsWith("pic/") }
+            return path.takeIf { !it.contains("..") && allowed.matches(it) }
+        }
+
+        private val allowed = Regex("""(r/(400|800)/)?pic/([a-zA-Z0-9_-]+/)*[a-zA-Z0-9_.-]+""")
+
+        fun preview(url: String, wide: Boolean): String {
+            val path = extractBangumiCoverPath(url) ?: return url
+            if (path.startsWith("r/")) return url
+            return REDVERSE_IMG_PROXY + (if (wide) "r/800/" else "r/400/") + path
         }
 
         private fun shouldFallbackStatus(code: Int): Boolean =

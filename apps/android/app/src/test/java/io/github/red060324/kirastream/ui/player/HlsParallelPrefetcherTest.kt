@@ -54,6 +54,13 @@ class HlsParallelPrefetcherTest {
     }
 
     @Test
+    fun jumpSevenMinutesSkipsOldWindow() {
+        val segments = (0..200).map { HlsSegmentEntry(it, "$it.ts", it * 5000L, 5000L) }
+        assertEquals(86, HlsParallelPrefetcher.selectPrefetchWindow(segments, 420000L, false).first().index)
+        assertEquals(2, HlsParallelPrefetcher.selectPrefetchWindow(segments, 0L, true).first().index)
+    }
+
+    @Test
     fun selectPrefetchWindow_skipsCurrentSegmentAndCapsByDurationAndCount() {
         // 20 segments of 6s each (= 120s total)
         val segments = (0 until 20).map { i ->

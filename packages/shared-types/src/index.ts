@@ -40,6 +40,8 @@ export interface CalendarResponse {
 export interface EpisodeItem {
   bgmEpId: number;
   epNumber: number;
+  sortNumber?: number;
+  episodeType?: number;
   title: string;
   titleCn: string;
   airDate: string;
@@ -193,3 +195,5 @@ export interface KiraStreamBridge {
   getAppInfo(): Promise<AppInfo>;
   openExternal(url: string): Promise<boolean>;
 }
+
+export type CoverPath = `pic/${string}` | `r/${400 | 800}/pic/${string}`;

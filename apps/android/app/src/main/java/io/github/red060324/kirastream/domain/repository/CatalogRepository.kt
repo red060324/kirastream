@@ -11,6 +11,9 @@ data class PopularPage(
 )
 
 interface CatalogRepository {
+    suspend fun previewPopular(sort: String, tag: String): PopularPage? = null
+    suspend fun previewCalendar(year: Int?, season: Int?): List<CalendarDay>? = null
+    suspend fun previewDetail(id: Long): AnimeDetail? = null
     suspend fun getCalendar(forceRefresh: Boolean = false): CatalogResult<List<CalendarDay>>
     suspend fun getSeasonCalendar(
         year: Int,

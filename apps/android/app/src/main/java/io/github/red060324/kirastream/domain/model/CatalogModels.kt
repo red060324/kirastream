@@ -27,6 +27,8 @@ data class EpisodeItem(
     val titleCn: String,
     val airDate: String,
     val duration: String,
+    val sortNumber: Double = 0.0,
+    val episodeType: Int = 0,
 )
 
 data class OfficialSiteLink(

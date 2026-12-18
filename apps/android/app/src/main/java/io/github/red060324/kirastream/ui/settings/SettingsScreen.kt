@@ -95,6 +95,8 @@ import io.github.red060324.kirastream.ui.designsystem.KiraSwitchPreferenceRow
 import io.github.red060324.kirastream.ui.theme.KiraThemeMode
 import io.github.red060324.kirastream.ui.theme.KiraThemePalette
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private const val RELEASES_URL = "https://github.com/red060324/kirastream/releases"
 private val SPEED_OPTIONS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
@@ -389,7 +391,13 @@ fun SettingsDetailSubScreen(
 
     var apiUrlInput by remember(settings.apiBaseUrl) { mutableStateOf(settings.apiBaseUrl) }
     var apiUrlStatus by remember { mutableStateOf<String?>(null) }
-    var cacheBytes by remember { mutableLongStateOf(catalogTtlCache.cacheSizeBytes()) }
+    var cacheBytes by remember { mutableLongStateOf(0L) }
+    androidx.compose.runtime.LaunchedEffect(catalogTtlCache) {
+        cacheBytes = withContext(Dispatchers.IO) {
+            catalogTtlCache.prune()
+            catalogTtlCache.cacheSizeBytes() + (context.imageLoader.diskCache?.size ?: 0L)
+        }
+    }
     var cacheClearedHint by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
@@ -449,56 +457,9 @@ fun SettingsDetailSubScreen(
             }
 
             SettingsSubRoute.DANMAKU -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                        .verticalScroll(rememberScrollState()),
-                ) {
-                    KiraPreferenceGroupHeader("显示与屏蔽")
-                    KiraSwitchPreferenceRow(
-                        title = "默认开启弹幕",
-                        subtitle = "进入播放器时自动加载并展示实时滚动弹幕",
-                        checked = settings.danmakuEnabled,
-                        onCheckedChange = { settingsStore.setDanmakuEnabled(it) },
-                    )
-                    KiraSwitchPreferenceRow(
-                        title = "智能防剧透护盾",
-                        subtitle = "自动隐藏已被服务端标记为剧透的高危弹幕",
-                        checked = settings.spoilerShieldEnabled,
-                        onCheckedChange = { settingsStore.setSpoilerShieldEnabled(it) },
-                    )
-                    KiraPreferenceGroupHeader("可见弹幕来源")
-                    KiraSwitchPreferenceRow(
-                        title = "BiliBili",
-                        subtitle = "显示通过弹弹play 聚合的 B 站弹幕",
-                        checked = settings.danmakuSourceBilibili,
-                        onCheckedChange = { settingsStore.setDanmakuSourceBilibili(it) },
-                    )
-                    KiraSwitchPreferenceRow(
-                        title = "巴哈姆特 (Gamer)",
-                        subtitle = "显示通过弹弹play 聚合的巴哈姆特动画疯弹幕",
-                        checked = settings.danmakuSourceGamer,
-                        onCheckedChange = { settingsStore.setDanmakuSourceGamer(it) },
-                    )
-                    KiraSwitchPreferenceRow(
-                        title = "弹弹play",
-                        subtitle = "显示弹弹play 官方社区弹幕池",
-                        checked = settings.danmakuSourceDandan,
-                        onCheckedChange = { settingsStore.setDanmakuSourceDandan(it) },
-                    )
-                    KiraSwitchPreferenceRow(
-                        title = "KiraStream 社区",
-                        subtitle = "显示 KiraStream 自有实时弹幕",
-                        checked = settings.danmakuSourceKirastream,
-                        onCheckedChange = { settingsStore.setDanmakuSourceKirastream(it) },
-                    )
-                    KiraSliderPreferenceRow(
-                        title = "弹幕不透明度",
-                        valueLabel = "${(settings.danmakuOpacity * 100).toInt()}%",
-                        value = settings.danmakuOpacity,
-                        valueRange = 0.3f..1.0f,
-                        onValueChange = { settingsStore.setDanmakuOpacity(it) },
+                Box(Modifier.fillMaxSize().padding(innerPadding)) {
+                    io.github.red060324.kirastream.ui.player.danmaku.DanmakuPanel(
+                        settingsStore, settings.danmakuEnabled, settingsStore::setDanmakuEnabled
                     )
                 }
             }
@@ -720,14 +681,19 @@ fun SettingsDetailSubScreen(
                     val kb = cacheBytes / 1024
                     KiraPreferenceRow(
                         title = "清理番剧目录与图片缓存",
-                        subtitle = "当前目录 TTL 缓存约 ${kb} KB · 清理不会影响本地观看历史、追番收藏和已安装规则",
+                        subtitle = "目录及图片磁盘缓存约 ${kb} KB · 清理不会影响本地观看历史、追番收藏和已安装规则",
                         showChevron = false,
                         trailing = {
                             OutlinedButton(
                                 onClick = {
-                                    catalogTtlCache.clear()
                                     context.imageLoader.memoryCache?.clear()
-                                    cacheBytes = 0L
+                                    scope.launch {
+                                        cacheBytes = withContext(Dispatchers.IO) {
+                                            catalogTtlCache.clear()
+                                            context.imageLoader.diskCache?.clear()
+                                            catalogTtlCache.cacheSizeBytes() + (context.imageLoader.diskCache?.size ?: 0L)
+                                        }
+                                    }
                                     cacheClearedHint = "已清理临时缓存，本地观看记录与追番完好保留"
                                 },
                             ) {
@@ -753,6 +719,18 @@ fun SettingsDetailSubScreen(
                         .padding(innerPadding),
                 ) {
                     item {
+                        KiraPreferenceGroupHeader("本次运行的性能记录")
+                        val timings by io.github.red060324.kirastream.data.remote.LoadTimings.lines.collectAsStateWithLifecycle()
+                        var expandedTiming by remember { mutableStateOf(false) }
+                        TextButton(onClick = { expandedTiming = !expandedTiming }) {
+                            Text(if (expandedTiming) "收起" else "查看最近请求")
+                        }
+                        if (expandedTiming) Text(timings.joinToString("\n"), Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+                        val seeks by io.github.red060324.kirastream.ui.player.PlaybackTrace.records.collectAsStateWithLifecycle()
+                        if (seeks.isNotEmpty()) {
+                            KiraPreferenceGroupHeader("本次跳播记录")
+                            Text(seeks.joinToString("\n"), Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+                        }
                         KiraPreferenceGroupHeader("访问加速")
                         KiraSwitchPreferenceRow(
                             title = "规则仓库与安装包镜像加速",

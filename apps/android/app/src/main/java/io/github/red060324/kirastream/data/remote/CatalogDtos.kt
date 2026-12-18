@@ -37,6 +37,8 @@ data class CalendarResponseDto(
 data class EpisodeItemDto(
     val bgmEpId: Long,
     val epNumber: Double,
+    val sortNumber: Double = 0.0,
+    val episodeType: Int = 0,
     val title: String = "",
     val titleCn: String = "",
     val airDate: String = "",
@@ -102,7 +104,7 @@ fun AnimeDetailResponseDto.toDomain(): AnimeDetail = AnimeDetail(
     episodes = episodes.map {
         EpisodeItem(
             bgmEpId = it.bgmEpId,
-            epNumber = it.epNumber,
+            epNumber = it.epNumber, sortNumber = it.sortNumber, episodeType = it.episodeType,
             title = it.title,
             titleCn = it.titleCn,
             airDate = it.airDate,

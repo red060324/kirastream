@@ -1,5 +1,6 @@
 package io.github.red060324.kirastream.ui.popular
 
+import io.github.red060324.kirastream.ui.designsystem.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -87,9 +88,22 @@ fun PopularScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val gridStates = remember { mutableMapOf<PopularFeedKey, LazyGridState>() }
+    val gridStates = androidx.compose.runtime.saveable.rememberSaveable(
+        saver = androidx.compose.runtime.saveable.listSaver<MutableMap<PopularFeedKey, LazyGridState>, Any>(
+            save = { states -> states.flatMap { (key, grid) ->
+                listOf(key.sort.name, key.tag, grid.firstVisibleItemIndex, grid.firstVisibleItemScrollOffset)
+            } },
+            restore = { saved ->
+                saved.chunked(4).associateTo(mutableMapOf()) { row ->
+                    PopularFeedKey(PopularSortOption.valueOf(row[0] as String), row[1] as String) to
+                        LazyGridState(row[2] as Int, row[3] as Int)
+                }
+            },
+        ),
+    ) { mutableMapOf<PopularFeedKey, LazyGridState>() }
     val activeGridState = gridStates.getOrPut(state.activeFeedKey) { LazyGridState() }
     val scope = rememberCoroutineScope()
+    PreloadPosters(activeGridState, state.items.map { it.coverUrl })
     val showScrollToTop by remember(activeGridState) {
         derivedStateOf { activeGridState.firstVisibleItemIndex >= 6 }
     }
@@ -403,6 +417,7 @@ fun PopularScreen(
                             }
                         }
                         KiraAnimeGridCard(
+                            posterId = anime.bgmId,
                             title = anime.displayTitle,
                             subtitle = anime.airDate,
                             coverUrl = anime.coverUrl,
@@ -443,6 +458,7 @@ private fun PopularContinueWatchingStrip(
     items: List<LocalWatchRecord>,
     onItemClick: (LocalWatchRecord) -> Unit,
 ) {
+    val posters = LocalPosters.current
     Column(modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp)) {
         Text(
             text = "继续观看",
@@ -460,7 +476,7 @@ private fun PopularContinueWatchingStrip(
                     modifier = Modifier
                         .width(216.dp)
                         .clip(RoundedCornerShape(14.dp))
-                        .clickable { onItemClick(rec) },
+                        .clickable { posters.last = PosterSeed(rec.bgmId, rec.title, rec.coverUrl, 0.0, "popular:${rec.bgmId}"); onItemClick(rec) },
                 ) {
                     Column {
                         Row(
@@ -475,12 +491,7 @@ private fun PopularContinueWatchingStrip(
                                     .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                             ) {
                                 if (rec.coverUrl.isNotBlank()) {
-                                    AsyncImage(
-                                        model = rec.coverUrl,
-                                        contentDescription = rec.title,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize(),
-                                    )
+                                    Poster(rec.coverUrl, rec.title, "popular:${rec.bgmId}", Modifier.fillMaxSize())
                                 }
                             }
                             Spacer(modifier = Modifier.width(10.dp))

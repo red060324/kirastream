@@ -1,5 +1,6 @@
 package io.github.red060324.kirastream.ui.search
 
+import io.github.red060324.kirastream.ui.designsystem.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -278,6 +279,7 @@ fun SearchScreen(
                 ) {
                     items(state.items, key = { it.bgmId }) { anime ->
                         KiraAnimeGridCard(
+                            posterId = anime.bgmId,
                             title = anime.displayTitle,
                             subtitle = anime.airDate,
                             coverUrl = anime.coverUrl,
@@ -376,6 +378,7 @@ private fun AiRecommendationCard(
     hit: AiRecommendHit,
     onClick: () -> Unit,
 ) {
+    val posters = LocalPosters.current
     val primaryReason = hit.matchedReasons.firstOrNull { it.startsWith("✨") }
         ?: hit.matchedReasons.firstOrNull()
     val displayTags = hit.tags.ifEmpty {
@@ -388,7 +391,7 @@ private fun AiRecommendationCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick),
+            .clickable { posters.last = PosterSeed(hit.anime.bgmId, hit.anime.displayTitle, hit.anime.coverUrl, 0.0, "search:${hit.anime.bgmId}"); onClick() },
     ) {
         Row(
             modifier = Modifier.padding(12.dp),
@@ -402,12 +405,7 @@ private fun AiRecommendationCard(
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh),
             ) {
                 if (hit.anime.coverUrl.isNotBlank()) {
-                    AsyncImage(
-                        model = hit.anime.coverUrl,
-                        contentDescription = hit.anime.displayTitle,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    Poster(hit.anime.coverUrl, hit.anime.displayTitle, "search:${hit.anime.bgmId}", Modifier.fillMaxSize())
                 }
             }
             Spacer(modifier = Modifier.width(12.dp))

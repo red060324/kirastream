@@ -1,3 +1,4 @@
+@file:OptIn(androidx.compose.animation.ExperimentalSharedTransitionApi::class)
 package io.github.red060324.kirastream.ui.navigation
 
 import androidx.compose.foundation.layout.WindowInsets
@@ -22,6 +23,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.CompositionLocalProvider
+import io.github.red060324.kirastream.ui.designsystem.*
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -229,6 +232,10 @@ fun KiraNavGraph(
             }
         },
     ) { innerPadding ->
+        val posters = remember { PosterSession() }
+        androidx.compose.animation.SharedTransitionLayout {
+        val motion = this
+        CompositionLocalProvider(LocalPosters provides posters) {
         NavHost(
             navController = navController,
             startDestination = startDestination,
@@ -256,6 +263,7 @@ fun KiraNavGraph(
             }
             composable("popular") {
                 val vm: PopularViewModel = viewModel(factory = PopularViewModel.factory(catalogRepository))
+                CompositionLocalProvider(LocalMotion provides (motion to this)) {
                 PopularScreen(
                     viewModel = vm,
                     installedRulesCount = installedRules.size,
@@ -265,6 +273,7 @@ fun KiraNavGraph(
                     onOpenAiSearch = { navController.navigate("search/ai") { launchSingleTop = true } },
                     onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
                 )
+                }
             }
             composable("calendar") {
                 val vm: CalendarViewModel = viewModel(
@@ -274,6 +283,7 @@ fun KiraNavGraph(
                         onPersistSortMode = { mode -> settingsStore.setTimelineSortMode(mode.key) },
                     ),
                 )
+                CompositionLocalProvider(LocalMotion provides (motion to this)) {
                 CalendarScreen(
                     viewModel = vm,
                     onJoinWatchParty = { code -> joinWatchPartyByCode(code) },
@@ -281,6 +291,7 @@ fun KiraNavGraph(
                     onDismissJoinRoomError = { joinRoomError = null },
                     onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
                 )
+                }
             }
             composable(
                 route = "search/{mode}",
@@ -291,6 +302,7 @@ fun KiraNavGraph(
                 val vm: SearchViewModel = viewModel(
                     factory = SearchViewModel.factory(catalogRepository, aiRepository),
                 )
+                CompositionLocalProvider(LocalMotion provides (motion to this)) {
                 SearchScreen(
                     viewModel = vm,
                     initialMode = startMode,
@@ -299,19 +311,24 @@ fun KiraNavGraph(
                     onBack = { navController.popBackStack() },
                     onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
                 )
+                }
             }
             composable("favorites") {
+                CompositionLocalProvider(LocalMotion provides (motion to this)) {
                 FavoritesScreen(
                     libraryStore = libraryStore,
                     onOpenAnime = { bgmId -> navController.navigate("detail/$bgmId") },
                 )
+                }
             }
             composable("history") {
+                CompositionLocalProvider(LocalMotion provides (motion to this)) {
                 HistoryScreen(
                     libraryStore = libraryStore,
                     onOpenAnime = { bgmId -> navController.navigate("detail/$bgmId") },
                     onBack = { navController.popBackStack() },
                 )
+                }
             }
             composable("settings") {
                 SettingsScreen(
@@ -359,7 +376,9 @@ fun KiraNavGraph(
                     key = "detail-$bgmId",
                     factory = DetailViewModel.factory(bgmId, catalogRepository),
                 )
+                CompositionLocalProvider(LocalMotion provides (motion to this)) {
                 DetailScreen(
+                    seed = posters.last?.takeIf { it.id == bgmId },
                     viewModel = vm,
                     ruleStore = ruleStore,
                     ruleEngine = ruleEngine,
@@ -374,6 +393,7 @@ fun KiraNavGraph(
                         navController.navigate("search/ai") { launchSingleTop = true }
                     },
                 )
+                }
             }
             composable(
                 route = "player/{sessionId}",
@@ -383,12 +403,6 @@ fun KiraNavGraph(
             ) { entry ->
                 val sessionId = entry.arguments?.getString("sessionId").orEmpty()
                 val payload = remember(sessionId) { PlaybackSessionStore.get(sessionId) ?: PlaybackLaunchPayload() }
-                val enabledDanmakuSources = buildSet {
-                    if (settings.danmakuSourceBilibili) add("bilibili")
-                    if (settings.danmakuSourceGamer) add("gamer")
-                    if (settings.danmakuSourceDandan) add("dandanplay")
-                    if (settings.danmakuSourceKirastream) add("kirastream")
-                }
                 PlayerScreen(
                     payload = payload,
                     adBlockerEnabled = settings.adBlockerEnabled,
@@ -396,9 +410,6 @@ fun KiraNavGraph(
                     defaultPlaybackSpeed = settings.defaultPlaybackSpeed,
                     autoPlayNext = settings.autoPlayNext,
                     initialDanmakuEnabled = settings.danmakuEnabled,
-                    danmakuOpacity = settings.danmakuOpacity,
-                    initialSpoilerShield = settings.spoilerShieldEnabled,
-                    initialEnabledDanmakuSources = enabledDanmakuSources,
                     apiBaseUrl = apiBaseUrl,
                     profileId = settings.profileId,
                     danmakuRepository = danmakuRepository,
@@ -409,6 +420,8 @@ fun KiraNavGraph(
                     onBack = { navController.popBackStack() },
                 )
             }
+        }
+    }
         }
     }
 }

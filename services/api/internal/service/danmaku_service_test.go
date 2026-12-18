@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -85,6 +86,44 @@ func BenchmarkDanmakuBucketQuery(b *testing.B) {
 		items, err := svc.ListBucket(1001, 2)
 		if err != nil || len(items) == 0 {
 			b.Fatalf("unexpected query result: len=%d err=%v", len(items), err)
+		}
+	}
+}
+
+type episodeProbe struct {
+	service.ExternalDanmakuProvider
+	calls    int
+	bgm, key int64
+	number   int
+}
+
+func (*episodeProbe) Enabled() bool { return true }
+func (p *episodeProbe) FetchEpisodeCommentsByBgm(_ context.Context, bgm int64, number int, key int64) ([]domain.DanmakuItem, error) {
+	p.calls++
+	p.bgm, p.number, p.key = bgm, number, key
+	return nil, nil
+}
+
+func TestOldAndNewEpisodeKeys(t *testing.T) {
+	svc := service.NewDanmakuService(repository.NewMemoryDanmakuStore(), nil, nil)
+	probe := &episodeProbe{}
+	svc.SetExternalProvider(probe)
+	for _, tc := range []struct {
+		key  int64
+		want int
+	}{
+		{4204, 4}, {1_000_004_200_000_100, 100}, {8_000_000_000_000_099, 0},
+	} {
+		probe.calls = 0
+		if _, err := svc.ListEpisode(tc.key); err != nil {
+			t.Fatal(err)
+		}
+		if tc.want == 0 {
+			if probe.calls != 0 {
+				t.Fatal("ambiguous key reached external provider")
+			}
+		} else if probe.calls != 1 || probe.bgm != 42 || probe.key != tc.key || probe.number != tc.want {
+			t.Fatalf("unexpected identity for %d: %+v", tc.key, probe)
 		}
 	}
 }

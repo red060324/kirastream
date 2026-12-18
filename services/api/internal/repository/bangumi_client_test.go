@@ -108,3 +108,30 @@ func TestNormalizeCoverURL_UsesRedverseImgProxy(t *testing.T) {
 		t.Fatalf("NormalizeCoverURL legacy got %q, want %q", legacy, wantLegacy)
 	}
 }
+
+func TestDetailEpisodePaginationAndSpecials(t *testing.T) {
+	pages := 0
+	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v0/subjects/42" {
+			return jsonResponse(200, `{"id":42}`), nil
+		}
+		pages++
+		switch r.URL.Query().Get("offset") {
+		case "0":
+			return jsonResponse(200, `{"total":4,"data":[{"id":1,"ep":1,"sort":13},{"id":2,"type":1,"sort":1}]}`), nil
+		case "2":
+			return jsonResponse(200, `{"total":4,"data":[{"id":2,"type":1,"sort":1},{"id":3,"ep":2,"sort":14}]}`), nil
+		default:
+			t.Fatalf("unexpected page %s", r.URL)
+			return nil, nil
+		}
+	})}
+	detail, err := repository.NewBangumiClient("https://api.bgm.tv", "", httpClient).FetchAnimeDetail(context.Background(), 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eps := detail.Episodes
+	if pages != 2 || len(eps) != 3 || eps[1].EpisodeType != 1 || eps[2].SortNumber != 14 || eps[2].EpNumber != 2 {
+		t.Fatalf("bad pagination: %+v", eps)
+	}
+}

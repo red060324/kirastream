@@ -18,6 +18,7 @@ data class PlaybackLaunchPayload(
     val isHls: Boolean = false,
     val rule: KazumiRule? = null,
     val roads: List<RuleChapterRoad> = emptyList(),
+    val catalogEpisodes: List<io.github.red060324.kirastream.domain.model.EpisodeItem> = emptyList(),
     val initialRoadIndex: Int = 0,
     val initialEpisodeIndex: Int = 0,
     val initialPositionMs: Long = 0L,

@@ -18,10 +18,8 @@ import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.LoadControl
-import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
-import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
@@ -161,6 +159,7 @@ object KiraMediaCache {
         override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
         override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
             if (isNetwork && bytesTransferred > 0) {
+                PlaybackTrace.bytes()
                 recordDownloadedBytes(bytesTransferred.toLong())
             }
         }
@@ -202,13 +201,6 @@ object KiraMediaCache {
             }
         }
 
-    fun buildHlsExtractorFactory(): DefaultHlsExtractorFactory =
-        DefaultHlsExtractorFactory(
-            DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-                DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS,
-            /* exposeCea608WhenMissingDeclarations = */ true,
-        )
-
     fun buildDataSourceFactory(
         context: Context,
         userAgent: String,
@@ -233,6 +225,12 @@ object KiraMediaCache {
 
         return CacheDataSource.Factory()
             .setCache(cache)
+            .setEventListener(object : CacheDataSource.EventListener {
+                override fun onCachedBytesRead(cacheSizeBytes: Long, cachedBytesRead: Long) {
+                    if (cachedBytesRead > 0) PlaybackTrace.cacheHit()
+                }
+                override fun onCacheIgnored(reason: Int) = Unit
+            })
             .setUpstreamDataSourceFactory(upstreamFactory)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
     }

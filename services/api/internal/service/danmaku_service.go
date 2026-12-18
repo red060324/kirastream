@@ -301,8 +301,16 @@ func (s *DanmakuService) fetchAutoExternal(episodeID int64) []domain.DanmakuItem
 	if s.external == nil || !s.external.Enabled() || episodeID <= 100 {
 		return nil
 	}
+	if episodeID >= 8_000_000_000_000_000 {
+		return nil
+	}
 	bgmID := episodeID / 100
 	epNum := int(episodeID % 100)
+	if episodeID >= 1_000_000_000_000_000 {
+		key := episodeID - 1_000_000_000_000_000
+		bgmID = key / 100_000_000
+		epNum = int(key % 100_000_000)
+	}
 	if bgmID <= 0 || epNum <= 0 {
 		return nil
 	}

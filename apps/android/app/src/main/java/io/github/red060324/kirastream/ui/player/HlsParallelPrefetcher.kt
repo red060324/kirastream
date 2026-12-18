@@ -52,8 +52,7 @@ class HlsParallelPrefetcher(
     private val scope = CoroutineScope(parentJob + Dispatchers.IO)
     @Volatile
     private var streamJob: Job? = null
-    @Volatile
-    private var streamScope: CoroutineScope? = null
+    private var playlistCall: okhttp3.Call? = null
     private var activePlaylistUrl: String = ""
     @Volatile
     private var segments: List<HlsSegmentEntry> = emptyList()
@@ -62,13 +61,17 @@ class HlsParallelPrefetcher(
     @Volatile
     private var activeUserAgent: String = KazumiRuleEngine.DEFAULT_BROWSER_UA
 
-    private val inFlightUrls = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    @Volatile private var latestPosition = 0L
+    private var window: Job? = null
+    private val writers = ConcurrentHashMap.newKeySet<CacheWriter>()
+    private var inFlightUrls = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val wifiSemaphore = Semaphore(permits = 4)
     private val meteredSemaphore = Semaphore(permits = 2)
 
     @Volatile
     var meteredSaverEnabled: Boolean = false
 
+    @Synchronized
     fun startForStream(
         streamUrl: String,
         userAgent: String,
@@ -86,6 +89,7 @@ class HlsParallelPrefetcher(
         if (!streamUrl.contains("m3u8", ignoreCase = true) && !streamUrl.startsWith("file:", ignoreCase = true)) {
             return
         }
+        latestPosition = initialPositionMs
         activePlaylistUrl = streamUrl
         activeUserAgent = userAgent.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA }
         activeHeaders = headers.toMap()
@@ -93,24 +97,44 @@ class HlsParallelPrefetcher(
         val childJob = SupervisorJob(parentJob)
         val childScope = CoroutineScope(childJob + Dispatchers.IO)
         streamJob = childJob
-        streamScope = childScope
+        val capturedAgent = activeUserAgent
+        val capturedHeaders = activeHeaders
 
         childScope.launch {
             val resolved = runCatching {
-                resolveMediaSegments(streamUrl, activeUserAgent, activeHeaders)
+                resolveMediaSegments(streamUrl, capturedAgent, capturedHeaders, childJob)
             }.getOrDefault(emptyList())
-            if (resolved.isNotEmpty()) {
-                segments = resolved
-                triggerPrefetchAt(initialPositionMs)
+            synchronized(this@HlsParallelPrefetcher) {
+                if (resolved.isNotEmpty() && streamJob === childJob) {
+                    segments = resolved
+                    triggerPrefetchAt(latestPosition)
+                }
             }
         }
     }
 
+    @Synchronized
+    fun onSeek(positionMs: Long) {
+        latestPosition = positionMs
+        cancelWindow()
+        triggerPrefetchAt(positionMs)
+    }
+
+    private fun cancelWindow() {
+        window?.cancel()
+        window = null
+        writers.forEach { it.cancel() }
+        inFlightUrls = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    }
+
+    @Synchronized
     fun onPlaybackPosition(positionMs: Long) {
+        latestPosition = positionMs
         if (segments.isEmpty()) return
         triggerPrefetchAt(positionMs)
     }
 
+    @Synchronized
     private fun triggerPrefetchAt(positionMs: Long) {
         val cache = KiraMediaCache.getSimpleCache(context) ?: return
         val currentSegments = segments
@@ -129,7 +153,9 @@ class HlsParallelPrefetcher(
             userAgent = activeUserAgent,
             headers = activeHeaders,
         ) ?: return
-        val activeStreamScope = streamScope ?: return
+        val parent = streamJob ?: return
+        val activeStreamScope = CoroutineScope((window ?: SupervisorJob(parent).also { window = it }) + Dispatchers.IO)
+        val inFlightUrls = this.inFlightUrls
 
         val gate = if (metered) meteredSemaphore else wifiSemaphore
         for (seg in targets) {
@@ -162,7 +188,7 @@ class HlsParallelPrefetcher(
         cache.getCachedBytes(url, 0L, Long.MAX_VALUE) > 0L
     }.getOrDefault(false)
 
-    private fun prefetchSingleSegment(dsFactory: CacheDataSource.Factory, url: String) {
+    private suspend fun prefetchSingleSegment(dsFactory: CacheDataSource.Factory, url: String) {
         val cacheDataSource = dsFactory.createDataSource()
         val dataSpec = DataSpec(Uri.parse(url))
         var lastBytes = 0L
@@ -178,19 +204,23 @@ class HlsParallelPrefetcher(
                 }
             },
         )
-        writer.cache()
+        writers.add(writer)
+        try {
+            kotlinx.coroutines.runInterruptible { writer.cache() }
+        } finally { writers.remove(writer) }
     }
 
     private fun resolveMediaSegments(
         playlistUrl: String,
         userAgent: String,
         headers: Map<String, String>,
+        owner: Job,
     ): List<HlsSegmentEntry> {
-        val firstBody = fetchPlaylistText(playlistUrl, userAgent, headers) ?: return emptyList()
+        val firstBody = fetchPlaylistText(playlistUrl, userAgent, headers, owner) ?: return emptyList()
         return when (val parsed = parseM3u8Playlist(playlistUrl, firstBody)) {
             is ParsedM3u8.Media -> parsed.segments
             is ParsedM3u8.Master -> {
-                val variantBody = fetchPlaylistText(parsed.bestVariantUrl, userAgent, headers) ?: return emptyList()
+                val variantBody = fetchPlaylistText(parsed.bestVariantUrl, userAgent, headers, owner) ?: return emptyList()
                 (parseM3u8Playlist(parsed.bestVariantUrl, variantBody) as? ParsedM3u8.Media)?.segments.orEmpty()
             }
         }
@@ -200,6 +230,7 @@ class HlsParallelPrefetcher(
         url: String,
         userAgent: String,
         headers: Map<String, String>,
+        owner: Job,
     ): String? {
         if (url.startsWith("file:", ignoreCase = true)) {
             val path = Uri.parse(url).path ?: return null
@@ -214,17 +245,25 @@ class HlsParallelPrefetcher(
                 reqBuilder.header(k, v)
             }
         }
-        return runCatching {
-            KiraMediaCache.prefetchOkHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) null else resp.body?.string()
-            }
-        }.getOrNull()
+        val call = KiraMediaCache.prefetchOkHttpClient.newCall(reqBuilder.build())
+        synchronized(this) {
+            if (streamJob !== owner || !owner.isActive) return null
+            playlistCall = call
+        }
+        return try {
+            call.execute().use { resp -> if (!resp.isSuccessful) null else resp.body?.string() }
+        } finally {
+            synchronized(this) { if (playlistCall === call) playlistCall = null }
+        }
     }
 
+    @Synchronized
     fun stop() {
+        cancelWindow()
         streamJob?.cancel()
         streamJob = null
-        streamScope = null
+        playlistCall?.cancel()
+        playlistCall = null
         activePlaylistUrl = ""
         segments = emptyList()
         inFlightUrls.clear()

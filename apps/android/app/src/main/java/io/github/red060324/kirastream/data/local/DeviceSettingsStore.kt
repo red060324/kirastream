@@ -14,6 +14,9 @@ data class DeviceSettings(
     val ruleRepoMirrorEnabled: Boolean,
     val defaultPlaybackSpeed: Float,
     val autoPlayNext: Boolean,
+    val textScale: Float = 1f,
+    val scrollSpeed: Float = 1f,
+    val visibleModes: Int = 7,
     val danmakuEnabled: Boolean,
     val danmakuOpacity: Float,
     val danmakuAreaFraction: Float,
@@ -80,6 +83,9 @@ class DeviceSettingsStore(context: Context) {
         ruleRepoMirrorEnabled = isRuleRepoMirrorEnabled(),
         defaultPlaybackSpeed = getDefaultPlaybackSpeed(),
         autoPlayNext = isAutoPlayNextEnabled(),
+        textScale = prefs.getFloat("dm_scale", 1f),
+        scrollSpeed = prefs.getFloat("dm_speed", 1f),
+        visibleModes = prefs.getInt("dm_modes", 7),
         danmakuEnabled = isDanmakuEnabled(),
         danmakuOpacity = getDanmakuOpacity(),
         danmakuAreaFraction = getDanmakuAreaFraction(),
@@ -163,6 +169,12 @@ class DeviceSettingsStore(context: Context) {
 
     fun setAutoPlayNextEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_PLAY_NEXT, enabled).apply()
+        emit()
+    }
+
+    fun setAppearance(scale: Float = settingsFlow.value.textScale, speed: Float = settingsFlow.value.scrollSpeed,
+                      modes: Int = settingsFlow.value.visibleModes) {
+        prefs.edit().putFloat("dm_scale", scale).putFloat("dm_speed", speed).putInt("dm_modes", modes).apply()
         emit()
     }
 
