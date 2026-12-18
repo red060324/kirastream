@@ -52,8 +52,7 @@ class HlsParallelPrefetcher(
     private val scope = CoroutineScope(parentJob + Dispatchers.IO)
     @Volatile
     private var streamJob: Job? = null
-    @Volatile
-    private var streamScope: CoroutineScope? = null
+    private var playlistCall: okhttp3.Call? = null
     private var activePlaylistUrl: String = ""
     @Volatile
     private var segments: List<HlsSegmentEntry> = emptyList()
@@ -72,6 +71,7 @@ class HlsParallelPrefetcher(
     @Volatile
     var meteredSaverEnabled: Boolean = false
 
+    @Synchronized
     fun startForStream(
         streamUrl: String,
         userAgent: String,
@@ -97,17 +97,18 @@ class HlsParallelPrefetcher(
         val childJob = SupervisorJob(parentJob)
         val childScope = CoroutineScope(childJob + Dispatchers.IO)
         streamJob = childJob
-        streamScope = childScope
+        val capturedAgent = activeUserAgent
+        val capturedHeaders = activeHeaders
 
         childScope.launch {
             val resolved = runCatching {
-                resolveMediaSegments(streamUrl, activeUserAgent, activeHeaders)
+                resolveMediaSegments(streamUrl, capturedAgent, capturedHeaders, childJob)
             }.getOrDefault(emptyList())
             synchronized(this@HlsParallelPrefetcher) {
-            if (resolved.isNotEmpty() && streamJob === childJob) {
-                segments = resolved
-                triggerPrefetchAt(latestPosition)
-            }
+                if (resolved.isNotEmpty() && streamJob === childJob) {
+                    segments = resolved
+                    triggerPrefetchAt(latestPosition)
+                }
             }
         }
     }
@@ -126,7 +127,9 @@ class HlsParallelPrefetcher(
         inFlightUrls = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     }
 
+    @Synchronized
     fun onPlaybackPosition(positionMs: Long) {
+        latestPosition = positionMs
         if (segments.isEmpty()) return
         triggerPrefetchAt(positionMs)
     }
@@ -211,12 +214,13 @@ class HlsParallelPrefetcher(
         playlistUrl: String,
         userAgent: String,
         headers: Map<String, String>,
+        owner: Job,
     ): List<HlsSegmentEntry> {
-        val firstBody = fetchPlaylistText(playlistUrl, userAgent, headers) ?: return emptyList()
+        val firstBody = fetchPlaylistText(playlistUrl, userAgent, headers, owner) ?: return emptyList()
         return when (val parsed = parseM3u8Playlist(playlistUrl, firstBody)) {
             is ParsedM3u8.Media -> parsed.segments
             is ParsedM3u8.Master -> {
-                val variantBody = fetchPlaylistText(parsed.bestVariantUrl, userAgent, headers) ?: return emptyList()
+                val variantBody = fetchPlaylistText(parsed.bestVariantUrl, userAgent, headers, owner) ?: return emptyList()
                 (parseM3u8Playlist(parsed.bestVariantUrl, variantBody) as? ParsedM3u8.Media)?.segments.orEmpty()
             }
         }
@@ -226,6 +230,7 @@ class HlsParallelPrefetcher(
         url: String,
         userAgent: String,
         headers: Map<String, String>,
+        owner: Job,
     ): String? {
         if (url.startsWith("file:", ignoreCase = true)) {
             val path = Uri.parse(url).path ?: return null
@@ -240,11 +245,16 @@ class HlsParallelPrefetcher(
                 reqBuilder.header(k, v)
             }
         }
-        return runCatching {
-            KiraMediaCache.prefetchOkHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) null else resp.body?.string()
-            }
-        }.getOrNull()
+        val call = KiraMediaCache.prefetchOkHttpClient.newCall(reqBuilder.build())
+        synchronized(this) {
+            if (streamJob !== owner || !owner.isActive) return null
+            playlistCall = call
+        }
+        return try {
+            call.execute().use { resp -> if (!resp.isSuccessful) null else resp.body?.string() }
+        } finally {
+            synchronized(this) { if (playlistCall === call) playlistCall = null }
+        }
     }
 
     @Synchronized
@@ -252,7 +262,8 @@ class HlsParallelPrefetcher(
         cancelWindow()
         streamJob?.cancel()
         streamJob = null
-        streamScope = null
+        playlistCall?.cancel()
+        playlistCall = null
         activePlaylistUrl = ""
         segments = emptyList()
         inFlightUrls.clear()

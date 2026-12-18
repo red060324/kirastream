@@ -88,7 +88,19 @@ fun PopularScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val gridStates = remember { mutableMapOf<PopularFeedKey, LazyGridState>() }
+    val gridStates = androidx.compose.runtime.saveable.rememberSaveable(
+        saver = androidx.compose.runtime.saveable.listSaver<MutableMap<PopularFeedKey, LazyGridState>, Any>(
+            save = { states -> states.flatMap { (key, grid) ->
+                listOf(key.sort.name, key.tag, grid.firstVisibleItemIndex, grid.firstVisibleItemScrollOffset)
+            } },
+            restore = { saved ->
+                saved.chunked(4).associateTo(mutableMapOf()) { row ->
+                    PopularFeedKey(PopularSortOption.valueOf(row[0] as String), row[1] as String) to
+                        LazyGridState(row[2] as Int, row[3] as Int)
+                }
+            },
+        ),
+    ) { mutableMapOf<PopularFeedKey, LazyGridState>() }
     val activeGridState = gridStates.getOrPut(state.activeFeedKey) { LazyGridState() }
     val scope = rememberCoroutineScope()
     PreloadPosters(activeGridState, state.items.map { it.coverUrl })

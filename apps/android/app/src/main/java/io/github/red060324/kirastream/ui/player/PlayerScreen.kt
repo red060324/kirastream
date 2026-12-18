@@ -120,7 +120,6 @@ import io.github.red060324.kirastream.data.rule.WebViewStreamSniffer
 import io.github.red060324.kirastream.domain.model.CatalogResult
 import io.github.red060324.kirastream.domain.model.DanmakuConstants
 import io.github.red060324.kirastream.domain.model.DanmakuHeatmap
-import io.github.red060324.kirastream.domain.model.DanmakuSourceOption
 import io.github.red060324.kirastream.domain.model.ExternalDanmakuAnime
 import io.github.red060324.kirastream.domain.repository.DanmakuRepository
 import io.github.red060324.kirastream.domain.repository.SyncRepository
@@ -162,9 +161,6 @@ fun PlayerScreen(
     defaultPlaybackSpeed: Float = 1.0f,
     autoPlayNext: Boolean = true,
     initialDanmakuEnabled: Boolean = true,
-    danmakuOpacity: Float = 0.9f,
-    initialSpoilerShield: Boolean = true,
-    initialEnabledDanmakuSources: Set<String> = DanmakuSourceOption.entries.map { it.key }.toSet(),
     apiBaseUrl: String,
     profileId: String,
     danmakuRepository: DanmakuRepository,
@@ -242,7 +238,7 @@ fun PlayerScreen(
     var playbackSpeed by remember { mutableFloatStateOf(defaultPlaybackSpeed) }
     var danmakuInput by remember { mutableStateOf("") }
     var currentPositionMs by remember { mutableLongStateOf(0L) }
-    var syncVersion by remember { mutableLongStateOf(0L) }
+    var syncVersion by remember(activeEpisodeId, profileId) { mutableLongStateOf(0L) }
     var gestureHudText by remember { mutableStateOf<String?>(null) }
     val watchPartySyncController = remember { WatchPartySyncController() }
 
@@ -372,7 +368,6 @@ fun PlayerScreen(
         val errorPolicy = KiraMediaCache.buildLoadErrorHandlingPolicy()
         val mediaSource = if (useHls) {
             HlsMediaSource.Factory(dataSourceFactory)
-                .setExtractorFactory(KiraMediaCache.buildHlsExtractorFactory())
                 .setLoadErrorHandlingPolicy(errorPolicy)
                 .setAllowChunklessPreparation(true)
                 .createMediaSource(mediaItem)
@@ -398,6 +393,7 @@ fun PlayerScreen(
             isBuffering = false
             playerErrorMsg = null
             sniffingHint = "正在解析「${ep.title}」视频流..."
+            hlsPrefetcher.stop()
             exoPlayer.stop()
 
             val sniffed = WebViewStreamSniffer.sniff(
@@ -603,7 +599,8 @@ fun PlayerScreen(
                 isBuffering = false
                 PlaybackTrace.finish(error.errorCodeName)
                 val cause = error.cause
-                val httpCode = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode ?: 0
+                val rangeFailure = generateSequence(cause) { it.cause }.filterIsInstance<RangeFailure>().firstOrNull()
+                val httpCode = rangeFailure?.code ?: (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode ?: 0
                 ruleEngine?.recordDiagnostic(
                     stage = "播放(${activeRetryMode.label})",
                     ruleName = rule?.name ?: "ExoPlayer",
@@ -645,6 +642,8 @@ fun PlayerScreen(
 
                 isAutoRetrying = false
                 playerErrorMsg = when {
+                    rangeFailure != null && (httpCode == 200 || httpCode == 206 || httpCode == 416) ->
+                        "当前线路无法准确跳到该位置，请切换线路或从头播放"
                     httpCode == 403 || httpCode == 401 ->
                         "视频源防盗链受限 (HTTP $httpCode)，请尝试切换下方其他线路或返回换源"
                     httpCode >= 500 ->
@@ -680,7 +679,9 @@ fun PlayerScreen(
                 reason: Int,
             ) {
                 if (reason != Player.DISCONTINUITY_REASON_SEEK) return
-                if (activeStreamUseHls) hlsPrefetcher.onSeek(newPosition.positionMs)
+                if (activeStreamUseHls) {
+                    hlsPrefetcher.onSeek(newPosition.positionMs)
+                }
                 PlaybackTrace.start(if (activeStreamUseHls) "HLS" else "MP4", newPosition.positionMs)
                 if (exoPlayer.playbackState == Player.STATE_READY) PlaybackTrace.finish("已就绪")
                 if (connectedRoomCode == null) return
@@ -741,6 +742,7 @@ fun PlayerScreen(
     }
 
     fun persistLocalWatchSnapshot() {
+        if (isSniffing || playerErrorMsg != null) return
         val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
         val dur = exoPlayer.duration.coerceAtLeast(0L)
         if (pos > 1_000L || payload.bgmId > 0L) {
@@ -769,7 +771,7 @@ fun PlayerScreen(
             if (tick % 2 == 0) {
                 val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
                 val dur = exoPlayer.duration.coerceAtLeast(0L)
-                if (pos > 0L) {
+                if (pos > 0L && !isSniffing && playerErrorMsg == null) {
                     val updated = syncRepository.saveProgress(
                         episodeId = activeEpisodeId,
                         positionMs = pos,
@@ -819,13 +821,15 @@ fun PlayerScreen(
         onDispose { socketClient.close() }
     }
 
+    val saveCurrentProgress by androidx.compose.runtime.rememberUpdatedState { persistLocalWatchSnapshot() }
+
     // Lifecycle-safe teardown
     DisposableEffect(lifecycleOwner, exoPlayer, watchPartyClient, hlsPrefetcher) {
         val observer = LifecycleEventObserver { _, event ->
             val inPip = activity?.isInPictureInPictureMode == true
             when (event) {
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
-                    persistLocalWatchSnapshot()
+                    saveCurrentProgress()
                     if (!inPip) {
                         // Suppress sync broadcast when pausing passively due to backgrounding (e.g., QQ share sheet).
                         watchPartySyncController.onLocalPauseForBackground(System.currentTimeMillis(), 1_500L)
@@ -841,7 +845,7 @@ fun PlayerScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            persistLocalWatchSnapshot()
+            saveCurrentProgress()
             hlsPrefetcher.release()
             lifecycleOwner.lifecycle.removeObserver(observer)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -1323,7 +1327,7 @@ fun PlayerScreen(
                                             }
                                             TextButton(
                                                 onClick = {
-                                                    persistLocalWatchSnapshot()
+                                                    saveCurrentProgress()
                                                     watchPartySyncController.reset()
                                                     watchPartyClient.disconnectRoom()
                                                     gestureHudText = "已退出房间，进度已保存，可继续单独观看"

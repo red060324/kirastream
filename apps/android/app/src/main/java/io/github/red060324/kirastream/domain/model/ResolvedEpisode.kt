@@ -15,13 +15,15 @@ fun resolveEpisode(subject: Long, title: String, index: Int, episodes: List<Epis
     val named = if (name.isBlank()) emptyList() else candidates.filter {
         name == normalized(it.title) || name == normalized(it.titleCn)
     }
-    val ep = named.singleOrNull() ?: (named.ifEmpty { candidates }).singleOrNull {
-        number != null && (it.epNumber == number || (it.sortNumber > 0 && it.sortNumber == number))
+    val ep = if (number == null) named.singleOrNull() else {
+        named.ifEmpty { candidates }.singleOrNull {
+            it.epNumber == number || (it.sortNumber > 0 && it.sortNumber == number)
+        }
     }
     val regular = ep?.epNumber ?: number
     val key = when {
         !special && regular != null && regular in 1.0..99.0 && regular % 1.0 == 0.0 &&
-            (ep != null || episodes.isEmpty()) && (ep == null || ep.sortNumber == 0.0 || ep.sortNumber == regular) ->
+            (episodes.isEmpty() || (ep != null && candidates.count { it.epNumber == regular } == 1)) && (ep == null || ep.sortNumber == 0.0 || ep.sortNumber == regular) ->
             subject * 100L + regular.toLong()
         ep != null && subject in 1..69_999_999 && ep.bgmEpId in 1..99_999_999 ->
             1_000_000_000_000_000L + subject * 100_000_000L + ep.bgmEpId
@@ -32,4 +34,15 @@ fun resolveEpisode(subject: Long, title: String, index: Int, episodes: List<Epis
         }
     }
     return ResolvedEpisode(key, ep, index)
+}
+
+/** Only transfer a saved position if the playlist still identifies a single episode. */
+fun resumeIndex(saved: String, labels: List<String>, subject: Long, episodes: List<EpisodeItem>): Int? {
+    if (saved.isBlank()) return null
+    val exact = labels.indices.filter { labels[it].trim() == saved.trim() }
+    if (exact.isNotEmpty()) return exact.singleOrNull()
+    val id = resolveEpisode(subject, saved, 0, episodes).episode?.bgmEpId ?: return null
+    return labels.indices.singleOrNull {
+        resolveEpisode(subject, labels[it], it, episodes).episode?.bgmEpId == id
+    }
 }

@@ -21,6 +21,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 
+internal class RangeFailure(val code: Int) : IOException("Invalid media range (HTTP $code)")
+
 /**
  * 3-way parallel HTTP Range chunk prefetcher for progressive single-file `.mp4` streams.
  *
@@ -53,14 +55,14 @@ class ParallelRangeDataSource(
     }
 
     private var currentUri: Uri? = null
-    private var session: Session? = null
+    @Volatile private var session: Session? = null
     private var started = false
 
     private inner class Session(val url: String, val start: Long, val headers: Map<String,String>) {
         val calls = ConcurrentHashMap.newKeySet<okhttp3.Call>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val chunks = mutableMapOf<Long, Deferred<ByteArray>>()
-        var response: Response? = null
+        @Volatile var response: Response? = null
         var first: InputStream? = null
         var total = -1L
         var length = -1L
@@ -79,13 +81,13 @@ class ParallelRangeDataSource(
 
         fun verify(resp: Response, from: Long, to: Long): Long {
             val parts = range.matchEntire(resp.header("Content-Range").orEmpty())?.groupValues
-                ?: throw IOException("Missing byte range")
-            val size = parts[3].toLongOrNull() ?: throw IOException("Invalid resource length")
+                ?: throw RangeFailure(resp.code)
+            val size = parts[3].toLongOrNull() ?: throw RangeFailure(resp.code)
             val end = minOf(to, size - 1)
             val declared = resp.body?.contentLength() ?: -1
             if (resp.code != 206 || from >= size || parts[1].toLongOrNull() != from ||
                 parts[2].toLongOrNull() != end || (total >= 0 && total != size) ||
-                (declared >= 0 && declared != end-from+1)) throw IOException("Invalid range response")
+                (declared >= 0 && declared != end-from+1)) throw RangeFailure(resp.code)
             return size
         }
 
@@ -142,6 +144,7 @@ class ParallelRangeDataSource(
             val resp = s.call(startPos,end).execute()
             PlaybackTrace.response(resp.code)
             s.response = resp
+            if (s.closed) throw IOException("Range closed")
             val body = resp.body ?: throw IOException("Empty media response")
             when {
                 resp.code == 206 -> {
@@ -149,7 +152,7 @@ class ParallelRangeDataSource(
                     s.length = s.total - startPos
                 }
                 resp.code == 200 && startPos == 0L -> s.length = body.contentLength()
-                else -> throw IOException("Cannot read media at offset $startPos (HTTP ${resp.code})")
+                else -> throw RangeFailure(resp.code)
             }
             if (requestedLen >= 0) s.length = if (s.length < 0) requestedLen else minOf(requestedLen,s.length)
             s.first = body.byteStream()

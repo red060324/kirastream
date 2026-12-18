@@ -1,11 +1,12 @@
 package repository
 
 import (
-	"github.com/red060324/kirastream/services/api/internal/domain"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/red060324/kirastream/services/api/internal/domain"
 )
 
 var numberPrefix = regexp.MustCompile(`(?i)^\s*(?:第\s*|ep\.?\s*|#)?([0-9]+(?:\.[0-9]+)?)(?:\s*[话話集]|[ :：_-]+|$)`)

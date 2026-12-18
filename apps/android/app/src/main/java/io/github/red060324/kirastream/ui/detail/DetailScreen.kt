@@ -338,8 +338,16 @@ fun DetailScreen(
                     val maxEp = (roads[safeRoad].episodes.size - 1).coerceAtLeast(0)
                     val list = roads[safeRoad].episodes
                     val saved = savedWatchRecord?.takeIf { resumePosMs > 0 }
-                    val safeEp = list.indices.singleOrNull { list[it].title == saved?.episodeTitle }
-                        ?: preferredEpIdx.coerceIn(0, maxEp)
+                    val resumeAt = saved?.let { record ->
+                        io.github.red060324.kirastream.domain.model.resumeIndex(
+                            record.episodeTitle, list.map { it.title }, detail.anime.bgmId, detail.episodes
+                        )
+                    }
+                    if (saved != null && resumeAt == null) {
+                        Toast.makeText(context, "历史集数已变更，请重新选集", Toast.LENGTH_SHORT).show()
+                        return@onSuccess
+                    }
+                    val safeEp = resumeAt ?: preferredEpIdx.coerceIn(0, maxEp)
                     val epId = io.github.red060324.kirastream.domain.model.resolveEpisode(
                         detail.anime.bgmId, list.getOrNull(safeEp)?.title.orEmpty(), safeEp, detail.episodes
                     ).key

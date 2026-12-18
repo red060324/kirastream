@@ -6,6 +6,19 @@ import org.junit.Test
 
 class ResolvedEpisodeTest {
     private val entries = (1..101).map { EpisodeItem(it.toLong(), it.toDouble(), "Story $it", "", "", "") }
+    @Test fun resumeCannotJumpToAnUnrelatedEpisode() {
+        assertEquals(1, resumeIndex("第2集", listOf("第3集","EP2"), 42, entries))
+        assertNull(resumeIndex("第2集", listOf("第3集","第4集"), 42, entries))
+        assertNull(resumeIndex("第2集", listOf("第2集","第2集"), 42, entries))
+        assertNull(resumeIndex("", listOf(""), 42, entries))
+    }
+
+    @Test fun duplicateOrConflictingNumbersDoNotShareLegacyKey() {
+        val dup = listOf(entries[0],entries[1].copy(epNumber=1.0))
+        assertNotEquals(resolveEpisode(42,"Story 1",0,dup).key,resolveEpisode(42,"Story 2",1,dup).key)
+        assertNull(resolveEpisode(42,"2 Story 1",0,entries).episode)
+    }
+
     @Test fun indexDoesNotChangeIdentity() {
         assertEquals(4204L, resolveEpisode(42,"第04集",2,entries).key)
         assertEquals(4204L, resolveEpisode(42,"EP4",87,entries).key)

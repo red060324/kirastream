@@ -147,7 +147,10 @@ class CalendarViewModel(
         load(forceRefresh = true)
     }
 
+    private var requestToken = 0L
+
     private fun load(forceRefresh: Boolean) {
+        val token = ++requestToken
         val targetSeason = _uiState.value.selectedSeason
         val isCurr = targetSeason == currentSeason
         viewModelScope.launch {
@@ -161,7 +164,7 @@ class CalendarViewModel(
             }
             if (!forceRefresh) {
                 repository.previewCalendar(if (isCurr) null else targetSeason.year, if (isCurr) null else targetSeason.season)?.let { old ->
-                    _uiState.update { if (it.selectedSeason == targetSeason) it.copy(days = old, isLoading = false) else it }
+                    _uiState.update { if (token == requestToken && it.selectedSeason == targetSeason) it.copy(days = old, isLoading = false) else it }
                 }
             }
             val res = if (isCurr) {
@@ -173,6 +176,7 @@ class CalendarViewModel(
                     forceRefresh = forceRefresh,
                 )
             }
+            if (token != requestToken) return@launch
             when (res) {
                 is CatalogResult.Success -> _uiState.update {
                     if (it.selectedSeason != targetSeason) return@update it
