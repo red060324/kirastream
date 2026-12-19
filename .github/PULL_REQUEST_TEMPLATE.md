@@ -1,7 +1,9 @@
 ## 关联规范 (Spec Reference)
 
-- **Active Spec**: `specs/YYYYMMDD-<feature-name>/` (或注明 `Fast Path`)
-- **Delivery Report** (Full only): `specs/YYYYMMDD-<feature-name>/report.md`
+- **Active Spec**: `specs/archive/<id>/` (或注明旧路径、`Fast Path`)
+- **Delivery Report** (Full only): `specs/archive/<id>/report.md`
+
+- 行为差异与保留场景、反例对应测试、独立审阅链接、未决项及归档结果
 
 ## 变更摘要 (Summary)
 

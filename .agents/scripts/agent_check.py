@@ -7,13 +7,7 @@ import sys
 import time
 
 
-def metadata(path):
-    fields = {}
-    if not path.is_symlink() and path.is_file():
-        for line in path.read_text(encoding="utf-8").splitlines()[:20]:
-            key, _, value = line.partition(":")
-            fields[key.strip(" -*").lower()] = value.strip().strip("`")
-    return fields
+from spec_format import Change, metadata, safe
 
 
 def evaluate(folder, fields):
@@ -23,7 +17,7 @@ def evaluate(folder, fields):
         return status, [], True
     issues = []
     if status == "DRAFT":
-        issues.append("提交评审并等待明确批准")
+        issues.append("先完成反例复核，普通消息交稿后停下等明确批准，不弹窗")
     elif status != "APPROVED":
         status = "UNKNOWN"
         issues.append("状态未知，核对 Status")
@@ -67,15 +61,32 @@ def inspect(cwd):
             paths.update(git("diff", "--name-only", "-z", ancestor, "HEAD", "--", "specs").split("\0"))
     paths.update(git("diff", "--name-only", "-z", "HEAD", "--", "specs").split("\0"))
     paths.update(git("ls-files", "-oz", "--exclude-standard", "--", "specs").split("\0"))
-    folders = {Path(*Path(p).parts[:2]) for p in paths if len(Path(p).parts) >= 3}
+    folders = set()
+    for changed in paths:
+        parts = Path(changed).parts
+        if len(parts) < 3 or parts[1] in ("archive", "capabilities"):
+            continue
+        depth = 3 if parts[1] == "changes" else 2
+        if len(parts) > depth:
+            folders.add(Path(*parts[:depth]))
     active = 0
     needs_review = False
     for folder in sorted(folders):
-        path = cwd / folder
+        if time.monotonic() > deadline:
+            raise RuntimeError("检查超时")
+        path = safe(cwd / folder)
         if path.is_symlink() or not path.is_dir():
             continue
         fields = metadata(path / "spec.md")
         status, issues, historical = evaluate(path, fields)
+        if folder.parent == Path("specs/changes") and status != "SUPERSEDED":
+            item = Change(path, branch)
+            problems = item.errors + item.warnings
+            issues.extend(problems[:3])
+            issues.append("涉及 " + ", ".join(item.rules) + "，运行 make spec-check CHANGE=" + folder.name)
+            historical = status == "IMPLEMENTED" and not problems
+        elif not historical:
+            lines.append(f"{folder} 旧格式，仅核对头部和附件，语义需人工复核。")
         if historical:
             lines.append(f"{folder} {status}（历史）")
             continue
@@ -93,7 +104,7 @@ def inspect(cwd):
     if not active and branch and branch != "main":
         lines.append("交付前核对 PR 的 release 标签和版本预览；发布后运行 make release-check 和 make branch-check。")
     if not active:
-        lines.append("只读讨论无需 Spec。需求明确后按 kirastream-spec-flow 分档，主动起草 Lite / Full 并等待批准。")
+        lines.append("只读咨询不改文件或发起审批。当前行为见 specs/capabilities，增量见 specs/changes。需求明确后按 kirastream-spec-flow 分档，主动起草 Lite / Full 并等待批准。")
     elif active > 1:
         lines.append("多份候选，逐项核对任务和授权。")
     if active:
@@ -121,6 +132,8 @@ def hook(event):
         if not isinstance(prompt, str) or not re.search(r"合并|发布|发版|清理分支|merge|release", prompt, re.I):
             return {}
         message = "合入前核对 PR 版本预览、授权、主干与 CI。发布后执行 make release-check，收尾先 make branch-check。"
+    if isinstance(prompt, str) and re.search("只读|不修改|为什么|为啥|仅评审", prompt):
+        message = "只读咨询按问题答复，不改状态、不弹窗。\n" + message
     return {"injectSteps": [{"systemMessage": {"systemMessage": message}}], "terminationBehavior": ""}
 
 
