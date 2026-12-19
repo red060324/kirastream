@@ -12,7 +12,12 @@ Run `make agent-check` from the repository root with Python 3 and Git.
 No personal Skill installation is required. For read-only research, keep the
 current checkout. For implementation, clarify scope, create a branch from
 current main, then draft the applicable Spec for review. Wait for explicit
-approval before implementing Lite or Full work.
+approval before implementing Lite or Full work. Present drafts in a normal chat
+message and stop. Consult [current behavior](specs/capabilities/README.md)
+and the [format and recovery guide](docs/guidance/spec-driven-development.md).
+Run `make spec-check` and `make spec-diff CHANGE=<id>` on proposals under
+`specs/changes/`. Preview verified changes with `make spec-archive CHANGE=<id>`.
+Only explicitly applied archives update capabilities. Legacy Specs stay in place.
 
 ## Android releases and branch cleanup
 

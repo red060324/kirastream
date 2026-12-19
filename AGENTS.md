@@ -18,8 +18,10 @@
 以 [kirastream-spec-flow](.agents/skills/kirastream-spec-flow/SKILL.md) 为统一流程入口。接手时阅读 [架构](ARCHITECTURE.md)，在仓库根目录运行 `make agent-check`，核对当前任务和授权。仅调研、咨询无需新建分支或 Spec。需求明确后先从最新 main 建独立分支，再主动起草对应材料供用户评审。客户端支持 `.agents/hooks.json` 时可自动提醒，无法执行时按 Skill 人工核对。
 
 - **Fast Path**：纯样式微调、文案修正、无公共契约与行为变更的局部修复 -> 明确范围后直接修改并跑最小验证。
-- **Lite Spec**：单端内部功能迭代 -> 先产出 `specs/YYYYMMDD-<name>/{spec,tasks,test-plan}.md`，经用户批准后再写生产代码。
-- **Full Spec**：跨三端特性、新增表/Redis Key、变更 OpenAPI/WS/IPC 契约或渲染管线 -> 必须额外产出 `plan.md`（含资源生命周期与契约对齐审查），完工时产出含 5 项门禁证据表的 `report.md`。
+- **Lite Spec**：单端内部功能迭代 -> 先产出 `specs/changes/<id>/{spec,tasks,test-plan}.md`，经用户批准后再写生产代码。
+- **Full Spec**：跨三端特性、新增表/Redis Key、变更 OpenAPI/WS/IPC 契约或渲染管线 -> 必须额外产出独立审阅 `review.md` 和 `plan.md`（含资源生命周期与契约对齐审查），完工时产出含 5 项门禁证据表的 `report.md`。
+
+先查[当前能力](specs/capabilities/README.md)，按可独立验收和回退的范围拆分。按[格式与命令](docs/guidance/spec-driven-development.md)运行 `make spec-check` 和 `make spec-diff CHANGE=<id>`，用反例查漏。Lite 自审，Full 独立复核。只读请求不写入。草稿用普通消息附链接交稿并结束本轮，禁止弹窗、默认同意或边等边实现。验收后预览并核对指纹，归档与能力更新一同提 PR。旧单层目录保持原位。
 
 > **铁律**：当实现过程中发现需求范围、表结构或跨端接口需调整时，**必须先更新活跃 Spec，确认新增范围后再修改生产代码**。严禁在生产路径遗留 `test-only`、硬编码 Mock 或 `//nolint` / `@ts-ignore`。
 
@@ -41,7 +43,7 @@
    - 缺陷修复：`fix/<issue-summary>`
    - 工程/文档：`chore/<topic>` 或 `docs/<topic>`
 2. **Conventional Commits**：所有提交遵循 `<type>(<scope>): <subject>` 格式（如 `feat(danmaku): add time-bucket sharding`、`test(proxy): verify HTTP 206 range slicing`），保证 GitHub 历史清晰可追溯。
-3. **Pull Request 合入**：推送分支到 GitHub 后，通过 PR 关联对应 `specs/YYYYMMDD-<feature>/`，核对最新提交的流程检查、PRE_MERGE 和 Android 三项 CI。全绿且已获合并授权后合入 `main`。发布须有对应版本的授权，已明确授权的步骤无需重复确认。
+3. **Pull Request 合入**：推送分支到 GitHub 后，通过 PR 关联对应 `specs/archive/<id>/`，核对最新提交的流程检查、PRE_MERGE 和 Android 三项 CI。全绿且已获合并授权后合入 `main`。发布须有对应版本的授权，已明确授权的步骤无需重复确认。
 
 4. **版本与收尾**：按[发布手册](docs/guidance/production-deploy.md)选择一个 `release:skip`、`release:patch`、`release:minor` 或 `release:major`。默认跳过。合并发版 PR 会自动发布，须先核对预览及版本授权。后端单独部署。合入后检查主干结果、适用的 ECS 和 OTA，再从干净 main 执行 `make branch-check`。只有确认已合入且属于当前任务时才定向清理，不得按分支前缀或日期批量删除。
 
