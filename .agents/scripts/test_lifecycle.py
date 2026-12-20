@@ -108,6 +108,18 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.guard("old")
 
+    def test_apksigner_output_formats(self):
+        digest = "certificate SHA-256 digest: " + release.CERT
+        legacy, current = "Signer #1 " + digest, "V2 Signer: " + digest
+        for line in (legacy, current):
+            with self.subTest(line=line):
+                release.check_certificate("Signer info\n" + line + "\n")
+        for output in ("", "Unknown " + digest, current + "0", current + "\n" + current,
+                       legacy + "\nSigner #2 " + digest, current + "\nV3.0 Signer: " + digest,
+                       current.replace(release.CERT, "0" * 64), current.replace("certificate", "public key")):
+            with self.subTest(output=output), self.assertRaisesRegex(ValueError, "certificate"):
+                release.check_certificate(output)
+
     def test_different_certificate(self):
         with patch.object(release, "run", return_value="Signer #1 certificate SHA-256 digest: deadbeef"):
             with self.assertRaisesRegex(ValueError, "certificate"):

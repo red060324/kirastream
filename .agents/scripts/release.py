@@ -154,10 +154,18 @@ def plan():
     output("ready", "true")
 
 
+def check_certificate(certs):
+    # Build Tools 37 labels the same signing certificate by APK signature scheme.
+    # Require exactly one known certificate line, even if other signers use a different scheme.
+    lines = [line for line in certs.splitlines() if "certificate SHA-256 digest:" in line]
+    digest = "certificate SHA-256 digest: " + CERT
+    if lines not in (["Signer #1 " + digest], ["V2 Signer: " + digest]):
+        raise ValueError("APK signing certificate mismatch")
+
+
 def check_apk(path, data, sdk, url):
     certs = run(str(sdk / "apksigner"), "verify", "--print-certs", str(path))
-    if re.findall(r"Signer #\d+ certificate SHA-256 digest: (\w+)", certs) != [CERT]:
-        raise ValueError("APK signing certificate mismatch")
+    check_certificate(certs)
     badging = run(str(sdk / "aapt"), "dump", "badging", str(path))
     expected = "package: name='io.github.red060324.kirastream' versionCode='{}' versionName='{}'".format(
         data["code"], data["version"])
