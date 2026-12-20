@@ -800,7 +800,7 @@ fun SettingsDetailSubScreen(
                                         onClick = {
                                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                             val txt = diagnostics.joinToString("\n\n") {
-                                                "[${it.time}] ${it.ruleName} ${it.stage} -> HTTP ${it.statusCode} (${it.durationMs}ms)\n${it.url}\n${it.outcome}"
+                                                "[${it.time}] ${it.ruleName} ${it.stage} -> ${it.statusLabel} (${it.durationMs}ms)\n${it.url}\n${it.outcome}"
                                             }
                                             cm?.setPrimaryClip(ClipData.newPlainText("KiraStream 诊断", txt))
                                         },
@@ -829,7 +829,7 @@ fun SettingsDetailSubScreen(
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    text = "HTTP ${log.statusCode} · ${log.outcome}",
+                                    text = "${log.statusLabel} · ${log.outcome}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (log.statusCode in 200..299 && !log.outcome.startsWith("0 条")) {
                                         MaterialTheme.colorScheme.primary

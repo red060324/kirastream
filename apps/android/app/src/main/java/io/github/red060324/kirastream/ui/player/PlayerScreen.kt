@@ -117,6 +117,7 @@ import io.github.red060324.kirastream.data.remote.CreateWatchPartyRequestDto
 import io.github.red060324.kirastream.data.remote.DanmakuSocketClient
 import io.github.red060324.kirastream.data.remote.WatchPartyClient
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
+import io.github.red060324.kirastream.data.rule.CandidateResult
 import io.github.red060324.kirastream.data.rule.WebViewStreamSniffer
 import io.github.red060324.kirastream.domain.model.CatalogResult
 import io.github.red060324.kirastream.domain.model.DanmakuConstants
@@ -211,7 +212,9 @@ fun PlayerScreen(
     }
 
     // Active resolved stream state
-    var resolvedStreamUrl by remember(payload) { mutableStateOf(payload.streamUrl) }
+    var resolvedStreamUrl by remember(payload, selectedRoadIndex, selectedEpisodeIndex, resolveNonce) {
+        mutableStateOf(if (rule != null && activeEpisodeObj != null) "" else payload.streamUrl)
+    }
     var resolvedReferer by remember(payload) { mutableStateOf(payload.referer.orEmpty()) }
     var resolvedUserAgent by remember(payload) { mutableStateOf(payload.userAgent.orEmpty()) }
     var resolvedCookie by remember(payload) { mutableStateOf(payload.cookie) }
@@ -411,7 +414,7 @@ fun PlayerScreen(
             hlsPrefetcher.stop()
             exoPlayer.stop()
 
-            val sniffed = WebViewStreamSniffer.sniff(
+            val candidate = WebViewStreamSniffer.sniff(
                 context = context,
                 episodePageUrl = ep.url,
                 rule = rule,
@@ -420,7 +423,8 @@ fun PlayerScreen(
             )
             if (!stillSelected()) return@LaunchedEffect
             isSniffing = false
-            if (sniffed != null) {
+            if (candidate is CandidateResult.Found) {
+                val sniffed = candidate.media
                 resolvedStreamUrl = sniffed.streamUrl
                 resolvedReferer = sniffed.referer
                 resolvedUserAgent = sniffed.userAgent
@@ -436,7 +440,7 @@ fun PlayerScreen(
                 )
             } else {
                 resolvedStreamUrl = ""
-                playerErrorMsg = "未嗅探到「${ep.title}」视频流（超时 15s），可尝试切换下方线路或重试"
+                playerErrorMsg = "${candidate.message}，可尝试切换下方线路或重试"
             }
         } else if (payload.streamUrl.isNotBlank()) {
             loadStreamWithMode(
@@ -585,6 +589,19 @@ fun PlayerScreen(
             }
         }
         val listener = object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                if (resolvedStreamUrl.isBlank() || isSniffing) return
+                ruleEngine?.recordDiagnostic(
+                    stage = "播放",
+                    ruleName = rule?.name ?: "ExoPlayer",
+                    method = "PLAYER",
+                    url = "",
+                    statusCode = 0,
+                    durationMs = 0L,
+                    outcome = "已出帧",
+                )
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (!currentMedia()) return
                 isBuffering = playbackState == Player.STATE_BUFFERING
@@ -633,7 +650,9 @@ fun PlayerScreen(
                 PlaybackTrace.finish(error.errorCodeName)
                 val cause = error.cause
                 val rangeFailure = generateSequence(cause) { it.cause }.filterIsInstance<RangeFailure>().firstOrNull()
-                val httpCode = rangeFailure?.code ?: (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode ?: 0
+                val httpCode = rangeFailure?.code ?: generateSequence(cause) { it.cause }
+                    .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                    .firstOrNull()?.responseCode ?: 0
                 ruleEngine?.recordDiagnostic(
                     stage = "播放(${activeRetryMode.label})",
                     ruleName = rule?.name ?: "ExoPlayer",
