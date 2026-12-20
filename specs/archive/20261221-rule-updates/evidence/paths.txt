@@ -1,0 +1,5 @@
+按 Base 做静态条件走读，未运行设备或写真实偏好。重现方法如下。
+1. 目录中已有 A 2.0、B 1.0，设备仅 A 1.0；B 在前六项。RuleManagerScreen 的 updatableItems 有 A，recommendedMissingItems 有 B。第 233 行先选装推荐，else if 中的全部更新没有渲染。
+2. 本地 A 1.5，目录 A 2.0，下载返回一份字段完整的 A 1.0。computeStatus 会给 UPDATE，importRules 按名称赋新值，未对正文与目录再比较。该输入说明潜在降级，不代表线上已发生。
+3. 本地键 A，远端键 a。computeStatus 忽略大小写，存储映射用原名称。历史按原字符串查找，仅凭名称合并可能制造两个条目。
+4. 查找 getRuleRepoUrl 及 importFromRaw 的调用方，分别核对设置、首次引导和手工导入。原本地列表没有为每个条目记录仓库身份。

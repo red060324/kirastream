@@ -33,6 +33,8 @@ data class KazumiRule(
     val chapterMode: String = "xpath", // "xpath" | "api"
     val searchApiConfig: ApiSearchConfig? = null,
     val chapterApiConfig: ApiChapterConfig? = null,
+    // Opaque metadata only. The manual WebView does not execute rule scripts.
+    val antiCrawlerConfig: JsonElement? = null,
 )
 
 /**
@@ -120,6 +122,7 @@ object KazumiRuleParser {
             chapterMode = chapterMode,
             searchApiConfig = searchApi,
             chapterApiConfig = chapterApi,
+            antiCrawlerConfig = obj["antiCrawlerConfig"],
         )
     }
 
