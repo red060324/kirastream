@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
@@ -248,6 +247,12 @@ fun KiraNavGraph(
             .windowInsetsPadding(ScaffoldDefaults.contentWindowInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
             .padding(bottom = maxOf(barHeight, innerPadding.calculateBottomPadding()))
         val posters = remember { PosterSession() }
+        fun openDetail(id: Long) {
+            val source = posters.take(id)
+            navController.navigate("detail/$id")
+            // Bind before composition: two taps may enqueue two distinct entries.
+            navController.currentBackStackEntry?.savedStateHandle?.set("posterSource", source)
+        }
         androidx.compose.animation.SharedTransitionLayout {
         val motion = this
         CompositionLocalProvider(LocalPosters provides posters) {
@@ -286,7 +291,7 @@ fun KiraNavGraph(
                         onOpenOnboarding = { navController.navigate("onboarding") { launchSingleTop = true } },
                         onOpenKeywordSearch = { navController.navigate("search/keyword") { launchSingleTop = true } },
                         onOpenAiSearch = { navController.navigate("search/ai") { launchSingleTop = true } },
-                        onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
+                        onAnimeClick = { bgmId -> openDetail(bgmId) },
                     )
                 }
                 }
@@ -306,7 +311,7 @@ fun KiraNavGraph(
                         onJoinWatchParty = { code -> joinWatchPartyByCode(code) },
                         joinRoomError = joinRoomError,
                         onDismissJoinRoomError = { joinRoomError = null },
-                        onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
+                        onAnimeClick = { bgmId -> openDetail(bgmId) },
                     )
                 }
                 }
@@ -327,7 +332,7 @@ fun KiraNavGraph(
                     prefillAiPrompt = pendingAiSearchPrompt,
                     onConsumePrefillPrompt = { pendingAiSearchPrompt = null },
                     onBack = { navController.popBackStack() },
-                    onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
+                    onAnimeClick = { bgmId -> openDetail(bgmId) },
                 )
                 }
             }
@@ -336,7 +341,7 @@ fun KiraNavGraph(
                 Box(tabModifier) {
                     FavoritesScreen(
                         libraryStore = libraryStore,
-                        onOpenAnime = { bgmId -> navController.navigate("detail/$bgmId") },
+                        onOpenAnime = { bgmId -> openDetail(bgmId) },
                     )
                 }
                 }
@@ -345,7 +350,7 @@ fun KiraNavGraph(
                 CompositionLocalProvider(LocalMotion provides (motion to this)) {
                 HistoryScreen(
                     libraryStore = libraryStore,
-                    onOpenAnime = { bgmId -> navController.navigate("detail/$bgmId") },
+                    onOpenAnime = { bgmId -> openDetail(bgmId) },
                     onBack = { navController.popBackStack() },
                 )
                 }
@@ -400,7 +405,7 @@ fun KiraNavGraph(
                 )
                 CompositionLocalProvider(LocalMotion provides (motion to this)) {
                 DetailScreen(
-                    seed = rememberSaveable(bgmId) { mutableStateOf(posters.take(bgmId)) }.value,
+                    seed = entry.savedStateHandle.get<PosterSeed>("posterSource")?.takeIf { it.id == bgmId },
                     viewModel = vm,
                     ruleStore = ruleStore,
                     ruleEngine = ruleEngine,
