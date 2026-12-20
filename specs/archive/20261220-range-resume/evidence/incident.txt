@@ -1,0 +1,1 @@
+复核 smoke 与主干 ParallelRangeDataSource.kt 的 SHA-256 均为 f8db9913e68083c7cafdc283467579a0c01e9498888814e3e1777b181b799f59。旧样本长 95737，服务端 end=min(size-1,requestedEnd,start+16383)，写对应 Content-Range 和 Content-Length。日志是请求和服务端声明范围，未抓取手机响应。

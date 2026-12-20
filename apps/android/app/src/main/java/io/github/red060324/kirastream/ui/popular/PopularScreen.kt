@@ -419,7 +419,7 @@ fun PopularScreen(
                         KiraAnimeGridCard(
                             posterId = anime.bgmId,
                             title = anime.displayTitle,
-                            subtitle = anime.airDate,
+                            airDate = anime.airDate,
                             coverUrl = anime.coverUrl,
                             rating = anime.rating,
                             onClick = { onAnimeClick(anime.bgmId) },
@@ -469,6 +469,7 @@ private fun PopularContinueWatchingStrip(
         )
         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             items(items, key = { it.bgmId }) { rec ->
+                val key = rememberPosterKey(rec.bgmId)
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
                     shape = RoundedCornerShape(14.dp),
@@ -476,7 +477,7 @@ private fun PopularContinueWatchingStrip(
                     modifier = Modifier
                         .width(216.dp)
                         .clip(RoundedCornerShape(14.dp))
-                        .clickable { posters.last = PosterSeed(rec.bgmId, rec.title, rec.coverUrl, 0.0, "popular:${rec.bgmId}"); onItemClick(rec) },
+                        .clickable { posters.last = PosterSeed(rec.bgmId, rec.title, rec.coverUrl, 0.0, key); onItemClick(rec) },
                 ) {
                     Column {
                         Row(
@@ -491,7 +492,7 @@ private fun PopularContinueWatchingStrip(
                                     .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                             ) {
                                 if (rec.coverUrl.isNotBlank()) {
-                                    Poster(rec.coverUrl, rec.title, "popular:${rec.bgmId}", Modifier.fillMaxSize())
+                                    Poster(rec.coverUrl, rec.title, key, Modifier.fillMaxSize())
                                 }
                             }
                             Spacer(modifier = Modifier.width(10.dp))

@@ -98,6 +98,7 @@ import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.data.rule.RecommendedKazumiRules
 import io.github.red060324.kirastream.data.rule.WebViewCookieJar
 import io.github.red060324.kirastream.data.rule.RuleSearchHit
+import io.github.red060324.kirastream.data.rule.searchAliases
 import io.github.red060324.kirastream.domain.model.CatalogFormatters
 import io.github.red060324.kirastream.ui.designsystem.KiraBackdropHeader
 import io.github.red060324.kirastream.ui.designsystem.KiraStateView
@@ -144,15 +145,27 @@ fun DetailScreen(
     var zoom by remember { mutableStateOf(false) }
     val posterUrl = seed?.url?.takeIf { it.isNotBlank() } ?: state.detail?.anime?.coverUrl.orEmpty()
     if (zoom) PosterZoom(posterUrl) { zoom = false }
+    // Keep the painter and shared node alive if the request completes mid-flight.
+    val detailPoster = remember(posterUrl, seed?.key) {
+        androidx.compose.runtime.movableContentOf { title: String ->
+            Box(
+                Modifier.width(116.dp).aspectRatio(0.72f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+            ) {
+                Poster(posterUrl, title, seed?.key.orEmpty(), Modifier.fillMaxSize().clickable { zoom = true })
+            }
+        }
+    }
     val detailData = state.detail
     val currentBgmId = detailData?.anime?.bgmId ?: 0L
     val currentFavoriteStatus = favorites.firstOrNull { it.bgmId == currentBgmId }?.status
     val savedWatchRecord = watchHistory.firstOrNull { it.bgmId == currentBgmId }
 
     // Per-rule precheck map (silent background concurrent search across all installed rules!)
-    val ruleStates = remember { mutableStateMapOf<String, RulePrecheckState>() }
+    val ruleStates = remember(currentBgmId) { mutableStateMapOf<String, RulePrecheckState>() }
     val ruleSearchTokens = remember(currentBgmId) { mutableMapOf<String, Int>() }
-    val expandedRules = remember { mutableStateMapOf<String, Boolean>() }
+    val expandedRules = remember(currentBgmId) { mutableStateMapOf<String, Boolean>() }
     var autoExpandedFirst by remember(currentBgmId) { mutableStateOf(false) }
 
     var showSourceSheet by remember { mutableStateOf(false) }
@@ -202,23 +215,6 @@ fun DetailScreen(
             keyword = cleanQuery,
             status = SourceSearchStatus.PENDING,
         )
-        val firstRes = ruleEngine.search(rule, cleanQuery)
-        if (ruleSearchTokens[rule.name] != sessionToken) return
-        val firstHits = firstRes.getOrNull().orEmpty()
-        if (firstHits.isNotEmpty()) {
-            ruleStates[rule.name] = RulePrecheckState(
-                rule = rule,
-                keyword = cleanQuery,
-                status = SourceSearchStatus.SUCCESS,
-                hits = firstHits,
-            )
-            if (!autoExpandedFirst) {
-                autoExpandedFirst = true
-                expandedRules[rule.name] = true
-            }
-            return
-        }
-
         val normalizedPrimary = cleanQuery.trimEnd('!', '！', '?', '？', '.', '。').trim()
         val fallbacks = if (allowFallbackAlias) {
             val distinct = candidateKeywords.filter { cand ->
@@ -232,63 +228,25 @@ fun DetailScreen(
             emptyList()
         }
 
-        if (fallbacks.isNotEmpty()) {
-            var lastRes = firstRes
-            var lastKeyword = cleanQuery
-            for (fallback in fallbacks) {
-                if (ruleSearchTokens[rule.name] != sessionToken) return
-                lastKeyword = fallback
-                val res = ruleEngine.search(rule, fallback)
-                if (ruleSearchTokens[rule.name] != sessionToken) return
-                lastRes = res
-                val hits = res.getOrNull().orEmpty()
-                if (hits.isNotEmpty()) {
-                    ruleStates[rule.name] = RulePrecheckState(
-                        rule = rule,
-                        keyword = fallback,
-                        status = SourceSearchStatus.SUCCESS,
-                        hits = hits,
-                    )
-                    if (!autoExpandedFirst) {
-                        autoExpandedFirst = true
-                        expandedRules[rule.name] = true
-                    }
-                    return
-                }
-            }
-            lastRes
-                .onSuccess {
-                    ruleStates[rule.name] = RulePrecheckState(
-                        rule = rule,
-                        keyword = cleanQuery,
-                        status = SourceSearchStatus.NO_RESULT,
-                    )
-                }
-                .onFailure { err ->
-                    ruleStates[rule.name] = RulePrecheckState(
-                        rule = rule,
-                        keyword = lastKeyword,
-                        status = SourceSearchStatus.ERROR,
-                        errorMsg = err.message,
-                    )
-                }
-        } else {
-            firstRes
-                .onSuccess {
-                    ruleStates[rule.name] = RulePrecheckState(
-                        rule = rule,
-                        keyword = cleanQuery,
-                        status = SourceSearchStatus.NO_RESULT,
-                    )
-                }
-                .onFailure { err ->
-                    ruleStates[rule.name] = RulePrecheckState(
-                        rule = rule,
-                        keyword = cleanQuery,
-                        status = SourceSearchStatus.ERROR,
-                        errorMsg = err.message,
-                    )
-                }
+        val result = searchAliases(
+            listOf(cleanQuery) + fallbacks,
+            isCurrent = { ruleSearchTokens[rule.name] == sessionToken },
+        ) { word -> ruleEngine.search(rule, word) } ?: return
+        val status = when {
+            result.hits.isNotEmpty() -> SourceSearchStatus.SUCCESS
+            result.failure != null -> SourceSearchStatus.ERROR
+            else -> SourceSearchStatus.NO_RESULT
+        }
+        ruleStates[rule.name] = RulePrecheckState(
+            rule = rule,
+            keyword = result.keyword,
+            status = status,
+            hits = result.hits,
+            errorMsg = result.failure?.message,
+        )
+        if (status == SourceSearchStatus.SUCCESS && !autoExpandedFirst) {
+            autoExpandedFirst = true
+            expandedRules[rule.name] = true
         }
     }
 
@@ -515,6 +473,8 @@ fun DetailScreen(
                 expandedRules[rule.name] = true
                 val harvestedHits = harvestedHtml?.let { ruleEngine.tryParseHarvestedSearch(rule, it) }
                 if (!harvestedHits.isNullOrEmpty()) {
+                    // An older automatic search cannot overwrite verified hits.
+                    ruleSearchTokens[rule.name] = (ruleSearchTokens[rule.name] ?: 0) + 1
                     ruleStates[rule.name] = RulePrecheckState(
                         rule = rule,
                         keyword = kw,
@@ -729,7 +689,7 @@ fun DetailScreen(
                                         SourceSearchStatus.PENDING -> "检索中…"
                                         SourceSearchStatus.SUCCESS -> "${st.hits.size} 个结果"
                                         SourceSearchStatus.NO_RESULT -> "无结果"
-                                        SourceSearchStatus.ERROR -> "需要验证/失败"
+                                        SourceSearchStatus.ERROR -> "搜索失败"
                                     }
                                     val statusColor = when (st.status) {
                                         SourceSearchStatus.SUCCESS -> MaterialTheme.colorScheme.primary
@@ -970,8 +930,7 @@ fun DetailScreen(
         when {
             detailData == null && seed != null -> {
                 Row(Modifier.fillMaxWidth().padding(innerPadding).padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    Poster(posterUrl, seed.title, seed.key, Modifier.width(116.dp).aspectRatio(.72f)
-                        .clip(RoundedCornerShape(12.dp)).clickable { zoom = true })
+                    detailPoster(seed.title)
                     Column(Modifier.padding(start = 16.dp)) {
                         Text(seed.title, style = MaterialTheme.typography.titleLarge)
                         if (seed.rating > 0) Text("★ ${seed.rating}")
@@ -1021,16 +980,7 @@ fun DetailScreen(
                                     bottom = 16.dp,
                                 ),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(116.dp)
-                                    .aspectRatio(0.72f)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                            ) {
-                                Poster(posterUrl, detailData.anime.displayTitle, seed?.key.orEmpty(),
-                                    Modifier.fillMaxSize().clickable { zoom = true })
-                            }
+                            detailPoster(detailData.anime.displayTitle)
                             Spacer(modifier = Modifier.width(16.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(

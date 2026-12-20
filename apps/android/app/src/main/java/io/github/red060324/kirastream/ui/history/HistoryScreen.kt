@@ -124,10 +124,11 @@ fun HistoryScreen(
                 contentPadding = PaddingValues(vertical = 8.dp),
             ) {
                 items(records, key = { it.bgmId }) { rec ->
+                    val key = rememberPosterKey(rec.bgmId)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { posters.last = PosterSeed(rec.bgmId, rec.title, rec.coverUrl, 0.0, "history:${rec.bgmId}"); onOpenAnime(rec.bgmId) }
+                            .clickable { posters.last = PosterSeed(rec.bgmId, rec.title, rec.coverUrl, 0.0, key); onOpenAnime(rec.bgmId) }
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -139,7 +140,7 @@ fun HistoryScreen(
                                 .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                         ) {
                             if (rec.coverUrl.isNotBlank()) {
-                                Poster(rec.coverUrl, rec.title, "history:${rec.bgmId}", Modifier.fillMaxSize())
+                                Poster(rec.coverUrl, rec.title, key, Modifier.fillMaxSize())
                             }
                         }
                         Spacer(modifier = Modifier.width(14.dp))
