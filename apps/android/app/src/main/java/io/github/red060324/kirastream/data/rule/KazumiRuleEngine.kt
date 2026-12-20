@@ -203,21 +203,21 @@ class KazumiRuleEngine(
         }
     }
 
-    suspend fun fetchRawTextWithFallback(urls: List<String>): Result<String> {
+    suspend fun fetchRawTextWithFallback(urls: List<String>, expectedHash: String? = null): Result<String> {
         val candidates = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (candidates.isEmpty()) return Result.failure(IllegalArgumentException("empty URL list"))
         var lastError: Throwable? = null
         for (url in candidates) {
-            val res = fetchRawText(url)
+            val res = fetchRawText(url, expectedHash)
             if (res.isSuccess && !res.getOrNull().isNullOrBlank()) {
                 return res
             }
             lastError = res.exceptionOrNull()
         }
-        return Result.failure(lastError ?: IllegalStateException("all mirror candidates failed"))
+        return Result.failure(lastError ?: java.io.IOException("all mirror candidates failed"))
     }
 
-    suspend fun fetchRawText(url: String): Result<String> =
+    suspend fun fetchRawText(url: String, expectedHash: String? = null): Result<String> =
         withContext(Dispatchers.IO) {
             val startMs = System.currentTimeMillis()
             val started = diagnostics.begin()
@@ -230,8 +230,10 @@ class KazumiRuleEngine(
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     code = resp.code
-                    if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) throw java.io.IOException("HTTP ${resp.code}")
+                    val bytes = requireNotNull(resp.body).bytes()
+                    require(expectedHash == null || bytes.sha256() == expectedHash) { "文件校验失败" }
+                    bytes.decodeToString(throwOnInvalidSequence = true).removePrefix("\uFEFF")
                 }
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err
