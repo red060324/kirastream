@@ -238,6 +238,11 @@ fun PlayerScreen(
     }
     var isFullscreen by remember { mutableStateOf(false) }
     var hasAppliedInitialResume by remember(payload) { mutableStateOf(false) }
+    // Also invalidate callbacks in the interval between a selection change and recomposition.
+    val episode = selectedEpisodeIndex
+    val roadIndex = selectedRoadIndex
+    val attempt = resolveNonce
+    fun stillSelected() = selectedEpisodeIndex == episode && selectedRoadIndex == roadIndex && resolveNonce == attempt
     var playbackSpeed by remember { mutableFloatStateOf(defaultPlaybackSpeed) }
     var danmakuInput by remember { mutableStateOf("") }
     var currentPositionMs by remember { mutableLongStateOf(0L) }
@@ -397,7 +402,7 @@ fun PlayerScreen(
     }
 
     // Kazumi-style in-player episode resolution: sniffing runs right here so episode/road switching is seamless
-    LaunchedEffect(rule?.name, selectedRoadIndex, selectedEpisodeIndex, resolveNonce) {
+    LaunchedEffect(payload, selectedRoadIndex, selectedEpisodeIndex, resolveNonce) {
         val operation = initialOperation ?: ruleEngine?.diagnostics?.begin()
         initialOperation = null
         playbackLog?.select(rule?.name.orEmpty(), operation)
@@ -420,6 +425,7 @@ fun PlayerScreen(
                 ruleEngine = ruleEngine,
                 operation = operation,
             )
+            if (!stillSelected()) return@LaunchedEffect
             isSniffing = false
             if (candidate is CandidateResult.Found) {
                 val sniffed = candidate.media
