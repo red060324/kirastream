@@ -529,6 +529,7 @@ func (h *WatchPartyHub) handleWebSocket(w http.ResponseWriter, r *http.Request) 
 	}
 
 	conn, err := h.upgrader.Upgrade(w, r, nil)
+	logUpgrade(w, err)
 	if err != nil {
 		return
 	}

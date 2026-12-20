@@ -222,6 +222,9 @@ func writeDomainError(w http.ResponseWriter, err error) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
+	if payloadErr, ok := payload.(ErrorResponse); ok {
+		logErrorCode(w, payloadErr.Code)
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)

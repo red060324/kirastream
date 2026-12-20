@@ -273,7 +273,7 @@ func main() {
 	rateLimiter := transport.NewIPRateLimiter(15, 30)
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           transport.WithCORS(rateLimiter.Middleware(mux)),
+		Handler:           transport.WithAccessLog(mux, transport.WithCORS(rateLimiter.Middleware(mux)), log.New(os.Stderr, "", 0)),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
