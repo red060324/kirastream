@@ -1,5 +1,7 @@
 package io.github.red060324.kirastream.ui.designsystem
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -423,42 +425,40 @@ fun KiraOtaUpdateDialog(
 ) {
     when (state) {
         is OtaUpdateState.UpdateAvailable -> {
-            AlertDialog(
-                onDismissRequest = onDismiss,
-                icon = { Icon(Icons.Rounded.SystemUpdate, contentDescription = null) },
-                title = { Text("发现新版本 v${state.latestVersion}") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (state.changelog.isNotBlank()) {
-                            Text(
-                                text = state.changelog,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
+            androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+                val compact = androidx.compose.ui.platform.LocalConfiguration.current.let {
+                    it.screenHeightDp / it.fontScale < 460
+                }
+                Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                    val scroll = rememberScrollState()
+                    val shell = if (compact) Modifier.verticalScroll(scroll) else Modifier
+                    Column(shell.fillMaxWidth().padding(22.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("发现新版本", style = MaterialTheme.typography.titleLarge)
+                        Text("v${state.currentVersion}  →  v${state.latestVersion}", color = MaterialTheme.colorScheme.primary)
+                        val body = if (compact) Modifier else Modifier.weight(1f, fill = false).verticalScroll(scroll)
+                        Column(body, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            val notes = releaseNotes(state.changelog)
+                            if (notes.isEmpty()) Text("暂无更新说明")
+                            notes.forEach { line ->
+                                Row {
+                                    if (notes.size > 1) Text("•  ", color = MaterialTheme.colorScheme.primary)
+                                    Text(line, style = MaterialTheme.typography.bodyMedium)
+                                }
+                            }
+                            Text("通过浏览器下载，按系统提示安装", style = MaterialTheme.typography.bodySmall)
                         }
-                        Text(
-                            text = "当前版本 v${state.currentVersion}。点击下方按钮将调用系统浏览器通过加速镜像下载安装包，下载后点击即可直接覆盖升级（免授未知应用权限，本地观看记录与规则配置完整保留）。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                },
-                confirmButton = {
-                    Button(onClick = { onDownloadInBrowser(state.apkDownloadUrl) }) {
-                        Text("浏览器加速下载")
-                    }
-                },
-                dismissButton = {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(onClick = { onOpenReleasePage(state.releasePageUrl) }) {
-                            Text("发布页")
+                        Button(onClick = { onDownloadInBrowser(state.apkDownloadUrl) }, modifier = Modifier.fillMaxWidth()) {
+                            Text("在浏览器中下载")
                         }
-                        TextButton(onClick = onDismiss) {
-                            Text("稍后")
+                        Row {
+                            TextButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("稍后") }
+                            TextButton(onClick = { onOpenReleasePage(state.releasePageUrl) }, modifier = Modifier.weight(1f)) {
+                                Text("查看发布页")
+                            }
                         }
                     }
-                },
-            )
+                }
+            }
         }
         is OtaUpdateState.UpToDate -> {
             AlertDialog(
@@ -570,3 +570,7 @@ fun KiraScrollToTopFab(
         }
     }
 }
+
+internal fun releaseNotes(raw: String): List<String> = raw
+    .replace("。；", "。\n").replace("；", "；\n")
+    .lineSequence().map { it.trim() }.filter { it.trim('；').isNotBlank() }.toList()
