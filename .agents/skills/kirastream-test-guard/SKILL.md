@@ -37,3 +37,7 @@ Never create a public release as a test. Distinguish local simulation from live 
 - 从 `make spec-diff CHANGE=<id>` 逐项对照旧行为及新场景。分别报告覆盖范围、结果正确性、实现与方案的一致性。针对一个可能错误放行的实现补失败样本，再改代码。
 - 每个必测子编号各写一行环境、输入、实际值和可复查位置。区分旧版复现、静态检查、模拟器、真机与线上。命令成功、无测试、任务勾满和 CI 绿都不能替代用户行为。例中 V-1.a 截图无法证明 V-1.c 底部点击可用。
 - 缺一项、只有过期证据、仍有 OPEN 或审阅缺口就写 BLOCKED。Full 使用 [报告模板](../../../docs/reference/templates/report.md)，五项分别复核。Lite 可把结果追加到 test-plan.md。重新核对摘要，禁止只换 Digest 沿用旧结果。仅本地验收齐备才标 IMPLEMENTED，再运行 `make spec-check` 与归档预览。按主干、CI 和发布授权分别收尾。
+
+## 5. 调研与复核版本
+
+对照 [调研](../kirastream-research/SKILL.md) 的 R 编号与原始输入，重放能推翻结论的对照，核实报告中的结果独立于预期。按 [Q 标准](../kirastream-spec-review/references/test-review.md) 给出会错误放行的实现。Full 与复杂 Lite 在验收、归档前运行 `make spec-review-check CHANGE=<id>`。对照正式批准记录、实际 diff、未结 Blocker/Major 与限界。调研附件变更重新核实两轮。不得把归档后修改的报告当成先前已经取得的证据。

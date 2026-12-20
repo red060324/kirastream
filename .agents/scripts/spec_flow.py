@@ -1,12 +1,13 @@
 """Offline checks and behavior diff. No shell interpretation of repository data."""
 import spec_archive as archive
+import spec_review as review
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 
-from spec_format import AC, CHANGE, RULE, Change, content, metadata, rows, safe, visible
+from spec_format import research_digest, AC, CHANGE, RULE, Change, content, metadata, rows, safe, visible
 
 CHANGES = Path("specs/changes")
 ARCHIVE = Path("specs/archive")
@@ -129,6 +130,8 @@ def preview(item, display):
 
 def show(item):
     print(f"{item.folder} {item.status} Base {item.meta.get('base','?')}")
+    if item.research:
+        print("Research-Digest:", item.research)
     print("Digest:",item.digest)
     for level,issues in (("WARN",item.warnings),("ERROR",item.errors)):
         for msg in issues:
@@ -138,7 +141,7 @@ def show(item):
 
 
 def run(action, name, apply, expect, locked=False):
-    if action not in ("check","diff","archive") or (name and not CHANGE.fullmatch(name)):
+    if action not in ("check","diff","archive","research","review") or (name and not CHANGE.fullmatch(name)):
         raise ValueError("命令或 CHANGE 无效，使用小写字母、数字和连字符")
     if git("rev-parse","--show-prefix"):
         raise ValueError("请在仓库根目录运行")
@@ -183,8 +186,32 @@ def run(action, name, apply, expect, locked=False):
             print(name,status,"旧格式，仅核对头部和附件。",*issues)
             return int(fields.get("branch")!=branch or any("批准" not in s for s in issues))
         raise ValueError(f"找不到 {folder}，核对 CHANGE")
+    stage = os.getenv("STAGE", "spec")
+    if action == "review" and stage not in ("research", "spec"):
+        raise ValueError("STAGE 使用 research 或 spec")
+    if action == "research" or (action == "review" and stage == "research"):
+        errors = []
+        fields = review.research(folder, branch, errors)
+        print(name, "RESEARCH")
+        print("Research-Digest:", research_digest(folder))
+        if action == "review":
+            review.reviews(folder, fields, errors)
+            if not review.needs_first(fields):
+                print("普通风险可选提前独立复核，正式评审仍需单独检查")
+        for err in errors:
+            print("ERROR", name, err)
+        if not errors:
+            print("引用结构已核对，证据含义和独立性需另行核实")
+        return int(bool(errors))
     item = Change(folder,branch)
-    changes = preview(item,action!="check")
+    if item.full or item.elevated:
+        fields = review.research(folder, branch, item.errors, item.meta) if item.full else {}
+        target = item.warnings if item.status == "DRAFT" and action != "review" else item.errors
+        review.reviews(folder, fields, target, item.digest)
+        if item.status in ("APPROVED", "IMPLEMENTED"):
+            if metadata(folder/"review.md").get("approval-digest") != item.digest:
+                item.issue("review.md", 1, "核对用户批准范围与 Approval-Digest，变化后须重新确认")
+    changes = preview(item,action in ("diff","archive"))
     if action=="archive":
         if not item.done or not changes:
             item.issue("spec.md",1,"归档前必须完成 IMPLEMENTED 验收")

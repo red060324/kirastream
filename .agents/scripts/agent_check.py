@@ -7,7 +7,8 @@ import sys
 import time
 
 
-from spec_format import Change, metadata, safe
+from spec_format import CHANGE, Change, metadata, safe
+from spec_review import needs_first
 
 
 def evaluate(folder, fields):
@@ -77,9 +78,44 @@ def inspect(cwd):
         path = safe(cwd / folder)
         if path.is_symlink() or not path.is_dir():
             continue
+        modern = folder.parent == Path("specs/changes")
+        if modern and not CHANGE.fullmatch(folder.name):
+            lines.append("非法变更目录名，请按指南核对。")
+            needs_review = True
+            continue
+        if modern and not (path/"spec.md").exists() and safe(path/"research.md").is_file():
+            research = metadata(path/"research.md")
+            active += 1
+            needs_review = True
+            state = "分支不符，" if research.get("branch") != branch else ""
+            lines.append(f"{folder} RESEARCH {state}先核对证据 make research-check CHANGE={folder.name}")
+            if needs_first(research):
+                lines.append(f"独立调研复核后运行 make spec-review-check CHANGE={folder.name} STAGE=research")
+            continue
         fields = metadata(path / "spec.md")
         status, issues, historical = evaluate(path, fields)
-        if folder.parent == Path("specs/changes") and status != "SUPERSEDED":
+        if modern and status != "SUPERSEDED" and (
+                fields.get("tier") == "Full" or fields.get("risk") == "elevated"):
+            # Keep Git blob lookups and unbounded attachment hashing out of PreInvocation.
+            if fields.get("tier") == "Full":
+                info = metadata(path/"research.md")
+                if not info:
+                    issues.insert(0, "RESEARCH 缺 research.md，先调查与复现")
+                else:
+                    issues.append(f"make research-check CHANGE={folder.name}")
+                    if needs_first(info):
+                        issues.append("先独立调研复核")
+            review = metadata(path/"review.md")
+            if review.get("review") != "INDEPENDENT" or not review.get("digest"):
+                issues.append("REVIEW 缺独立方案评审，仅可讨论")
+            if status in ("APPROVED", "IMPLEMENTED"):
+                if not review.get("approval-digest") or review.get("approval-digest") != review.get("digest"):
+                    issues.append("核对用户批准版本，未确认前暂停实施")
+                else:
+                    issues.append("对照原会话核实范围和授权")
+            issues.append(f"核对证据与当前版本 make spec-review-check CHANGE={folder.name}")
+            historical = False
+        elif modern and status != "SUPERSEDED":
             item = Change(path, branch)
             problems = item.errors + item.warnings
             issues.extend(problems[:3])
@@ -104,7 +140,7 @@ def inspect(cwd):
     if not active and branch and branch != "main":
         lines.append("交付前核对 PR 的 release 标签和版本预览；发布后运行 make release-check 和 make branch-check。")
     if not active:
-        lines.append("只读咨询不改文件或发起审批。当前行为见 specs/capabilities，增量见 specs/changes。需求明确后按 kirastream-spec-flow 分档，主动起草 Lite / Full 并等待批准。")
+        lines.append("只读咨询不改文件或发起审批。当前行为见 specs/capabilities，增量见 specs/changes。需求明确后按 kirastream-spec-flow 分档，先调查再起草 Lite / Full 并等待批准。")
     elif active > 1:
         lines.append("多份候选，逐项核对任务和授权。")
     if active:

@@ -4,6 +4,7 @@
 
 |域|当前入口|验证起点|
 |---|---|---|
+|开发流程|[调查、独立评审和交稿](workflow/spec.md)|[实际归档](../archive/20261219-research-review/spec.md) · test_research.py|
 |播放|[分段与跳转](playback/spec.md)|ParallelRangeDataSourceTest|
 |解析|[搜索与选集](resolution/spec.md)|DetailScreen、KazumiRuleEngine|
 |导航|[封面与设置](navigation/spec.md)|KiraDesignSystem、KiraNavGraph|

@@ -15,13 +15,13 @@
 
 ## 2. 研发工作流（SDD 三档分流）
 
-以 [kirastream-spec-flow](.agents/skills/kirastream-spec-flow/SKILL.md) 为统一流程入口。接手时阅读 [架构](ARCHITECTURE.md)，在仓库根目录运行 `make agent-check`，核对当前任务和授权。仅调研、咨询无需新建分支或 Spec。需求明确后先从最新 main 建独立分支，再主动起草对应材料供用户评审。客户端支持 `.agents/hooks.json` 时可自动提醒，无法执行时按 Skill 人工核对。
+以 [kirastream-spec-flow](.agents/skills/kirastream-spec-flow/SKILL.md) 为统一流程入口。接手时阅读 [架构](ARCHITECTURE.md)，在仓库根目录运行 `make agent-check`，核对当前任务和授权。仅调研、咨询无需新建分支或 Spec。实施型任务从最新 main 建独立分支，按[调查 Skill](.agents/skills/kirastream-research/SKILL.md)核实问题后再写提案。客户端支持 `.agents/hooks.json` 时可自动提醒，无法执行时按 Skill 人工核对。
 
 - **Fast Path**：纯样式微调、文案修正、无公共契约与行为变更的局部修复 -> 明确范围后直接修改并跑最小验证。
-- **Lite Spec**：单端内部功能迭代 -> 先产出 `specs/changes/<id>/{spec,tasks,test-plan}.md`，经用户批准后再写生产代码。
-- **Full Spec**：跨三端特性、新增表/Redis Key、变更 OpenAPI/WS/IPC 契约或渲染管线 -> 必须额外产出独立审阅 `review.md` 和 `plan.md`（含资源生命周期与契约对齐审查），完工时产出含 5 项门禁证据表的 `report.md`。
+- **Lite Spec**：单端内部功能迭代 -> 先产出 `specs/changes/<id>/{spec,tasks,test-plan}.md`，复杂 Lite 另加 `Risk: elevated` 和独立 review.md，经用户批准后再写生产代码。
+- **Full Spec**：跨三端特性、新增表/Redis Key、变更 OpenAPI/WS/IPC 契约或渲染管线 -> 先写 `research.md` 并运行 `make research-check CHANGE=<id>`，另有独立审阅 `review.md` 和 `plan.md`（含资源生命周期与契约对齐审查），完工时产出含 5 项门禁证据表的 `report.md`。
 
-先查[当前能力](specs/capabilities/README.md)，按可独立验收和回退的范围拆分。按[格式与命令](docs/guidance/spec-driven-development.md)运行 `make spec-check` 和 `make spec-diff CHANGE=<id>`，用反例查漏。Lite 自审，Full 独立复核。只读请求不写入。草稿用普通消息附链接交稿并结束本轮，禁止弹窗、默认同意或边等边实现。验收后预览并核对指纹，归档与能力更新一同提 PR。旧单层目录保持原位。
+先查[当前能力](specs/capabilities/README.md)，按可独立验收和回退的范围拆分。按[格式与命令](docs/guidance/spec-driven-development.md)运行 `make spec-check` 和 `make spec-diff CHANGE=<id>`，用反例查漏。普通 Lite 自审。Full 和复杂 Lite 按[独立评审 Skill](.agents/skills/kirastream-spec-review/SKILL.md)分派无对话上下文的独立读者，按风险并行复核同一版。高风险、性能及架构方案确定前先单独复核调研。正式交稿前运行 `make spec-review-check CHANGE=<id>`。只读请求不写入。草稿用普通消息附链接交稿并结束本轮，禁止弹窗、默认同意或边等边实现。验收后预览并核对指纹，归档与能力更新一同提 PR。旧单层目录保持原位。
 
 > **铁律**：当实现过程中发现需求范围、表结构或跨端接口需调整时，**必须先更新活跃 Spec，确认新增范围后再修改生产代码**。严禁在生产路径遗留 `test-only`、硬编码 Mock 或 `//nolint` / `@ts-ignore`。
 

@@ -271,11 +271,11 @@ Base: {self.git("rev-parse", "HEAD").strip()}
         self.tests.write_text(self.tests.read_text()+"""|V-2|S-4|交互|入口|完成|必测|
 |V-3|S-5|交互|旧入口|提示|必测|
 """)
-        (self.folder/"plan.md").write_text("保留旧入口提示以便回退")
-        review=self.folder/"review.md"
-        review.write_text("Review: SELF\n")
-        d=re.search(r"Digest: (\w+)",self.cli("diff"))[1]
-        review.write_text(f"Review: INDEPENDENT\nDigest: {d}\n反例为直接关闭旧入口，处理见 S-5，残余风险为旧引用。\n")
+        from test_research import seed, record
+        seed(self)
+        d = record(self)
+        review = self.folder/"review.md"
+        review.write_text(f"Approval-Digest: {d}\n" + review.read_text())
         self.spec.write_text(self.spec.read_text().replace("DRAFT","IMPLEMENTED"))
         self.tasks.write_text(self.tasks.read_text().replace("[ ]","[x]"))
         self.assertIn("report.md",self.cli(code=1))
@@ -287,6 +287,13 @@ Base: {self.git("rev-parse", "HEAD").strip()}
         out=self.cli("archive")
         self.assertIn("REMOVED",out)
         fp=out.split("EXPECT=")[-1].strip()
+        valid = review.read_text()
+        review.write_text(valid.split("\n", 1)[1])
+        before = self.snapshot()
+        for args in ({}, {"APPLY": "1", "EXPECT": fp}):
+            self.assertIn("Approval-Digest", self.cli("archive",code=1,**args))
+            self.assertEqual(before, self.snapshot())
+        review.write_text(valid)
         report.write_text(report.read_text().replace("执行|PASS","执行|BLOCKED"))
         self.assertIn("验证执行",self.cli("archive",code=1,APPLY="1",EXPECT=fp))
         report.write_text(report.read_text().replace("BLOCKED","PASS"))

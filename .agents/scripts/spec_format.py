@@ -1,5 +1,6 @@
 """Format 2. Only declared tables and task lines carry machine-readable data."""
 import hashlib
+import json
 import re
 
 CHANGE = re.compile(r"[a-z0-9][a-z0-9-]{0,95}")
@@ -56,7 +57,7 @@ def metadata(path):
         key, sep, value = line.partition(":")
         if sep:
             key = key.strip(" -*").lower()
-            if key in fields and key in ("status","tier","spec id","format","base","branch","digest","review"):
+            if key in fields and key in ("status","tier","spec id","format","base","branch","digest","review","risk","kind","approval-digest"):
                 raise ValueError(f"{path}:{n} 重复字段 {key}")
             fields[key] = value.strip().strip("`")
     return fields
@@ -94,15 +95,39 @@ def rows(lines, header, error):
             yield n, values
 
 
-def digest(folder):
+def research_digest(folder):
+    files = [safe(folder / "research.md")]
+    evidence = safe(folder / "evidence")
+    if evidence.exists() and not evidence.is_dir():
+        raise ValueError("evidence 应为目录")
+    for path in evidence.rglob("*"):
+        if safe(path).is_dir():
+            continue
+        if not path.is_file():
+            raise ValueError(f"仅接受普通附件 {path}")
+        files.append(path)
+    hashes = {}
+    for path in files:
+        if path.is_file():
+            h = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(65536), b""):
+                    h.update(chunk)
+            hashes[str(path.relative_to(folder))] = h.hexdigest()
+    return hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+
+
+def digest(folder, investigation=None):
     h = hashlib.sha256()
+    if investigation:
+        h.update(investigation.encode())
     for name in ("spec.md","plan.md","tasks.md","test-plan.md"):
         text = content(folder / name)
         if name == "spec.md":
             text = re.sub(r"(?im)^([- *]*status[* ]*:).*", r"\1", text)
         if name == "tasks.md":
             text = re.sub(r"(?m)^- \[[xX]\]", "- [ ]", text)
-        if name == "test-plan.md":
+        if name == "test-plan.md" and not investigation:
             text = text.split("\n## 实测结果\n")[0]
         h.update((name + "\0" + text.rstrip() + "\0").encode())
     return h.hexdigest()
@@ -117,7 +142,9 @@ class Change:
         self.done = self.status == "IMPLEMENTED"
         self.errors, self.warnings, self.files = [], [], {}
         self.rules, self.scenes, self.tests = {}, {}, {}
-        self.digest = digest(folder)
+        self.elevated = not self.full and self.meta.get("risk") == "elevated"
+        self.research = research_digest(folder) if self.full else None
+        self.digest = digest(folder, self.research)
         self.read(branch)
 
     def issue(self, file, n, message, warn=False):
@@ -149,7 +176,9 @@ class Change:
                 self.issue(spec,1,f"核对 {key} 与当前分支 {branch}、目录和模板")
         names = [spec,tasks,tests]
         if self.full:
-            names.extend(["plan.md","review.md"])
+            names.append("plan.md")
+        if self.full or self.elevated:
+            names.append("review.md")
         report = "report.md" if self.full or (self.folder/"report.md").exists() else tests
         if self.done and report != tests:
             names.append(report)
@@ -160,17 +189,12 @@ class Change:
             for n, line in lines:
                 if PLACEHOLDER.search(line):
                     self.issue(name,n,"用具体内容替换占位符")
-                if re.search(r"\bOPEN(?:-\d+)?\b",line):
+                if re.search(r"\bOPEN-\d+\b",line) or re.match(r"^[-* ]*OPEN\b", line):
                     self.issue(name,n,f"解决待决项后再批准 {line[:72]}",draft)
-        if self.full:
-            review = metadata(self.folder/"review.md")
-            if review.get("review") != "INDEPENDENT" or review.get("digest") != self.digest:
-                self.issue("review.md",1,"需 INDEPENDENT 独立复核并更新 Digest，仅供讨论",draft)
-            for item in ("反例","处理","残余风险"):
-                if not any(item in s for _,s in self.files["review.md"]):
-                    self.issue("review.md",1,"补充"+item,draft)
-        elif not any("反例" in s for _,s in self.files[spec]):
+        if not self.full and not any("反例" in s and not s.startswith("#") for _,s in self.files[spec]):
             self.issue(spec,1,"补充 Lite 自审反例")
+        if not self.full and self.meta.get("risk", "normal") not in ("normal", "elevated"):
+            self.issue(spec,1,"高风险改用 Full，复杂 Lite 写 Risk: elevated")
         acs = {}
         for n, ac, op, key, text in self.table(spec, AC, r"AC-[1-9]\d*"):
             if not RULE.fullmatch(key) or key in self.rules or op not in ("ADDED","MODIFIED","REMOVED"):
@@ -208,6 +232,11 @@ class Change:
         for ac in acs:
             if ac not in assigned or not any(s[0]==ac for s in self.scenes.values()):
                 self.issue(spec,self.rules[acs[ac]][3],f"{ac} 需场景及 PRE_MERGE 任务，核对 tasks.md")
+        if not self.full:
+            appendix = content(self.folder/tests).partition("\n## 实测结果\n")[2]
+            if any(re.match(r"^\|\s*(?:测试 ID\s*\|\s*场景 ID|V-\d+(?:\.\w+)?\s*\|\s*S-\d+\s*\|)", row)
+                   for _,row in visible(appendix)):
+                self.issue(tests,1,"实测附录不得追加测试设计，移入正文重审")
         for n,vid,sid,method,_,_,level in self.table(tests,TEST,r"V-[1-9]\d*(?:\.[a-z]+)?"):
             if sid not in self.scenes or level not in ("必测","可选"):
                 self.issue(tests,n,f"{vid} 核对 {sid} 与级别")
