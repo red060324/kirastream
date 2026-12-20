@@ -356,7 +356,7 @@ fun CalendarScreen(
                                     KiraAnimeGridCard(
                             posterId = anime.bgmId,
                                         title = anime.displayTitle,
-                                        subtitle = anime.airDate,
+                                        airDate = anime.airDate,
                                         coverUrl = anime.coverUrl,
                                         rating = anime.rating,
                                         onClick = { onAnimeClick(anime.bgmId) },

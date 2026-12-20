@@ -108,6 +108,7 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
@@ -237,7 +238,10 @@ fun PlayerScreen(
         if (dm.danmakuSourceKirastream) add("kirastream")
     }
     var isFullscreen by remember { mutableStateOf(false) }
-    var hasAppliedInitialResume by remember(payload) { mutableStateOf(false) }
+    val progress = remember(payload) {
+        val eligible = selectedEpisodeIndex == payload.initialEpisodeIndex && payload.watchRoomCode.isNullOrBlank()
+        PlaybackProgress(activeEpisodeId, if (eligible) payload.initialPositionMs else 0L)
+    }
     // Also invalidate callbacks in the interval between a selection change and recomposition.
     val episode = selectedEpisodeIndex
     val roadIndex = selectedRoadIndex
@@ -311,6 +315,8 @@ fun PlayerScreen(
     var activeStreamHeaders by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var activeStreamUseHls by remember { mutableStateOf(false) }
 
+    fun currentMedia() = stillSelected() && progress.isCurrent(exoPlayer.currentMediaItem?.localConfiguration?.tag)
+
     fun loadStreamWithMode(
         url: String,
         referer: String,
@@ -368,7 +374,8 @@ fun PlayerScreen(
         activeStreamUseHls = useHls
         hlsPrefetcher.stop()
 
-        val itemBuilder = MediaItem.Builder().setUri(url)
+        val tag = Any()
+        val itemBuilder = MediaItem.Builder().setUri(url).setTag(tag)
         if (useHls) {
             itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
@@ -384,7 +391,9 @@ fun PlayerScreen(
                 .setLoadErrorHandlingPolicy(errorPolicy)
                 .createMediaSource(mediaItem)
         }
+        val opening = progress.open(activeEpisodeId, tag)
         exoPlayer.stop()
+        exoPlayer.observeFrames(opening)
         exoPlayer.setMediaSource(mediaSource)
         exoPlayer.setPlaybackSpeed(playbackSpeed)
         exoPlayer.prepare()
@@ -393,6 +402,7 @@ fun PlayerScreen(
 
     // Kazumi-style in-player episode resolution: sniffing runs right here so episode/road switching is seamless
     LaunchedEffect(payload, selectedRoadIndex, selectedEpisodeIndex, resolveNonce) {
+        progress.invalidate(activeEpisodeId)
         autoFallbackStep = 0
         isAutoRetrying = false
         val ep = activeEpisodeObj
@@ -565,7 +575,19 @@ fun PlayerScreen(
     }
 
     // Monitor ExoPlayer buffering, errors (with automatic Referer/HLS fallback), and Watch Party sync
-    DisposableEffect(exoPlayer, connectedRoomCode, resolvedStreamUrl, activeEpisodeId) {
+    DisposableEffect(exoPlayer, progress, connectedRoomCode, resolvedStreamUrl, activeEpisodeId, episode, roadIndex, attempt) {
+        fun confirmProgress() {
+            if (progress.confirm(exoPlayer.currentPosition, exoPlayer.playbackState == Player.STATE_READY)) {
+                gestureHudText = "已为你续播至上次进度"
+            }
+        }
+        val frames = object : AnalyticsListener {
+            override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
+                if (!currentMedia()) return
+                progress.onRenderedFrame(eventTime.mediaTag(), renderTimeMs, eventTime.eventPlaybackPositionMs)
+                confirmProgress()
+            }
+        }
         val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() {
                 if (resolvedStreamUrl.isBlank() || isSniffing) return
@@ -581,6 +603,7 @@ fun PlayerScreen(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (!currentMedia()) return
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     PlaybackTrace.finish("就绪")
@@ -600,16 +623,17 @@ fun PlayerScreen(
                             initialPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
                         )
                     }
-                    if (!hasAppliedInitialResume &&
-                        payload.initialPositionMs > 3_000L &&
-                        selectedEpisodeIndex == payload.initialEpisodeIndex &&
-                        payload.watchRoomCode.isNullOrBlank()
-                    ) {
-                        hasAppliedInitialResume = true
-                        exoPlayer.seekTo(payload.initialPositionMs)
-                        gestureHudText = "已为你续播至上次进度"
-                    }
+                    val target = progress.requestResume()
+                    if (target != null) exoPlayer.seekTo(target) else confirmProgress()
                 } else if (playbackState == Player.STATE_ENDED) {
+                    val resumeError = progress.onPlaybackEnded()
+                    if (resumeError != null) {
+                        isAutoRetrying = false
+                        playerErrorMsg = resumeError
+                        hlsPrefetcher.stop()
+                        PlaybackTrace.finish("续播失败")
+                        return
+                    }
                     val road = roads.getOrNull(selectedRoadIndex)
                     if (autoPlayNext && road != null && selectedEpisodeIndex + 1 < road.episodes.size) {
                         selectedEpisodeIndex += 1
@@ -619,6 +643,9 @@ fun PlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (!currentMedia()) return
+                val rangeError = progress.rangeError()
+                progress.invalidate()
                 isBuffering = false
                 PlaybackTrace.finish(error.errorCodeName)
                 val cause = error.cause
@@ -668,7 +695,7 @@ fun PlayerScreen(
                 isAutoRetrying = false
                 playerErrorMsg = when {
                     rangeFailure != null && (httpCode == 200 || httpCode == 206 || httpCode == 416) ->
-                        "当前线路无法准确跳到该位置，请切换线路或从头播放"
+                        rangeError
                     httpCode == 403 || httpCode == 401 ->
                         "视频源防盗链受限 (HTTP $httpCode)，请尝试切换下方其他线路或返回换源"
                     httpCode >= 500 ->
@@ -703,7 +730,9 @@ fun PlayerScreen(
                 newPosition: Player.PositionInfo,
                 reason: Int,
             ) {
-                if (reason != Player.DISCONTINUITY_REASON_SEEK) return
+                if (reason != Player.DISCONTINUITY_REASON_SEEK || !currentMedia()) return
+                if (!progress.isCurrent(newPosition.mediaItem?.localConfiguration?.tag)) return
+                exoPlayer.observeFrames(progress.onSeek(oldPosition.positionMs, newPosition.positionMs))
                 if (activeStreamUseHls) {
                     hlsPrefetcher.onSeek(newPosition.positionMs)
                 }
@@ -717,8 +746,12 @@ fun PlayerScreen(
                 watchPartyClient.sendSync(action = "seek", positionMs = targetMs)
             }
         }
+        exoPlayer.addAnalyticsListener(frames)
         exoPlayer.addListener(listener)
-        onDispose { exoPlayer.removeListener(listener) }
+        onDispose {
+            exoPlayer.removeAnalyticsListener(frames)
+            exoPlayer.removeListener(listener)
+        }
     }
 
     // Auto-scroll room chat when new message arrives
@@ -766,9 +799,13 @@ fun PlayerScreen(
         }
     }
 
+    fun positionForSave(): Long? {
+        if (!stillSelected() || isSniffing || playerErrorMsg != null) return null
+        return progress.positionForSave(exoPlayer.currentMediaItem?.localConfiguration?.tag, exoPlayer.currentPosition)
+    }
+
     fun persistLocalWatchSnapshot() {
-        if (isSniffing || playerErrorMsg != null) return
-        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val pos = positionForSave() ?: return
         val dur = exoPlayer.duration.coerceAtLeast(0L)
         if (pos > 1_000L || payload.bgmId > 0L) {
             libraryStore?.recordWatchProgress(
@@ -787,16 +824,16 @@ fun PlayerScreen(
     }
 
     // Periodic 5-second local persistence + 10-second cloud progress sync
-    LaunchedEffect(exoPlayer, activeEpisodeId, profileId) {
+    LaunchedEffect(exoPlayer, progress, activeEpisodeId, profileId, episode, roadIndex, attempt) {
         var tick = 0
         while (true) {
             delay(5_000L)
             tick++
             persistLocalWatchSnapshot()
             if (tick % 2 == 0) {
-                val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                val pos = positionForSave() ?: continue
                 val dur = exoPlayer.duration.coerceAtLeast(0L)
-                if (pos > 0L && !isSniffing && playerErrorMsg == null) {
+                if (pos > 0L) {
                     val updated = syncRepository.saveProgress(
                         episodeId = activeEpisodeId,
                         positionMs = pos,

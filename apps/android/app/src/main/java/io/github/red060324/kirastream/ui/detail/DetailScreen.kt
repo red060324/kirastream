@@ -145,6 +145,18 @@ fun DetailScreen(
     var zoom by remember { mutableStateOf(false) }
     val posterUrl = seed?.url?.takeIf { it.isNotBlank() } ?: state.detail?.anime?.coverUrl.orEmpty()
     if (zoom) PosterZoom(posterUrl) { zoom = false }
+    // Keep the painter and shared node alive if the request completes mid-flight.
+    val detailPoster = remember(posterUrl, seed?.key) {
+        androidx.compose.runtime.movableContentOf { title: String ->
+            Box(
+                Modifier.width(116.dp).aspectRatio(0.72f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+            ) {
+                Poster(posterUrl, title, seed?.key.orEmpty(), Modifier.fillMaxSize().clickable { zoom = true })
+            }
+        }
+    }
     val detailData = state.detail
     val currentBgmId = detailData?.anime?.bgmId ?: 0L
     val currentFavoriteStatus = favorites.firstOrNull { it.bgmId == currentBgmId }?.status
@@ -934,8 +946,7 @@ fun DetailScreen(
         when {
             detailData == null && seed != null -> {
                 Row(Modifier.fillMaxWidth().padding(innerPadding).padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    Poster(posterUrl, seed.title, seed.key, Modifier.width(116.dp).aspectRatio(.72f)
-                        .clip(RoundedCornerShape(12.dp)).clickable { zoom = true })
+                    detailPoster(seed.title)
                     Column(Modifier.padding(start = 16.dp)) {
                         Text(seed.title, style = MaterialTheme.typography.titleLarge)
                         if (seed.rating > 0) Text("★ ${seed.rating}")
@@ -985,16 +996,7 @@ fun DetailScreen(
                                     bottom = 16.dp,
                                 ),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(116.dp)
-                                    .aspectRatio(0.72f)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                            ) {
-                                Poster(posterUrl, detailData.anime.displayTitle, seed?.key.orEmpty(),
-                                    Modifier.fillMaxSize().clickable { zoom = true })
-                            }
+                            detailPoster(detailData.anime.displayTitle)
                             Spacer(modifier = Modifier.width(16.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
