@@ -463,6 +463,7 @@ object WebViewStreamSniffer {
         adBlockerEnabled: Boolean = true,
         timeoutMs: Long = 15_000L,
         ruleEngine: KazumiRuleEngine? = null,
+        operation: DiagnosticOperation? = null,
     ): SniffedMediaStream? {
         val startMs = System.currentTimeMillis()
         val ruleReferer = rule.referer.trim()
@@ -473,15 +474,9 @@ object WebViewStreamSniffer {
         // 0ms Fast-Path #1: Direct .m3u8 / .mp4 media URL
         if (KazumiHtmlExtractor.isDirectMediaStreamUrl(episodePageUrl)) {
             val isHls = episodePageUrl.contains("m3u8", ignoreCase = true)
-            ruleEngine?.recordDiagnostic(
-                stage = "嗅探(直连)",
-                ruleName = rule.name,
-                method = "DIRECT",
-                url = episodePageUrl,
-                statusCode = 200,
-                durationMs = 0L,
-                outcome = "直连媒体流 (${if (isHls) "HLS" else "MP4"})",
-                rawBody = episodePageUrl,
+            ruleEngine?.diagnostics?.record(
+                rule.name, DiagnosticEvent.Candidate, operation,
+                durationMs = System.currentTimeMillis() - startMs,
             )
             return SniffedMediaStream(
                 streamUrl = episodePageUrl,
@@ -494,15 +489,9 @@ object WebViewStreamSniffer {
         // 0ms Fast-Path #2: Wrapper URL with direct media URL in query parameter (e.g. giriGiriLove atom.php?url=...m3u8)
         decodeVideoSource(episodePageUrl)?.let { decodedStream ->
             val isHls = decodedStream.contains("m3u8", ignoreCase = true)
-            ruleEngine?.recordDiagnostic(
-                stage = "嗅探(参数秒解)",
-                ruleName = rule.name,
-                method = "DECODE",
-                url = episodePageUrl,
-                statusCode = 200,
+            ruleEngine?.diagnostics?.record(
+                rule.name, DiagnosticEvent.Candidate, operation,
                 durationMs = System.currentTimeMillis() - startMs,
-                outcome = "0ms 参数秒解 (${if (isHls) "HLS" else "MP4"})",
-                rawBody = decodedStream,
             )
             return SniffedMediaStream(
                 streamUrl = decodedStream,
@@ -513,6 +502,7 @@ object WebViewStreamSniffer {
         }
 
         if (!rule.useWebview) {
+            ruleEngine?.diagnostics?.record(rule.name, DiagnosticEvent.NoCandidate, operation)
             return null
         }
 
@@ -544,19 +534,11 @@ object WebViewStreamSniffer {
                     val found = withTimeoutOrNull(timeoutMs) {
                         session.deferred.await()
                     }
-                    ruleEngine?.recordDiagnostic(
-                        stage = "嗅探(Kazumi模式)",
-                        ruleName = rule.name,
-                        method = "GET",
-                        url = episodePageUrl,
-                        statusCode = if (found != null) 200 else 408,
+                    ruleEngine?.diagnostics?.record(
+                        rule.name, if (found == null) DiagnosticEvent.TimedOut else DiagnosticEvent.Candidate,
+                        // Legacy shared bridges cannot prove the source of a successful message.
+                        if (found == null) operation else null,
                         durationMs = System.currentTimeMillis() - startMs,
-                        outcome = if (found != null) {
-                            "嗅探成功 (${if (found.isHls) "HLS" else "直链"}, Referer=${found.referer.ifBlank { "无" }})"
-                        } else {
-                            "15s 超时未捕获到视频流"
-                        },
-                        rawBody = found?.streamUrl.orEmpty(),
                     )
                     found
                 } finally {

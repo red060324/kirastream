@@ -303,6 +303,15 @@ fun PlayerScreen(
     var activeStreamHeaders by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var activeStreamUseHls by remember { mutableStateOf(false) }
 
+    val playbackLog = remember(exoPlayer, ruleEngine) {
+        ruleEngine?.let { PlaybackDiagnostics(it.diagnostics) }
+    }
+    DisposableEffect(exoPlayer, playbackLog) {
+        playbackLog?.let { exoPlayer.addAnalyticsListener(it) }
+        onDispose { playbackLog?.let { exoPlayer.removeAnalyticsListener(it) } }
+    }
+    var initialOperation by remember(payload) { mutableStateOf(payload.diagnosticOperation) }
+
     fun loadStreamWithMode(
         url: String,
         referer: String,
@@ -361,6 +370,7 @@ fun PlayerScreen(
         hlsPrefetcher.stop()
 
         val itemBuilder = MediaItem.Builder().setUri(url)
+        playbackLog?.loading()?.let { itemBuilder.setMediaId(it) }
         if (useHls) {
             itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
@@ -385,6 +395,9 @@ fun PlayerScreen(
 
     // Kazumi-style in-player episode resolution: sniffing runs right here so episode/road switching is seamless
     LaunchedEffect(rule?.name, selectedRoadIndex, selectedEpisodeIndex, resolveNonce) {
+        val operation = initialOperation ?: ruleEngine?.diagnostics?.begin()
+        initialOperation = null
+        playbackLog?.select(rule?.name.orEmpty(), operation)
         autoFallbackStep = 0
         isAutoRetrying = false
         val ep = activeEpisodeObj
@@ -402,6 +415,7 @@ fun PlayerScreen(
                 rule = rule,
                 adBlockerEnabled = adBlockerEnabled,
                 ruleEngine = ruleEngine,
+                operation = operation,
             )
             isSniffing = false
             if (sniffed != null) {
@@ -601,16 +615,6 @@ fun PlayerScreen(
                 val cause = error.cause
                 val rangeFailure = generateSequence(cause) { it.cause }.filterIsInstance<RangeFailure>().firstOrNull()
                 val httpCode = rangeFailure?.code ?: (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode ?: 0
-                ruleEngine?.recordDiagnostic(
-                    stage = "播放(${activeRetryMode.label})",
-                    ruleName = rule?.name ?: "ExoPlayer",
-                    method = "GET",
-                    url = resolvedStreamUrl,
-                    statusCode = httpCode,
-                    durationMs = 0L,
-                    outcome = "${error.errorCodeName}: ${cause?.message ?: error.message}",
-                    rawBody = "Referer=$resolvedReferer",
-                )
                 // Silent automatic 2-step smart fallback (no extra overlapping toast popups!):
                 if (autoFallbackStep == 0 && (httpCode == 403 || httpCode == 401 || httpCode == 400)) {
                     autoFallbackStep = 1
