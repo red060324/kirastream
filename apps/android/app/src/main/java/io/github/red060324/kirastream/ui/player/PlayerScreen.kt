@@ -136,7 +136,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
-private val PLAYER_SPEEDS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+internal val PLAYER_SPEEDS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
 private enum class PlayerPanelTab { EPISODES, WATCH_PARTY }
 
@@ -1131,8 +1131,8 @@ fun PlayerScreen(
                             busy = isBuffering || isSniffing || isAutoRetrying || showDebouncedBuffering,
                             speed = playbackSpeed,
                             danmaku = danmakuVisible,
-                            onSpeed = {
-                                playbackSpeed = PLAYER_SPEEDS[(PLAYER_SPEEDS.indexOf(playbackSpeed) + 1) % PLAYER_SPEEDS.size]
+                            onSpeed = { selected ->
+                                playbackSpeed = selected
                                 exoPlayer.setPlaybackSpeed(playbackSpeed)
                             },
                             onDanmaku = { danmakuVisible = !danmakuVisible },
