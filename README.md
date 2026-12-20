@@ -12,7 +12,16 @@ Run `make agent-check` from the repository root with Python 3 and Git.
 No personal Skill installation is required. For read-only research, keep the
 current checkout. For implementation, clarify scope, create a branch from
 current main, then draft the applicable Spec for review. Wait for explicit
-approval before implementing Lite or Full work.
+approval before implementing Lite or Full work. Present drafts in a normal chat
+message and stop. Consult [current behavior](specs/capabilities/README.md)
+and the [format and recovery guide](docs/guidance/spec-driven-development.md).
+For Full work start with `research.md` and `make research-check CHANGE=<id>`.
+Review high-risk, performance and architecture research independently before design
+with `make spec-review-check CHANGE=<id> STAGE=research`.
+Run `make spec-check` and `make spec-diff CHANGE=<id>` on proposals under
+`specs/changes/`. Use `make spec-review-check CHANGE=<id>` for independent
+Full and elevated Lite reviews. Confirm actual user approval separately. Preview verified changes with `make spec-archive CHANGE=<id>`.
+Only explicitly applied archives update capabilities. Legacy Specs stay in place.
 
 ## Android releases and branch cleanup
 
@@ -52,6 +61,8 @@ make pre-merge
 
 This repository follows a Spec-Driven Development (SDD) workflow governed by [AGENTS.md](./AGENTS.md), [ARCHITECTURE.md](./ARCHITECTURE.md), and workspace-native skills under `.agents/skills/`:
 
+- `kirastream-research` — investigate source versions, evidence, alternatives and limitations
+- `kirastream-spec-review` — independent research, product, technical and testing reviews
 - `kirastream-spec-flow`: Adaptive Fast / Lite / Full Spec lifecycle & approval gates
 - `kirastream-contract-bridge`: Cross-language contract sync (SQL / OpenAPI / Shared TS / Electron IPC)
 - `kirastream-test-guard`: Open-source test & compliance gate (`go test -race`, `Vitest`, compliance scan)

@@ -39,10 +39,28 @@ pre-merge: compliance-scan vet-go test-go typecheck test-ts ## PRE_MERGE 全量�
 	@echo "✅ All PRE_MERGE verification gates passed."
 
 agent-check: ## 查看当前分支的 Spec 状态与下一步
-	@python3 "$(dir $(firstword $(MAKEFILE_LIST))).agents/scripts/agent_check.py"
+	@python3 -B "$(dir $(firstword $(MAKEFILE_LIST))).agents/scripts/agent_check.py"
 
 test-agent-check: ## 在独立 Git 仓库中验证通用检查和 Hook
-	@python3 .agents/scripts/test_agent_check.py
+	@python3 -B .agents/scripts/test_agent_check.py
+	@python3 -B .agents/scripts/test_spec_flow.py
+	@python3 -B .agents/scripts/test_research.py
+
+.PHONY: spec-check spec-diff spec-archive research-check spec-review-check
+research-check: ## 只读核对指定 CHANGE 的证据、引用和结论
+	@python3 -B "$(dir $(firstword $(MAKEFILE_LIST))).agents/scripts/spec_flow.py" research
+
+spec-review-check: ## 严格核对独立评审，STAGE=research 可在正式方案前运行
+	@python3 -B "$(dir $(firstword $(MAKEFILE_LIST))).agents/scripts/spec_flow.py" review
+
+spec-check: ## 按当前分支或 CHANGE 检查需求、场景、任务和验收结果
+	@python3 -B .agents/scripts/spec_flow.py check
+
+spec-diff: ## 查看指定 CHANGE 与能力基线的差异
+	@python3 -B .agents/scripts/spec_flow.py diff
+
+spec-archive: ## 预览归档，仅 APPLY=1 EXPECT=指纹 时写入
+	@python3 -B .agents/scripts/spec_flow.py archive
 
 branch-check: ## 刷新远端引用并核对本地分支与 PR
 	@python3 -B .agents/scripts/branches.py

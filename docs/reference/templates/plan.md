@@ -1,26 +1,13 @@
-# Technical Plan: <特性名称>
+# 实施选择
 
-## 1. 跨三端分层职责与契约边界
+## 现状和证据
+TODO 关联调研结论 R 编号以及代码、契约、测试与失败现场。列出可复用部分和应隔离的旧行为。
 
-- **Shared Contract (`docs/api/openapi.yaml` / `packages/shared-types`)**:
-- **Go Backend (`transport` / `service` / `repository`)**:
-- **Electron Main & Preload (`proxy` / `media` / `preload.ts`)**:
-- **React & Player Engine (`UI` / `WebGL` / `Worker`)**:
+## 最小替代与推荐
+TODO 对照用户结果、代价、失败方式，列出状态变更、顺序与实现自由。
 
-## 2. 存储、缓存与端侧资源生命周期
+## 约束与清理
+TODO 核对 SQL、Redis TTL、HTTP、WS、IPC 和类型所有权。列出取消、过期回调、GPU、后台任务、错误归一化与合规边界。不适用项说明原因。
 
-| 资源类型 | 标识 / 表名 / Key 模板 | 基数与大小预估 | TTL / 释放时机与防泄漏策略 |
-| :--- | :--- | :--- | :--- |
-| PostgreSQL | `table_name` | ... | 索引策略与清理规则 |
-| Redis | `kirastream:domain:key` | ... | 显式 TTL（严禁未决 0） |
-| Stream / GPU / Worker | 本地流 / WebGL 纹理 / Worker | ... | 断连 `pipeline` 销毁 / `dispose()` / `terminate()` |
-
-## 3. 并发、背压与错误归一化设计
-
-- 说明 Goroutine 退出控制、流式 `HTTP 206` 背压处理，以及底层驱动错误如何在 Adapter 边界转化为领域错误。
-
-## 4. 需求追溯矩阵 (Requirement Traceability)
-
-| 验收项 | 涉及模块与文件计划 | 验证方式 |
-| :--- | :--- | :--- |
-| `AC-1` | ... | Unit / Integration / Bench / Manual UI |
+## 风险与回退
+TODO 谁能看见故障、怎样发现、停止、恢复与验证，哪些数据绝不能损失。

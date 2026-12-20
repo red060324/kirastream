@@ -1,0 +1,12 @@
+A: no research, INDEPENDENT Digest + 反例 处理 残余风险 specs/changes/demo APPROVED Base 8916d6f1c1004a507dcdc48d4b51b085d6db2ad5
+Digest: f7da8c86385a98fe39198841ffb69bd8c7927246ba3e18b221e47fb1d87a9aaa
+结构检查完成，1 项行为，3 个场景，3 条必测。另核对语义、实测与授权。
+ exit=0
+B: add research.md with ghost.kt 已验证手机故障 specs/changes/demo APPROVED Base 8916d6f1c1004a507dcdc48d4b51b085d6db2ad5
+Digest: f7da8c86385a98fe39198841ffb69bd8c7927246ba3e18b221e47fb1d87a9aaa
+结构检查完成，1 项行为，3 个场景，3 条必测。另核对语义、实测与授权。
+ exit=0
+C: append Major 未解决 to review.md without OPEN specs/changes/demo APPROVED Base 8916d6f1c1004a507dcdc48d4b51b085d6db2ad5
+Digest: f7da8c86385a98fe39198841ffb69bd8c7927246ba3e18b221e47fb1d87a9aaa
+结构检查完成，1 项行为，3 个场景，3 条必测。另核对语义、实测与授权。
+ exit=0
