@@ -31,6 +31,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -106,7 +110,7 @@ import io.github.red060324.kirastream.ui.navigation.PlaybackLaunchPayload
 import io.github.red060324.kirastream.ui.theme.KiraAmber
 import kotlinx.coroutines.launch
 
-private enum class SourceSearchStatus {
+internal enum class SourceSearchStatus {
     PENDING,
     SUCCESS,
     NO_RESULT,
@@ -117,6 +121,7 @@ private data class RulePrecheckState(
     val rule: KazumiRule,
     val keyword: String,
     val status: SourceSearchStatus = SourceSearchStatus.PENDING,
+    val elapsedMs: Long? = null,
     val hits: List<RuleSearchHit> = emptyList(),
     val errorMsg: String? = null,
 )
@@ -185,7 +190,7 @@ fun DetailScreen(
     var editKeywordTargetRule by remember { mutableStateOf<KazumiRule?>(null) }
     var editKeywordInput by remember { mutableStateOf("") }
     var aliasPickerTargetRule by remember { mutableStateOf<KazumiRule?>(null) }
-    var inAppVerifyRule by remember { mutableStateOf<Pair<KazumiRule, String>?>(null) }
+    var inAppVerifyRule by remember(currentBgmId) { mutableStateOf<Pair<KazumiRule, String>?>(null) }
     var diagnosticsFilterRule by remember { mutableStateOf<String?>(null) }
     var showDiagnosticsDialog by remember { mutableStateOf(false) }
 
@@ -206,7 +211,7 @@ fun DetailScreen(
 
     suspend fun searchSingleRule(rule: KazumiRule, query: String, allowFallbackAlias: Boolean) {
         val cleanQuery = query.trim()
-        if (cleanQuery.isEmpty()) return
+        if (cleanQuery.isEmpty() || rule !in ruleStore.getRules()) return
         val sessionToken = (ruleSearchTokens[rule.name] ?: 0) + 1
         ruleSearchTokens[rule.name] = sessionToken
 
@@ -230,7 +235,7 @@ fun DetailScreen(
 
         val result = searchAliases(
             listOf(cleanQuery) + fallbacks,
-            isCurrent = { ruleSearchTokens[rule.name] == sessionToken },
+            isCurrent = { ruleSearchTokens[rule.name] == sessionToken && rule in ruleStore.getRules() },
         ) { word -> ruleEngine.search(rule, word) } ?: return
         val status = when {
             result.hits.isNotEmpty() -> SourceSearchStatus.SUCCESS
@@ -241,6 +246,7 @@ fun DetailScreen(
             rule = rule,
             keyword = result.keyword,
             status = status,
+            elapsedMs = result.elapsedMs,
             hits = result.hits,
             errorMsg = result.failure?.message,
         )
@@ -252,16 +258,20 @@ fun DetailScreen(
 
     // Zero-Wait Silent Concurrent Pre-Check: starts automatically when entering DetailScreen,
     // without auto-jumping, so clicking "选择播放源" opens SourceSheet instantaneously!
-    LaunchedEffect(currentBgmId, installedRules.map { it.name }) {
-        if (detailData == null || installedRules.isEmpty() || defaultKeyword.isEmpty()) return@LaunchedEffect
-        ruleStates.clear()
-        expandedRules.clear()
-        autoExpandedFirst = false
-        installedRules.forEach { rule ->
-            ruleStates[rule.name] = RulePrecheckState(rule = rule, keyword = defaultKeyword)
+    LaunchedEffect(currentBgmId, installedRules, defaultKeyword) {
+        if (inAppVerifyRule?.first !in installedRules) inAppVerifyRule = null
+        if (editKeywordTargetRule !in installedRules) editKeywordTargetRule = null
+        if (aliasPickerTargetRule !in installedRules) aliasPickerTargetRule = null
+        ruleStates.keys.toList().forEach { name ->
+            if (ruleStates[name]?.rule !in installedRules) {
+                ruleSearchTokens[name] = (ruleSearchTokens[name] ?: 0) + 1
+                ruleStates.remove(name)
+                expandedRules.remove(name)
+            }
         }
-        installedRules.forEach { rule ->
-            launch {
+        if (detailData == null || defaultKeyword.isEmpty()) return@LaunchedEffect
+        installedRules.filter { it.name !in ruleStates.keys }.forEach { rule ->
+            scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
                 searchSingleRule(rule, defaultKeyword, allowFallbackAlias = true)
             }
         }
@@ -468,9 +478,10 @@ fun DetailScreen(
         InAppVerificationWebViewDialog(
             rule = rule,
             keyword = kw,
-            onVerifiedAndRetry = { harvestedHtml ->
+            onVerifiedAndRetry = verified@{ harvestedHtml ->
                 inAppVerifyRule = null
                 expandedRules[rule.name] = true
+                if (rule !in ruleStore.getRules()) return@verified
                 val harvestedHits = harvestedHtml?.let { ruleEngine.tryParseHarvestedSearch(rule, it) }
                 if (!harvestedHits.isNullOrEmpty()) {
                     // An older automatic search cannot overwrite verified hits.
@@ -649,14 +660,46 @@ fun DetailScreen(
                     }
                 }
 
+                val listState = rememberLazyListState()
+                var touching by remember { mutableStateOf(false) }
+                var menuOwner by remember { mutableStateOf<String?>(null) }
+                val ranked = rankSources(installedRules) { rule ->
+                    val state = ruleStates[rule.name]
+                    state?.status to state?.elapsedMs
+                }
+                // Freeze only the order during gestures. A revision of the same source
+                // keeps its slot, while clicks and results always use the live rule.
+                val order = ranked.map { it.name }
+                val byName = installedRules.associateBy { it.name }
+                var shown by remember(currentBgmId) { mutableStateOf(order) }
+                val locked = touching || listState.isScrollInProgress ||
+                    menuOwner?.let { name -> installedRules.any { it.name == name } } == true ||
+                    editKeywordTargetRule != null || aliasPickerTargetRule != null || inAppVerifyRule != null
+                LaunchedEffect(order, locked) {
+                    if (!locked && shown != order) {
+                        if (!listState.canScrollBackward) listState.requestScrollToItem(0)
+                        shown = order
+                    }
+                }
                 LazyColumn(
+                    state = listState,
+                    modifier = Modifier.pointerInput(Unit) {
+                        awaitEachGesture {
+                            try {
+                                do {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    touching = event.changes.any { it.pressed }
+                                } while (touching)
+                            } finally { touching = false }
+                        }
+                    },
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(installedRules, key = { it.name }) { rule ->
-                        val st = ruleStates[rule.name] ?: RulePrecheckState(rule, defaultKeyword)
+                    items(shown.mapNotNull(byName::get), key = { it.name }) { rule ->
+                        val st = ruleStates[rule.name]?.takeIf { it.rule == rule } ?: RulePrecheckState(rule, defaultKeyword)
                         val isExpanded = expandedRules[rule.name] == true
-                        var menuOpen by remember { mutableStateOf(false) }
+                        val menuOpen = menuOwner == rule.name
 
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceContainer,
@@ -677,6 +720,10 @@ fun DetailScreen(
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.SemiBold,
                                         )
+                                        st.elapsedMs?.let {
+                                            Text("搜索 ${it} ms", style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
                                         if (st.keyword != defaultKeyword) {
                                             Text(
                                                 text = "检索词：${st.keyword}",
@@ -708,7 +755,7 @@ fun DetailScreen(
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     Box {
-                                        IconButton(onClick = { menuOpen = true }) {
+                                        IconButton(onClick = { menuOwner = rule.name }) {
                                             Icon(
                                                 imageVector = Icons.Default.MoreVert,
                                                 contentDescription = "${rule.name} 更多操作",
@@ -717,12 +764,12 @@ fun DetailScreen(
                                         }
                                         DropdownMenu(
                                             expanded = menuOpen,
-                                            onDismissRequest = { menuOpen = false },
+                                            onDismissRequest = { menuOwner = null },
                                         ) {
                                             DropdownMenuItem(
                                                 text = { Text("修改此源检索词") },
                                                 onClick = {
-                                                    menuOpen = false
+                                                    menuOwner = null
                                                     editKeywordInput = st.keyword
                                                     editKeywordTargetRule = rule
                                                 },
@@ -731,7 +778,7 @@ fun DetailScreen(
                                                 DropdownMenuItem(
                                                     text = { Text("切换候选别名重搜") },
                                                     onClick = {
-                                                        menuOpen = false
+                                                        menuOwner = null
                                                         aliasPickerTargetRule = rule
                                                     },
                                                 )
@@ -739,14 +786,14 @@ fun DetailScreen(
                                             DropdownMenuItem(
                                                 text = { Text("App 内置网页过验证") },
                                                 onClick = {
-                                                    menuOpen = false
+                                                    menuOwner = null
                                                     inAppVerifyRule = rule to st.keyword
                                                 },
                                             )
                                             DropdownMenuItem(
                                                 text = { Text("重新检索此来源") },
                                                 onClick = {
-                                                    menuOpen = false
+                                                    menuOwner = null
                                                     scope.launch {
                                                         searchSingleRule(rule, st.keyword, allowFallbackAlias = false)
                                                     }
@@ -779,6 +826,7 @@ fun DetailScreen(
                                                         modifier = Modifier
                                                             .fillMaxWidth()
                                                             .clickable {
+                                                                if (ruleStates[rule.name] !== st || rule !in ruleStore.getRules()) return@clickable
                                                                 launchWithRuleAndDetailUrl(
                                                                     rule = rule,
                                                                     detailUrl = hit.detailUrl,
@@ -1263,3 +1311,15 @@ private fun InAppVerificationWebViewDialog(
         },
     )
 }
+
+internal fun sourceGroup(status: SourceSearchStatus?, elapsed: Long?) = when (status) {
+    SourceSearchStatus.SUCCESS -> if (elapsed != null) 0 else 1
+    SourceSearchStatus.NO_RESULT -> 3
+    SourceSearchStatus.ERROR -> 4
+    else -> 2
+}
+
+internal fun <T> rankSources(items: List<T>, state: (T) -> Pair<SourceSearchStatus?, Long?>): List<T> =
+    items.map { it to state(it) }
+        .sortedWith(compareBy({ sourceGroup(it.second.first, it.second.second) }, { it.second.second ?: Long.MAX_VALUE }))
+        .map { it.first }

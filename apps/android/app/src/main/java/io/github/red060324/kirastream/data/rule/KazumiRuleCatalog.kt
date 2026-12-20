@@ -15,6 +15,7 @@ data class RuleCatalogItem(
     val useNativePlayer: Boolean,
     val author: String,
     val lastUpdate: Long,
+    val sha256: String? = null,
 )
 
 enum class RuleInstallStatus {
