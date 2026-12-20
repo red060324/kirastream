@@ -379,6 +379,7 @@ private fun AiRecommendationCard(
     onClick: () -> Unit,
 ) {
     val posters = LocalPosters.current
+    val key = rememberPosterKey(hit.anime.bgmId)
     val primaryReason = hit.matchedReasons.firstOrNull { it.startsWith("✨") }
         ?: hit.matchedReasons.firstOrNull()
     val displayTags = hit.tags.ifEmpty {
@@ -391,7 +392,7 @@ private fun AiRecommendationCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .clickable { posters.last = PosterSeed(hit.anime.bgmId, hit.anime.displayTitle, hit.anime.coverUrl, 0.0, "search:${hit.anime.bgmId}"); onClick() },
+            .clickable { posters.last = PosterSeed(hit.anime.bgmId, hit.anime.displayTitle, hit.anime.coverUrl, 0.0, key); onClick() },
     ) {
         Row(
             modifier = Modifier.padding(12.dp),
@@ -405,7 +406,7 @@ private fun AiRecommendationCard(
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh),
             ) {
                 if (hit.anime.coverUrl.isNotBlank()) {
-                    Poster(hit.anime.coverUrl, hit.anime.displayTitle, "search:${hit.anime.bgmId}", Modifier.fillMaxSize())
+                    Poster(hit.anime.coverUrl, hit.anime.displayTitle, key, Modifier.fillMaxSize())
                 }
             }
             Spacer(modifier = Modifier.width(12.dp))

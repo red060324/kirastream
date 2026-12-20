@@ -1,7 +1,14 @@
 @file:OptIn(androidx.compose.animation.ExperimentalSharedTransitionApi::class)
 package io.github.red060324.kirastream.ui.navigation
 
-import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarMonth
@@ -179,11 +186,16 @@ fun KiraNavGraph(
         }
     }
 
+    // Keep the host stationary. An outgoing tab must keep its own insets
+    // until disposal, even after the destination has hidden the bottom bar.
+    val density = LocalDensity.current
+    var barHeight by remember(density) { mutableStateOf(0.dp) }
     Scaffold(
-        contentWindowInsets = if (showBottomBar) ScaffoldDefaults.contentWindowInsets else WindowInsets(0, 0, 0, 0),
         bottomBar = {
             if (showBottomBar) {
-                NavigationBar {
+                NavigationBar(modifier = Modifier.onSizeChanged {
+                    barHeight = with(density) { it.height.toDp() }
+                }) {
                     NavigationBarItem(
                         selected = currentRoute == "popular",
                         onClick = { selectTopLevelTab("popular") },
@@ -232,6 +244,9 @@ fun KiraNavGraph(
             }
         },
     ) { innerPadding ->
+        val tabModifier = Modifier
+            .windowInsetsPadding(ScaffoldDefaults.contentWindowInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+            .padding(bottom = maxOf(barHeight, innerPadding.calculateBottomPadding()))
         val posters = remember { PosterSession() }
         androidx.compose.animation.SharedTransitionLayout {
         val motion = this
@@ -239,7 +254,6 @@ fun KiraNavGraph(
         NavHost(
             navController = navController,
             startDestination = startDestination,
-            modifier = Modifier.padding(innerPadding),
         ) {
             composable("onboarding") {
                 RuleOnboardingScreen(
@@ -264,15 +278,17 @@ fun KiraNavGraph(
             composable("popular") {
                 val vm: PopularViewModel = viewModel(factory = PopularViewModel.factory(catalogRepository))
                 CompositionLocalProvider(LocalMotion provides (motion to this)) {
-                PopularScreen(
-                    viewModel = vm,
-                    installedRulesCount = installedRules.size,
-                    recentHistory = historyRecords,
-                    onOpenOnboarding = { navController.navigate("onboarding") { launchSingleTop = true } },
-                    onOpenKeywordSearch = { navController.navigate("search/keyword") { launchSingleTop = true } },
-                    onOpenAiSearch = { navController.navigate("search/ai") { launchSingleTop = true } },
-                    onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
-                )
+                Box(tabModifier) {
+                    PopularScreen(
+                        viewModel = vm,
+                        installedRulesCount = installedRules.size,
+                        recentHistory = historyRecords,
+                        onOpenOnboarding = { navController.navigate("onboarding") { launchSingleTop = true } },
+                        onOpenKeywordSearch = { navController.navigate("search/keyword") { launchSingleTop = true } },
+                        onOpenAiSearch = { navController.navigate("search/ai") { launchSingleTop = true } },
+                        onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
+                    )
+                }
                 }
             }
             composable("calendar") {
@@ -284,13 +300,15 @@ fun KiraNavGraph(
                     ),
                 )
                 CompositionLocalProvider(LocalMotion provides (motion to this)) {
-                CalendarScreen(
-                    viewModel = vm,
-                    onJoinWatchParty = { code -> joinWatchPartyByCode(code) },
-                    joinRoomError = joinRoomError,
-                    onDismissJoinRoomError = { joinRoomError = null },
-                    onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
-                )
+                Box(tabModifier) {
+                    CalendarScreen(
+                        viewModel = vm,
+                        onJoinWatchParty = { code -> joinWatchPartyByCode(code) },
+                        joinRoomError = joinRoomError,
+                        onDismissJoinRoomError = { joinRoomError = null },
+                        onAnimeClick = { bgmId -> navController.navigate("detail/$bgmId") },
+                    )
+                }
                 }
             }
             composable(
@@ -315,10 +333,12 @@ fun KiraNavGraph(
             }
             composable("favorites") {
                 CompositionLocalProvider(LocalMotion provides (motion to this)) {
-                FavoritesScreen(
-                    libraryStore = libraryStore,
-                    onOpenAnime = { bgmId -> navController.navigate("detail/$bgmId") },
-                )
+                Box(tabModifier) {
+                    FavoritesScreen(
+                        libraryStore = libraryStore,
+                        onOpenAnime = { bgmId -> navController.navigate("detail/$bgmId") },
+                    )
+                }
                 }
             }
             composable("history") {
@@ -331,17 +351,19 @@ fun KiraNavGraph(
                 }
             }
             composable("settings") {
-                SettingsScreen(
-                    settingsStore = settingsStore,
-                    ruleStore = ruleStore,
-                    libraryStore = libraryStore,
-                    appUpdater = appUpdater,
-                    onOpenRuleManager = { navController.navigate("rules") { launchSingleTop = true } },
-                    onOpenHistory = { navController.navigate("history") { launchSingleTop = true } },
-                    onOpenSubSettings = { sub ->
-                        navController.navigate("settings_sub/${sub.routeKey}") { launchSingleTop = true }
-                    },
-                )
+                Box(tabModifier) {
+                    SettingsScreen(
+                        settingsStore = settingsStore,
+                        ruleStore = ruleStore,
+                        libraryStore = libraryStore,
+                        appUpdater = appUpdater,
+                        onOpenRuleManager = { navController.navigate("rules") { launchSingleTop = true } },
+                        onOpenHistory = { navController.navigate("history") { launchSingleTop = true } },
+                        onOpenSubSettings = { sub ->
+                            navController.navigate("settings_sub/${sub.routeKey}") { launchSingleTop = true }
+                        },
+                    )
+                }
             }
             composable(
                 route = "settings_sub/{section}",
@@ -378,7 +400,7 @@ fun KiraNavGraph(
                 )
                 CompositionLocalProvider(LocalMotion provides (motion to this)) {
                 DetailScreen(
-                    seed = posters.last?.takeIf { it.id == bgmId },
+                    seed = rememberSaveable(bgmId) { mutableStateOf(posters.take(bgmId)) }.value,
                     viewModel = vm,
                     ruleStore = ruleStore,
                     ruleEngine = ruleEngine,

@@ -256,11 +256,10 @@ fun KiraAnimeGridCard(
     modifier: Modifier = Modifier,
 ) {
     val posters = LocalPosters.current
-    val key = "poster:$posterId"
+    val key = rememberPosterKey(posterId)
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
             .clickable {
                 posters.last = PosterSeed(posterId, title, coverUrl, rating, key)
                 onClick()
@@ -350,8 +349,7 @@ fun KiraAnimeGridCard(
                 text = subtitle,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                softWrap = true,
             )
         }
     }
