@@ -6,6 +6,7 @@ internal data class SearchResult(
     val keyword: String,
     val hits: List<RuleSearchHit>,
     val failure: Throwable?,
+    val elapsedMs: Long? = null,
 )
 
 // A later empty result cannot erase an earlier error. Keep attempting
@@ -13,8 +14,10 @@ internal data class SearchResult(
 internal suspend fun searchAliases(
     keywords: List<String>,
     isCurrent: () -> Boolean,
+    clock: () -> Long = { System.nanoTime() / 1_000_000L },
     search: suspend (String) -> Result<List<RuleSearchHit>>,
 ): SearchResult? {
+    val start = clock()
     var failure: Throwable? = null
     var failedWord: String? = null
     for (word in keywords) {
@@ -29,7 +32,7 @@ internal suspend fun searchAliases(
             }
             emptyList()
         }
-        if (hits.isNotEmpty()) return SearchResult(word, hits, failure)
+        if (hits.isNotEmpty()) return SearchResult(word, hits, failure, clock() - start)
     }
     return SearchResult(failedWord ?: keywords.first(), emptyList(), failure)
 }
