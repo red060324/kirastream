@@ -375,7 +375,13 @@ func (h *WatchPartyHub) handleExplicitLeaveHTTP(w http.ResponseWriter, r *http.R
 
 func (h *WatchPartyHub) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 	var req CreateWatchPartyRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&req); err != nil {
+	// MaxBytesReader checks net/http's private requestTooLarge method directly.
+	// Give only the limiter the original writer so oversized requests still close.
+	limitWriter := w
+	if carrier, ok := w.(accessCarrier); ok {
+		limitWriter = carrier.access().Unwrap()
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(limitWriter, r.Body, 16384)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Code: "INVALID_PARAM", Message: "invalid JSON body"})
 		return
 	}
@@ -529,6 +535,7 @@ func (h *WatchPartyHub) handleWebSocket(w http.ResponseWriter, r *http.Request) 
 	}
 
 	conn, err := h.upgrader.Upgrade(w, r, nil)
+	logUpgrade(w, err)
 	if err != nil {
 		return
 	}

@@ -214,6 +214,7 @@ func (h *DanmakuHub) Close() {
 
 func (h *DanmakuHub) ServeWS(w http.ResponseWriter, r *http.Request, episodeID int64, onSend func(domain.SendDanmakuInput)) {
 	conn, err := h.upgrader.Upgrade(w, r, nil)
+	logUpgrade(w, err)
 	if err != nil {
 		return
 	}
