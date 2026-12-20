@@ -2,6 +2,11 @@
 package io.github.red060324.kirastream.ui.designsystem
 
 import androidx.compose.animation.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.dp
+import java.util.UUID
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
@@ -27,8 +32,28 @@ import io.github.red060324.kirastream.data.remote.CoverFallbackInterceptor
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
-data class PosterSeed(val id: Long, val title: String, val url: String, val rating: Double, val key: String)
-class PosterSession { var last: PosterSeed? = null }
+data class PosterSeed(val id: Long, val title: String, val url: String, val rating: Double, val key: String) : java.io.Serializable
+
+// A card belongs to its own saveable entry and lazy item. Two tabs may
+// display the same anime without ever sharing the same transition key.
+internal fun posterKey(id: Long, card: String) = "poster:$id:$card"
+
+@Composable
+internal fun rememberPosterKey(id: Long): String {
+    val card = rememberSaveable { UUID.randomUUID().toString() }
+    return posterKey(id, card)
+}
+
+class PosterSession {
+    var last: PosterSeed? = null
+
+    fun take(id: Long): PosterSeed? {
+        val pending = last
+        last = null
+        return pending?.takeIf { it.id == id }
+    }
+}
+
 val LocalPosters = staticCompositionLocalOf { PosterSession() }
 val LocalMotion = staticCompositionLocalOf<Pair<SharedTransitionScope, AnimatedVisibilityScope>?> { null }
 
@@ -38,13 +63,18 @@ fun previewUrl(raw: String) = CoverFallbackInterceptor.preview(raw, LocalConfigu
 @Composable
 fun Poster(raw: String, label: String?, key: String, modifier: Modifier) {
     val motion = LocalMotion.current
-    val animated = if (motion == null || key.isBlank()) modifier else with(motion.first) {
-        modifier.sharedElement(rememberSharedContentState(key), motion.second)
+    val shape = RoundedCornerShape(12.dp)
+    val animated = if (motion == null || key.isBlank() || raw.isBlank()) modifier else with(motion.first) {
+        modifier.sharedElement(
+            rememberSharedContentState(key),
+            motion.second,
+            clipInOverlayDuringTransition = OverlayClip(shape),
+        )
     }
     val context = LocalContext.current
     val url = previewUrl(raw)
     val request = remember(url, context) { ImageRequest.Builder(context).data(url).crossfade(false).build() }
-    AsyncImage(request, label, animated, contentScale = ContentScale.Crop)
+    AsyncImage(request, label, animated.clip(shape), contentScale = ContentScale.Crop)
 }
 
 @Composable
