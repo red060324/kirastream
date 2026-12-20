@@ -26,7 +26,10 @@ data class RuleDiagnosticEntry(
     val durationMs: Long,
     val outcome: String,
     val snippet: String = "",
-)
+) {
+    val statusLabel: String
+        get() = if (statusCode in 100..599) "HTTP $statusCode" else "本地"
+}
 
 class KazumiRuleEngine(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -168,6 +171,8 @@ class KazumiRuleEngine(
                     }
                 }
             }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                if (err is ApiResponseFailure) statusCode = err.status
                 recordDiagnostic(
                     stage = "搜索",
                     ruleName = rule.name,
@@ -245,6 +250,8 @@ class KazumiRuleEngine(
                     }
                 }
             }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                if (err is ApiResponseFailure) statusCode = err.status
                 recordDiagnostic(
                     stage = "选集",
                     ruleName = rule.name,
@@ -272,6 +279,8 @@ class KazumiRuleEngine(
                 "0 条（可尝试点击上方简称/改词重搜）"
         }
     }
+
+    private class ApiResponseFailure(val status: Int) : java.io.IOException("API HTTP $status")
 
     private fun executeApiRequestDetailed(
         reqCfg: ApiRequestConfig,
@@ -309,7 +318,7 @@ class KazumiRuleEngine(
 
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) error("API HTTP ${resp.code}")
+            if (!resp.isSuccessful) throw ApiResponseFailure(resp.code)
             return Triple(finalUrl.toString(), resp.code, body)
         }
     }
