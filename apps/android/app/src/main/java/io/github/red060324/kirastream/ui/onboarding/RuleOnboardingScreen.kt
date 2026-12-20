@@ -1,62 +1,18 @@
 package io.github.red060324.kirastream.ui.onboarding
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.red060324.kirastream.data.local.DeviceSettingsStore
-import io.github.red060324.kirastream.data.rule.KazumiRuleCatalogParser
-import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
-import io.github.red060324.kirastream.data.rule.KazumiRuleStore
-import io.github.red060324.kirastream.data.rule.RecommendedKazumiRules
-import io.github.red060324.kirastream.data.rule.RuleCatalogItem
+import io.github.red060324.kirastream.data.rule.*
 import kotlinx.coroutines.launch
 
-/**
- * Kazumi-aligned 2-step onboarding wizard (without disclaimer):
- * Step 1: Rule repository & mirror acceleration setup (modeled after Kazumi's mirror_settings_step)
- * Step 2: Live remote `index.json` catalog fetch with curated recommended picks & batch install
- */
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RuleOnboardingScreen(
@@ -67,432 +23,152 @@ fun RuleOnboardingScreen(
     onOpenRuleManager: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-
-    var currentStep by remember { mutableIntStateOf(1) }
-    var repoUrlInput by remember {
-        mutableStateOf(
-            settingsStore.getRuleRepoUrl().ifBlank { RecommendedKazumiRules.DEFAULT_REPO_URL },
-        )
+    val local by ruleStore.rulesFlow.collectAsStateWithLifecycle()
+    var address by remember { mutableStateOf(settingsStore.getRuleRepoUrl().ifBlank { RecommendedKazumiRules.DEFAULT_REPO_URL }) }
+    var mirror by remember { mutableStateOf(settingsStore.isRuleRepoMirrorEnabled()) }
+    var advanced by remember { mutableStateOf(false) }
+    var choosing by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var source by remember { mutableStateOf<RuleDirectory?>(null) }
+    var selected by remember { mutableStateOf(emptySet<String>()) }
+    var message by remember { mutableStateOf("") }
+    var generation by remember { mutableIntStateOf(0) }
+    val items = source?.items.orEmpty()
+    val installed = local.map { it.name }.toSet()
+    val available = items.map { it.name }.toSet() - installed
+    val chosen = selected.intersect(available)
+    fun leave(manual: Boolean = false) {
+        generation++
+        settingsStore.setOnboardingCompleted(true)
+        if (manual) onOpenRuleManager() else onCompleted()
     }
-    var useMirror by remember { mutableStateOf(settingsStore.isRuleRepoMirrorEnabled()) }
-    var validationError by remember { mutableStateOf<String?>(null) }
-
-    var isLoadingCatalog by remember { mutableStateOf(false) }
-    var catalogError by remember { mutableStateOf<String?>(null) }
-    var catalogItems by remember { mutableStateOf<List<RuleCatalogItem>>(emptyList()) }
-    var selectedNames by remember { mutableStateOf<Set<String>>(emptySet()) }
-
-    var isInstalling by remember { mutableStateOf(false) }
-    var installStatus by remember { mutableStateOf<String?>(null) }
-
-    fun fetchRemoteCatalog(targetRepo: String, mirror: Boolean) {
-        val indexCandidates = KazumiRuleCatalogParser.resolveIndexCandidateUrls(targetRepo, useMirror = mirror)
-        isLoadingCatalog = true
-        catalogError = null
-        installStatus = null
+    fun back() {
+        generation++
+        choosing = false
+        busy = false
+        source = null
+        message = ""
+        selected = emptySet()
+    }
+    androidx.activity.compose.BackHandler(enabled = choosing) { back() }
+    fun load() {
+        val url = address.trim()
+        KazumiRuleCatalogParser.validateRepoUrl(url)?.let { message = it; return }
+        val epoch = ++generation
+        val useMirror = mirror
+        settingsStore.setRuleRepoUrl(url)
+        settingsStore.setRuleRepoMirrorEnabled(useMirror)
+        choosing = true
+        busy = true
+        message = "正在读取来源…"
         scope.launch {
-            ruleEngine.fetchRawTextWithFallback(indexCandidates)
-                .onSuccess { raw ->
-                    val parsed = KazumiRuleCatalogParser.parseIndex(raw)
-                    if (parsed.isEmpty()) {
-                        catalogError = "仓库返回内容中未识别到有效的 index.json 规则列表"
-                        catalogItems = emptyList()
-                    } else {
-                        val sorted = RecommendedKazumiRules.sortCatalogWithRecommendedFirst(parsed)
-                        catalogItems = sorted
-                        selectedNames = RecommendedKazumiRules.defaultSelectedNames(sorted)
-                    }
-                    isLoadingCatalog = false
-                }
-                .onFailure { err ->
-                    catalogError = "拉取规则目录失败：${err.message}"
-                    isLoadingCatalog = false
-                }
+            val input = ruleEngine.fetchRawTextWithFallback(KazumiRuleCatalogParser.resolveIndexCandidateUrls(url, useMirror))
+            if (epoch != generation) return@launch
+            val result = input.mapCatching { directory(it, url, useMirror) }
+            val catalog = result.getOrNull()
+            source = catalog
+            selected = RecommendedKazumiRules.defaultSelectedNames(catalog?.items.orEmpty())
+            message = when {
+                input.isFailure -> "无法连接仓库，请重试或调整镜像"
+                catalog == null -> "目录无效或缺少校验信息，请刷新或更换仓库"
+                catalog.items.isEmpty() -> "这个仓库还没有来源"
+                else -> ""
+            }
+            busy = false
         }
     }
-
-    LaunchedEffect(currentStep) {
-        if (currentStep == 2 && catalogItems.isEmpty() && !isLoadingCatalog) {
-            fetchRemoteCatalog(repoUrlInput, useMirror)
-        }
-    }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("初始化配置 ($currentStep/2)") },
-                actions = {
-                    TextButton(
-                        enabled = !isInstalling,
-                        onClick = {
-                            settingsStore.setOnboardingCompleted(true)
-                            onCompleted()
-                        },
-                    ) {
-                        Text("跳过")
+    fun install() {
+        val catalog = source ?: return
+        val before = ruleStore.snapshots.value
+        val batch = items.filter { it.name in chosen }
+        if (busy || batch.isEmpty()) return
+        val epoch = ++generation
+        busy = true
+        scope.launch {
+            val failed = linkedMapOf<String, String>()
+            for ((i, item) in batch.withIndex()) {
+                if (generation != epoch) return@launch
+                message = "正在添加 ${item.name}  ${i + 1}/${batch.size}"
+                try {
+                    val fresh = catalog.download(ruleEngine, item)
+                    if (generation != epoch) return@launch
+                    ruleStore.saveDownloaded(fresh, catalog.origin, before, addOnly = true)
+                } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+                catch (e: Exception) {
+                    failed[item.name] = when (e) {
+                        is java.net.SocketTimeoutException -> "下载超时，请重试"
+                        is java.io.IOException -> "下载失败，请重试"
+                        is android.database.SQLException -> "保存失败"
+                        else -> "内容校验失败或已有同名来源"
                     }
-                },
-            )
-        },
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            LinearProgressIndicator(
-                progress = { if (currentStep == 1) 0.5f else 1.0f },
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            if (currentStep == 1) {
-                // Step 1: Mirror & Rule Repository Configuration (Kazumi mirror_settings_step)
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.CloudDownload,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
-                            Text(
-                                text = "网络镜像与规则仓库",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                        Text(
-                            text = "KiraStream 客户端保持纯净，不内置第三方片源。配置兼容 Kazumi 的远程规则仓库（index.json）后，即可按需拉取最新活跃规则。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        OutlinedTextField(
-                            value = repoUrlInput,
-                            onValueChange = {
-                                repoUrlInput = it
-                                validationError = null
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                            label = { Text("规则仓库地址 (index.json)") },
-                        )
-                        validationError?.let { err ->
-                            Text(
-                                text = err,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = repoUrlInput.trim() == RecommendedKazumiRules.DEFAULT_REPO_URL,
-                                onClick = {
-                                    repoUrlInput = RecommendedKazumiRules.DEFAULT_REPO_URL
-                                    validationError = null
-                                },
-                                label = { Text("KiraStream 自有仓库") },
-                            )
-                        }
-                    }
-                }
-
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "规则仓库镜像加速",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = "国内网络建议开启，自动通过镜像代理拉取 GitHub Raw 规则索引与 JSON 文件",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Switch(
-                            checked = useMirror,
-                            onCheckedChange = { useMirror = it },
-                        )
-                    }
-                }
-
-                Button(
-                    onClick = {
-                        val err = KazumiRuleCatalogParser.validateRepoUrl(repoUrlInput)
-                        if (err != null) {
-                            validationError = err
-                        } else {
-                            settingsStore.setRuleRepoUrl(repoUrlInput)
-                            settingsStore.setRuleRepoMirrorEnabled(useMirror)
-                            catalogItems = emptyList()
-                            currentStep = 2
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("下一步：拉取规则目录")
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        settingsStore.setOnboardingCompleted(true)
-                        onOpenRuleManager()
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("前往规则管理手动导入")
-                }
-            } else {
-                // Step 2: Live Remote Catalog Selection & Batch Install
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.AutoAwesome,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
-                            Text(
-                                text = "选择并安装播放规则",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                        Text(
-                            text = "已从远程仓库实时拉取目录，推荐主力源已置顶并默认勾选（建议精选 4~6 条，避免聚合检索变慢）。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (catalogItems.isNotEmpty()) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FilterChip(
-                                    selected = selectedNames == RecommendedKazumiRules.defaultSelectedNames(catalogItems),
-                                    onClick = {
-                                        selectedNames = RecommendedKazumiRules.defaultSelectedNames(catalogItems)
-                                    },
-                                    label = { Text("仅选推荐主力") },
-                                )
-                                FilterChip(
-                                    selected = selectedNames.size == catalogItems.size,
-                                    onClick = {
-                                        selectedNames = catalogItems.map { it.name }.toSet()
-                                    },
-                                    label = { Text("全选 (${catalogItems.size})") },
-                                )
-                            }
-                        }
-                    }
-                }
-
-                when {
-                    isLoadingCatalog -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 32.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                CircularProgressIndicator()
-                                Text(
-                                    text = if (useMirror) "正在通过镜像拉取规则目录..." else "正在拉取规则目录...",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
-                    catalogError != null -> {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Text(
-                                    text = catalogError.orEmpty(),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error,
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(onClick = { fetchRemoteCatalog(repoUrlInput, useMirror) }) {
-                                        Text("重试")
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            useMirror = !useMirror
-                                            settingsStore.setRuleRepoMirrorEnabled(useMirror)
-                                            fetchRemoteCatalog(repoUrlInput, useMirror)
-                                        },
-                                    ) {
-                                        Text(if (useMirror) "关闭镜像重试" else "开启镜像重试")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    else -> {
-                        catalogItems.forEach { item ->
-                            val checked = item.name in selectedNames
-                            val meta = RecommendedKazumiRules.findMeta(item.name)
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable(enabled = !isInstalling) {
-                                        selectedNames = if (checked) {
-                                            selectedNames - item.name
-                                        } else {
-                                            selectedNames + item.name
-                                        }
-                                    },
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Checkbox(
-                                        checked = checked,
-                                        enabled = !isInstalling,
-                                        onCheckedChange = { isChecked ->
-                                            selectedNames = if (isChecked) {
-                                                selectedNames + item.name
-                                            } else {
-                                                selectedNames - item.name
-                                            }
-                                        },
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        ) {
-                                            Text(
-                                                text = item.name,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = FontWeight.SemiBold,
-                                            )
-                                            Text(
-                                                text = "v${item.version}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                        if (meta != null) {
-                                            Text(
-                                                text = "${meta.badge} · ${meta.summary}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary,
-                                            )
-                                        } else if (item.author.isNotBlank()) {
-                                            Text(
-                                                text = "作者：${item.author}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                installStatus?.let { msg ->
-                    Text(
-                        text = msg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-
-                Button(
-                    enabled = !isLoadingCatalog && !isInstalling && selectedNames.isNotEmpty(),
-                    onClick = {
-                        val targets = catalogItems.filter { it.name in selectedNames }
-                        isInstalling = true
-                        scope.launch {
-                            var okCount = 0
-                            targets.forEachIndexed { idx, item ->
-                                installStatus = "正在下载并安装 (${idx + 1}/${targets.size})：${item.name}..."
-                                val fileCandidates = KazumiRuleCatalogParser.resolveRuleFileCandidateUrls(
-                                    repoUrl = repoUrlInput,
-                                    ruleName = item.name,
-                                    useMirror = useMirror,
-                                )
-                                ruleEngine.fetchRawTextWithFallback(fileCandidates).onSuccess { raw ->
-                                    if (ruleStore.importFromRaw(raw) > 0) okCount++
-                                }
-                            }
-                            isInstalling = false
-                            if (okCount > 0) {
-                                settingsStore.setOnboardingCompleted(true)
-                                onCompleted()
-                            } else {
-                                installStatus = "安装失败：未能下载有效规则，请尝试切换镜像开关后重试"
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        if (isInstalling) {
-                            "正在安装..."
-                        } else {
-                            "下载并安装所选规则 (${selectedNames.size})"
-                        },
-                    )
-                }
-
-                OutlinedButton(
-                    enabled = !isInstalling,
-                    onClick = { currentStep = 1 },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("上一步：修改仓库或镜像设置")
                 }
             }
-
-            Spacer(modifier = Modifier.height(8.dp))
+            if (generation != epoch) return@launch
+            busy = false
+            if (failed.isEmpty()) leave() else {
+                selected = failed.keys.toSet()
+                message = "已添加 ${batch.size - failed.size} 个，以下来源未添加\n" +
+                    failed.entries.joinToString("\n") { "${it.key} · ${it.value}" }
+            }
+        }
+    }
+    Surface(Modifier.fillMaxSize()) {
+        key(choosing) {
+            val scroll = rememberScrollState()
+            LaunchedEffect(busy, message) {
+                if (!busy && message.isNotEmpty()) scroll.scrollTo(0)
+            }
+            Column(Modifier.safeDrawingPadding().verticalScroll(scroll).padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text(if (choosing) "2 / 2" else "1 / 2", color = MaterialTheme.colorScheme.primary)
+                Text(if (choosing) "选择来源" else "添加播放来源", style = MaterialTheme.typography.headlineMedium)
+                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (message.isNotEmpty()) Text(message, color = MaterialTheme.colorScheme.primary)
+                if (!choosing) {
+                    Text("添加后就能在番剧详情中搜索播放线路。也可以先浏览，稍后在设置中添加。")
+                    Button(onClick = { load() }, modifier = Modifier.fillMaxWidth()) { Text("选择来源") }
+                    OutlinedButton(onClick = { leave(true) }, modifier = Modifier.fillMaxWidth()) { Text("手动导入") }
+                    TextButton(onClick = { advanced = !advanced }) {
+                        Text("仓库和镜像 · " + if (address == RecommendedKazumiRules.DEFAULT_REPO_URL) "默认仓库" else "自定义")
+                    }
+                    if (advanced) {
+                        OutlinedTextField(address, { address = it }, Modifier.fillMaxWidth(), label = { Text("仓库地址") })
+                        TextButton(onClick = { address = RecommendedKazumiRules.DEFAULT_REPO_URL }) { Text("恢复默认仓库") }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("镜像加速", Modifier.weight(1f))
+                            Switch(mirror, { mirror = it })
+                        }
+                    }
+                } else {
+                    TextButton(onClick = { back() }) { Text("返回调整仓库") }
+                    if (!busy && items.isEmpty()) Button(onClick = { load() }) { Text("重新读取") }
+                    if (items.isNotEmpty()) {
+                        Text("共 ${items.size} 个，已选 ${chosen.size} 个", style = MaterialTheme.typography.titleMedium)
+                        Text("按目录顺序预选前 ${minOf(6,items.size)} 个，跳过已安装项，可自行调整。")
+                        Row {
+                            TextButton(enabled = !busy, onClick = { selected = if (chosen == available) emptySet() else available }) {
+                                Text(if (chosen == available) "取消全选" else "全选")
+                            }
+                            TextButton(enabled = !busy, onClick = { selected = RecommendedKazumiRules.defaultSelectedNames(items) }) { Text("重置预选") }
+                        }
+                        items.forEach { item ->
+                            val name = item.name
+                            val enabled = !busy && name in available
+                            Row(Modifier.fillMaxWidth().clickable(enabled) {
+                                selected = if (name in selected) selected - name else selected + name
+                            }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(name, Modifier.weight(1f))
+                                if (name in installed) Text("已安装")
+                                else Checkbox(name in chosen, null, enabled = enabled)
+                            }
+                        }
+                        Button(enabled = !busy && chosen.isNotEmpty(), onClick = { install() }, modifier = Modifier.fillMaxWidth()) {
+                            Text("添加所选 (${chosen.size})")
+                        }
+                    }
+                }
+                TextButton(onClick = { leave() }) { Text(if (local.isEmpty()) "先跳过" else "继续浏览") }
+            }
         }
     }
 }
