@@ -104,6 +104,7 @@ class KazumiRuleEngine(
                         reqCfg = rule.searchApiConfig.request,
                         vars = mapOf("keyword" to keyword.trim()),
                         rule = rule,
+                        onResponse = { statusCode = it },
                     )
                     targetUrl = url
                     statusCode = code
@@ -172,7 +173,6 @@ class KazumiRuleEngine(
                 }
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err
-                if (err is ApiResponseFailure) statusCode = err.status
                 recordDiagnostic(
                     stage = "搜索",
                     ruleName = rule.name,
@@ -201,6 +201,7 @@ class KazumiRuleEngine(
                         reqCfg = rule.chapterApiConfig.request,
                         vars = mapOf("source" to detailUrl, "url" to detailUrl),
                         rule = rule,
+                        onResponse = { statusCode = it },
                     )
                     targetUrl = url
                     statusCode = code
@@ -251,7 +252,6 @@ class KazumiRuleEngine(
                 }
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err
-                if (err is ApiResponseFailure) statusCode = err.status
                 recordDiagnostic(
                     stage = "选集",
                     ruleName = rule.name,
@@ -280,12 +280,11 @@ class KazumiRuleEngine(
         }
     }
 
-    private class ApiResponseFailure(val status: Int) : java.io.IOException("API HTTP $status")
-
     private fun executeApiRequestDetailed(
         reqCfg: ApiRequestConfig,
         vars: Map<String, String>,
         rule: KazumiRule,
+        onResponse: (Int) -> Unit,
     ): Triple<String, Int, String> {
         val renderedUrl = ApiRuleExtractor.renderTemplate(reqCfg.url, vars, urlEncode = true)
         val httpUrlBuilder = (renderedUrl.toHttpUrlOrNull() ?: error("无效 API URL: $renderedUrl")).newBuilder()
@@ -317,8 +316,9 @@ class KazumiRuleEngine(
         }
 
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            onResponse(resp.code)
+            if (!resp.isSuccessful) error("API HTTP ${resp.code}")
             val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw ApiResponseFailure(resp.code)
             return Triple(finalUrl.toString(), resp.code, body)
         }
     }

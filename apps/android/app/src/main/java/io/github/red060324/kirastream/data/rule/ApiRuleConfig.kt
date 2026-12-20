@@ -152,7 +152,7 @@ object ApiRuleExtractor {
         baseUrl: String,
         resolveAsUrl: Boolean = true,
     ): List<RuleSearchHit> {
-        val doc = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() ?: return emptyList()
+        val doc = json.parseToJsonElement(rawJson)
         val nodes = RestrictedJsonPath.read(doc, config.listPath)
         return nodes.mapNotNull { node ->
             val title = RestrictedJsonPath.readFirstString(node, config.namePath)
@@ -179,7 +179,7 @@ object ApiRuleExtractor {
         config: ApiChapterConfig,
         baseUrl: String,
     ): List<RuleChapterRoad> {
-        val doc = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() ?: return emptyList()
+        val doc = json.parseToJsonElement(rawJson)
         val extraVars = mutableMapOf<String, String>()
         config.variables.forEach { (k, path) ->
             extraVars[k] = RestrictedJsonPath.readFirstString(doc, path)

@@ -459,6 +459,8 @@ fun DetailScreen(
                 expandedRules[rule.name] = true
                 val harvestedHits = harvestedHtml?.let { ruleEngine.tryParseHarvestedSearch(rule, it) }
                 if (!harvestedHits.isNullOrEmpty()) {
+                    // An older automatic search cannot overwrite verified hits.
+                    ruleSearchTokens[rule.name] = (ruleSearchTokens[rule.name] ?: 0) + 1
                     ruleStates[rule.name] = RulePrecheckState(
                         rule = rule,
                         keyword = kw,

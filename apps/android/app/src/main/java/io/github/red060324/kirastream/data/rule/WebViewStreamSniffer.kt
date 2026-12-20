@@ -61,7 +61,7 @@ class KiraSniffJsBridge internal constructor(private val session: ActiveSniffSes
                 (!cleanUrl.startsWith("http://", ignoreCase = true) && !cleanUrl.startsWith("https://", ignoreCase = true))
             )
 
-        if (needsLocalFile && body != null) {
+        if (needsLocalFile) {
             val baseForSegments = if (cleanUrl.startsWith("http://", ignoreCase = true) ||
                 cleanUrl.startsWith("https://", ignoreCase = true)
             ) {

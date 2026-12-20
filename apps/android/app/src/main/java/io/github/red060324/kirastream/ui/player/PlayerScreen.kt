@@ -211,7 +211,9 @@ fun PlayerScreen(
     }
 
     // Active resolved stream state
-    var resolvedStreamUrl by remember(payload) { mutableStateOf(payload.streamUrl) }
+    var resolvedStreamUrl by remember(payload, selectedRoadIndex, selectedEpisodeIndex, resolveNonce) {
+        mutableStateOf(if (rule != null && activeEpisodeObj != null) "" else payload.streamUrl)
+    }
     var resolvedReferer by remember(payload) { mutableStateOf(payload.referer.orEmpty()) }
     var resolvedUserAgent by remember(payload) { mutableStateOf(payload.userAgent.orEmpty()) }
     var resolvedCookie by remember(payload) { mutableStateOf(payload.cookie) }
@@ -559,6 +561,19 @@ fun PlayerScreen(
     // Monitor ExoPlayer buffering, errors (with automatic Referer/HLS fallback), and Watch Party sync
     DisposableEffect(exoPlayer, connectedRoomCode, resolvedStreamUrl, activeEpisodeId) {
         val listener = object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                if (resolvedStreamUrl.isBlank() || isSniffing) return
+                ruleEngine?.recordDiagnostic(
+                    stage = "播放",
+                    ruleName = rule?.name ?: "ExoPlayer",
+                    method = "PLAYER",
+                    url = "",
+                    statusCode = 0,
+                    durationMs = 0L,
+                    outcome = "已出帧",
+                )
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {

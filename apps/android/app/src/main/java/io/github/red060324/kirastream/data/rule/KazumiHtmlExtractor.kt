@@ -3,7 +3,6 @@ package io.github.red060324.kirastream.data.rule
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import org.jsoup.select.Elements
 import java.net.URI
 
 data class RuleSearchHit(
@@ -43,8 +42,7 @@ object KazumiHtmlExtractor {
 
     fun parseSearchResults(html: String, rule: KazumiRule): List<RuleSearchHit> {
         val doc = Jsoup.parse(html, rule.baseURL)
-        val items = runCatching { doc.selectXpath(normalizeRootXpath(rule.searchList)) }
-            .getOrElse { Elements() }
+        val items = doc.selectXpath(normalizeRootXpath(rule.searchList))
 
         return items.mapNotNull { item ->
             val scopedItem = isolateElementScope(item, rule.baseURL)
@@ -63,8 +61,7 @@ object KazumiHtmlExtractor {
     fun parseChapterRoads(html: String, rule: KazumiRule): List<RuleChapterRoad> {
         val doc = Jsoup.parse(html, rule.baseURL)
         val roadContainers: List<Element> = if (rule.chapterRoads.isNotBlank()) {
-            runCatching { doc.selectXpath(normalizeRootXpath(rule.chapterRoads)) }
-                .getOrElse { Elements() }
+            doc.selectXpath(normalizeRootXpath(rule.chapterRoads))
         } else {
             listOf(doc)
         }
@@ -78,8 +75,7 @@ object KazumiHtmlExtractor {
             } else {
                 normalizeScopedXpath(rule.chapterResult, stripAccessor = true)
             }
-            val epNodes = runCatching { scopedContainer.selectXpath(cleanElemXpath) }
-                .getOrElse { Elements() }
+            val epNodes = scopedContainer.selectXpath(cleanElemXpath)
 
             val episodes = mutableListOf<RuleEpisode>()
             val seenUrls = HashSet<String>()
@@ -158,7 +154,7 @@ object KazumiHtmlExtractor {
         if (rawXpath.isBlank()) return scope.text()
         val attrName = extractTerminalAttrName(rawXpath)
         val elemPath = normalizeScopedXpath(rawXpath, stripAccessor = true).ifBlank { "." }
-        val target = if (elemPath == ".") scope else runCatching { scope.selectXpath(elemPath).first() }.getOrNull()
+        val target = if (elemPath == ".") scope else scope.selectXpath(elemPath).first()
         return if (attrName != null) {
             target?.attr(attrName).orEmpty()
         } else {
@@ -171,7 +167,7 @@ object KazumiHtmlExtractor {
         val attrName = extractTerminalAttrName(rawXpath)
         val readsText = rawXpath.trim().endsWith("/text()")
         val elemPath = normalizeScopedXpath(rawXpath, stripAccessor = true).ifBlank { "." }
-        val target = if (elemPath == ".") scope else runCatching { scope.selectXpath(elemPath).first() }.getOrNull()
+        val target = if (elemPath == ".") scope else scope.selectXpath(elemPath).first()
         return when {
             attrName != null -> target?.attr(attrName).orEmpty()
             readsText -> target?.text().orEmpty()
