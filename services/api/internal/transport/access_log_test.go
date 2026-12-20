@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/red060324/kirastream/services/api/internal/domain"
+	"github.com/red060324/kirastream/services/api/internal/repository"
 )
 
 type accessSink struct {
@@ -126,8 +128,81 @@ func TestAccessLogPrivacyAndShortCircuits(t *testing.T) {
 	h = WithAccessLog(mux, mux, log.New(&out, "", 0))
 	for _, path := range []string{"/SENTINELmissing", "//SENTINELredirect", "/secret/SENTINELpath/../SENTINEL"} {
 		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", path, nil))
+		var entry accessRecord
+		if strings.Contains(out.String(), "SENTINEL") || json.Unmarshal(out.Bytes(), &entry) != nil || entry.Route != "unmatched" {
+			t.Fatal(out.String())
+		}
+		out.Reset()
 	}
-	if strings.Contains(out.String(), "SENTINEL") || bytes.Count(out.Bytes(), []byte("\n")) != 3 {
+}
+
+type accessHTTPResult struct {
+	status int
+	header http.Header
+	body   string
+	close  bool
+}
+
+func accessHTTP(t *testing.T, h http.Handler, method, path, body string) accessHTTPResult {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	req, err := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	data, err := io.ReadAll(res.Body)
+	if err != nil || res.Proto != "HTTP/1.1" {
+		t.Fatal(err, res.Proto)
+	}
+	res.Header.Del("Date") // Set by net/http independently on each request.
+	return accessHTTPResult{res.StatusCode, res.Header, string(data), res.Close}
+}
+
+func TestAccessLogOversizedRoomRequest(t *testing.T) {
+	wp := NewWatchPartyHub()
+	defer wp.Close()
+	mux := http.NewServeMux()
+	wp.RegisterRoutes(mux)
+	const path = "/api/v1/watch-party/rooms"
+	body := `{"title":"` + strings.Repeat("x", 17*1024-len(`{"title":""}`)) + `"}`
+	var sink accessSink
+	base := WithCORS(mux)
+	before := accessHTTP(t, base, "POST", path, body)
+	after := accessHTTP(t, WithAccessLog(mux, base, log.New(&sink, "", 0)), "POST", path, body)
+	if before.status != 400 || !before.close || !strings.Contains(before.body, "invalid JSON body") || !reflect.DeepEqual(before, after) {
+		t.Fatalf("before=%+v after=%+v", before, after)
+	}
+	if v := sink.get(t, 1); v["status"] != float64(400) || v["code"] != "INVALID_PARAM" {
+		t.Fatal(v)
+	}
+}
+
+func TestAccessLogProgressConflict(t *testing.T) {
+	mux := http.NewServeMux()
+	NewSyncHandler(repository.NewMemorySyncStore()).RegisterRoutes(mux)
+	var out bytes.Buffer
+	h := WithAccessLog(mux, mux, log.New(&out, "", 0))
+	const path = "/api/v1/sync/progress/101"
+	const body = `{"profileId":"SENTINELprofile","deviceName":"SENTINELdevice","positionMs":45000,"expectedVersion":0}`
+	if res := accessHTTP(t, h, "PUT", path, body); res.status != 200 || strings.Contains(out.String(), "SENTINEL") {
+		t.Fatal(res, out.String())
+	}
+	out.Reset()
+	res := accessHTTP(t, h, "PUT", path, body)
+	var conflict ProgressConflictResponse
+	if res.status != 409 || json.Unmarshal([]byte(res.body), &conflict) != nil || conflict.Code != "VERSION_CONFLICT" ||
+		conflict.Latest.Version != 1 || conflict.Latest.DeviceName != "SENTINELdevice" {
+		t.Fatal(res)
+	}
+	var entry accessRecord
+	if json.Unmarshal(out.Bytes(), &entry) != nil || entry.Status != 409 || entry.Code != conflict.Code ||
+		strings.Contains(out.String(), "SENTINEL") || strings.Contains(out.String(), "latest") {
 		t.Fatal(out.String())
 	}
 }
@@ -165,6 +240,28 @@ func TestAccessLogDomainAndCancellation(t *testing.T) {
 type logFailure struct{}
 
 func (logFailure) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+type failedResponseWrite struct{ http.ResponseWriter }
+
+func (failedResponseWrite) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestAccessLogResponseWriteFailure(t *testing.T) {
+	var out bytes.Buffer
+	h := WithAccessLog(http.NewServeMux(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(201)
+		if n, err := w.Write([]byte("created")); n != 0 || err != io.ErrClosedPipe {
+			t.Fatal(n, err)
+		}
+	}), log.New(&out, "", 0))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(failedResponseWrite{rec}, httptest.NewRequest("POST", "/", nil))
+	var entry accessRecord
+	if rec.Code != 201 || json.Unmarshal(out.Bytes(), &entry) != nil || entry.Status != 201 ||
+		entry.Outcome != "aborted" || strings.Contains(out.String(), io.ErrClosedPipe.Error()) {
+		t.Fatal(rec.Code, out.String())
+	}
+}
+
 func TestAccessLogWriterContract(t *testing.T) {
 	for _, flush := range []bool{false, true} {
 		rec := httptest.NewRecorder()
@@ -213,48 +310,93 @@ func TestAccessLogWebSockets(t *testing.T) {
 	if json.Unmarshal(rec.Body.Bytes(), &room) != nil || room.RoomCode == "" {
 		t.Fatal(rec.Body)
 	}
-	for path, kind := range map[string]string{"/api/v1/watch-party/ws?room=" + room.RoomCode + "&user=demo": "room_state", "/api/v1/ws/danmaku/42": "room_stats"} {
+	base := WithCORS(mux)
+	logged := func() (http.Handler, *accessSink) {
 		var sink accessSink
-		h := WithAccessLog(mux, WithCORS(mux), log.New(&sink, "", 0))
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
-		if entry := sink.get(t, 1); w.Code < 400 || entry["status"] != float64(w.Code) {
-			t.Fatal(entry)
-		}
-		r := httptest.NewRequest("GET", path, nil)
-		r.Header.Set("Upgrade", "websocket")
-		r.Header.Set("Connection", "upgrade")
-		r.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-		r.Header.Set("Sec-WebSocket-Version", "13")
-		h.ServeHTTP(failedHijackWrite{httptest.NewRecorder()}, r)
-		if v := sink.get(t, 2); v["outcome"] != "upgrade_failed" || v["status"] != nil {
-			t.Fatal(v)
-		}
-		done := make(chan struct{})
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { defer close(done); h.ServeHTTP(w, r) }))
-		c, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+path, nil)
-		if err != nil {
-			srv.Close()
-			t.Fatal(err, resp)
-		}
-		c.SetReadDeadline(time.Now().Add(3 * time.Second))
-		var frame struct {
-			Type string `json:"type"`
-		}
-		if err := c.ReadJSON(&frame); err != nil || frame.Type != kind {
-			c.Close()
-			t.Fatal(err, frame)
-		}
-		if v := sink.get(t, 3); v["status"] != float64(101) {
-			t.Fatal(v)
-		}
-		c.Close()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Fatal("socket handler did not return")
-		}
-		srv.Close()
-		sink.get(t, 3)
+		return WithAccessLog(mux, base, log.New(&sink, "", 0)), &sink
+	}
+	for path, kind := range map[string]string{"/api/v1/watch-party/ws?room=" + room.RoomCode + "&user=demo": "room_state", "/api/v1/ws/danmaku/42": "room_stats"} {
+		t.Run(kind+"/invalid", func(t *testing.T) {
+			h, sink := logged()
+			before := accessHTTP(t, base, "GET", path, "")
+			after := accessHTTP(t, h, "GET", path, "")
+			if before.status != 400 || before.body == "" || !reflect.DeepEqual(before, after) {
+				t.Fatalf("before=%+v after=%+v", before, after)
+			}
+			if entry := sink.get(t, 1); entry["status"] != float64(after.status) || entry["outcome"] != "upgrade_failed" {
+				t.Fatal(entry)
+			}
+		})
+		t.Run(kind+"/write_failure", func(t *testing.T) {
+			h, sink := logged()
+			r := httptest.NewRequest("GET", path, nil)
+			r.Header.Set("Upgrade", "websocket")
+			r.Header.Set("Connection", "upgrade")
+			r.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+			r.Header.Set("Sec-WebSocket-Version", "13")
+			h.ServeHTTP(failedHijackWrite{httptest.NewRecorder()}, r)
+			if v := sink.get(t, 1); v["outcome"] != "upgrade_failed" || v["status"] != nil {
+				t.Fatal(v)
+			}
+		})
+		t.Run(kind+"/exchange", func(t *testing.T) {
+			h, sink := logged()
+			done := make(chan struct{}, 2)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				h.ServeHTTP(w, r)
+				done <- struct{}{}
+			}))
+			t.Cleanup(srv.Close)
+			count := 0
+			dial := func() *websocket.Conn {
+				t.Helper()
+				c, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+path, nil)
+				if err != nil {
+					t.Fatal(err, resp)
+				}
+				count++
+				t.Cleanup(func() {
+					c.Close()
+					select {
+					case <-done:
+					case <-time.After(3 * time.Second):
+						t.Fatal("socket handler did not return")
+					}
+					sink.get(t, count)
+				})
+				c.SetReadDeadline(time.Now().Add(3 * time.Second))
+				var frame struct {
+					Type string `json:"type"`
+				}
+				if err := c.ReadJSON(&frame); err != nil || frame.Type != kind {
+					t.Fatal(err, frame)
+				}
+				if v := sink.get(t, count); v["status"] != float64(101) || v["outcome"] != "upgraded" {
+					t.Fatal(v)
+				}
+				return c
+			}
+			sender := dial()
+			if kind == "room_stats" {
+				peer := dial()
+				ctrl := SyncControlPayload{Action: "seek", PositionMs: 42000, Sender: "host"}
+				if err := sender.WriteJSON(wsInboundFrame{Type: "sync_state", Sync: &ctrl}); err != nil {
+					t.Fatal(err)
+				}
+				var frame wsOutboundFrame
+				if err := peer.ReadJSON(&frame); err != nil || frame.Type != "sync_state" || frame.Sync == nil || *frame.Sync != ctrl {
+					t.Fatal(err, frame)
+				}
+			} else {
+				if err := sender.WriteJSON(watchPartyInbound{Type: "chat", Content: "hello"}); err != nil {
+					t.Fatal(err)
+				}
+				var frame watchPartyOutbound
+				if err := sender.ReadJSON(&frame); err != nil || frame.Type != "chat" || frame.Chat == nil ||
+					frame.Chat.Sender != "demo" || frame.Chat.Content != "hello" {
+					t.Fatal(err, frame)
+				}
+			}
+		})
 	}
 }

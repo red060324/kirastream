@@ -25,9 +25,10 @@ type accessRecord struct {
 
 type accessWriter struct {
 	http.ResponseWriter
-	record   accessRecord
-	logger   *log.Logger
-	finished bool
+	record      accessRecord
+	logger      *log.Logger
+	finished    bool
+	writeFailed bool
 }
 
 func requestRoute(mux *http.ServeMux, r *http.Request) string {
@@ -71,7 +72,7 @@ func WithAccessLog(mux *http.ServeMux, next http.Handler, logger *log.Logger) ht
 				return
 			}
 			switch {
-			case !returned:
+			case !returned || a.writeFailed:
 				a.finish("aborted")
 			case r.Context().Err() != nil:
 				a.finish("cancelled")
@@ -101,7 +102,11 @@ func (w *accessWriter) Write(p []byte) (int, error) {
 	if w.record.Status == 0 {
 		w.record.Status = http.StatusOK
 	}
-	return w.ResponseWriter.Write(p)
+	n, err := w.ResponseWriter.Write(p)
+	if err != nil {
+		w.writeFailed = true
+	}
+	return n, err
 }
 
 type flushAccess struct{ *accessWriter }
