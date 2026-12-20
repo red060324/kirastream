@@ -19,6 +19,11 @@ Risk: {'high' if high else 'normal'}
 Branch: feat/test
 Base: {case.git('rev-parse','HEAD').strip()}
 
+|来源 ID|性质|原话或约束|出处|
+|---|---|---|---|
+|U-1|目标|补读短段|用户样例|
+|U-2|限制|不改协议|用户样例|
+
 |证据 ID|类型|位置|版本或环境|输入与操作|实际观察|
 |---|---|---|---|---|---|
 |E-1|源码|specs/capabilities/play/spec.md#L1-L3|本地基线|核对读取规则|首段有效|
@@ -32,15 +37,18 @@ Base: {case.git('rev-parse','HEAD').strip()}
 
 
 def record(case, high=False):
+    (case.folder/"review.md").write_text("独立基线: 补读不丢数据\n")
     out = case.cli("check")
     spec = re.search(r"^Digest: (\w+)", out, re.M)[1]
     research = re.search(r"^Research-Digest: (\w+)", out, re.M)[1] if high else None
     review = case.folder / "review.md"
-    lines = [f"Review: INDEPENDENT\nDigest: {spec}\n",
+    scope = re.search(r"^Scope-Digest: (\w+)",out,re.M)[1]
+    lines = [f"独立基线: 补读不丢数据\nReview: INDEPENDENT\nDigest: {spec}\n",
              "|阶段|角色|审阅者|摘要|判断依据与反例|残余风险|结论|",
              "|---|---|---|---|---|---|---|"]
     if high:
         lines.append(f"|调研|调研|reader|{research}|复核对照|手机未知|通过|")
+    lines.append(f"|范围|范围|scope-reader|{scope}|无新增功能|单次样例|通过|")
     lines.append(f"|方案|产品 技术 测试|peer|{spec}|补测丢尾段|等长替换|通过|")
     review.write_text("\n".join(lines) + "\n\n处理见复核表。\n")
     return spec

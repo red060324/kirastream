@@ -41,3 +41,7 @@ Never create a public release as a test. Distinguish local simulation from live 
 ## 5. 调研与复核版本
 
 对照 [调研](../kirastream-research/SKILL.md) 的 R 编号与原始输入，重放能推翻结论的对照，核实报告中的结果独立于预期。按 [Q 标准](../kirastream-spec-review/references/test-review.md) 给出会错误放行的实现。Full 与复杂 Lite 在验收、归档前运行 `make spec-review-check CHANGE=<id>`。对照正式批准记录、实际 diff、未结 Blocker/Major 与限界。调研附件变更重新核实两轮。不得把归档后修改的报告当成先前已经取得的证据。
+
+## 测试边界
+
+从必测和可选测试反查场景、验收、范围与原始依据。对同一 ID 尝试偷换行为，确认独立读者能指出差异。禁止把未确认建议或未知假设藏在断言、夹具阈值或后续任务里。保留有具体回归后果的资源释放、数据保护和边界场景。

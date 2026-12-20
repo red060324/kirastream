@@ -41,9 +41,18 @@ Status: DRAFT
 Base: {self.git("rev-parse", "HEAD").strip()}
 
 现状证据来自读测试。目标是补齐短段，非目标是放松起点。自审反例为直接忽略短段。
-|AC|操作|能力 ID|行为全文|
+|来源 ID|性质|原话或约束|出处|
 |---|---|---|---|
-|AC-1|MODIFIED|play.read|新读法|
+|U-1|目标|补读短段|用户样例|
+|U-2|限制|不改协议|用户样例|
+
+|范围 ID|类型|行为|依据|删除后果|更小替代|用户确认|
+|---|---|---|---|---|---|---|
+|I-1|USER|补读范围|U-1|丢内容|仅补缺口|无|
+
+|AC|操作|能力 ID|行为全文|范围 ID|
+|---|---|---|---|---|
+|AC-1|MODIFIED|play.read|新读法|I-1|
 |场景 ID|AC|类型|前提|触发|预期|
 |---|---|---|---|---|---|
 |S-1|AC-1|正常|有效|读取|完整|
@@ -91,7 +100,7 @@ Base: {self.git("rev-parse", "HEAD").strip()}
         self.fixture()
         self.assertIn("旧读法", self.cli("diff"))
         for file, old, new, key in [
-            (self.spec, "|AC-1|MODIFIED", "|AC-1|MODIFIED|play.new|新增|\n|AC-1|MODIFIED", "AC-1"),
+            (self.spec, "|AC-1|MODIFIED", "|AC-1|MODIFIED|play.new|新增|I-1|\n|AC-1|MODIFIED", "AC-1"),
             (self.spec, "S-2", "S-1", "S-1"),
             (self.tasks, "PRE_MERGE", "FOLLOW_UP", "AC-1"),
             (self.tasks, "AC-1", "AC-8", "AC-8"),
@@ -123,7 +132,7 @@ Base: {self.git("rev-parse", "HEAD").strip()}
     def done(self):
         self.spec.write_text(self.spec.read_text().replace("DRAFT","IMPLEMENTED"))
         self.tasks.write_text(self.tasks.read_text().replace("[ ]", "[x]"))
-        digest = re.search("Digest: (\\w+)", self.cli(code=1))[1]
+        digest = re.search(r"^Digest: (\w+)", self.cli(code=1), re.M)[1]
         self.report = self.folder / "report.md"
         self.report.write_text(f"""Digest: {digest}
 |测试 ID|环境|输入|实际输出|证据|结果|
@@ -259,8 +268,8 @@ Base: {self.git("rev-parse", "HEAD").strip()}
     def test_full_and_mixed_delta(self):
         self.fixture()
         s=self.spec.read_text().replace("Lite","Full")
-        s=s.replace("|场景 ID", """|AC-2|ADDED|play.new|新行为|
-|AC-3|REMOVED|play.other|迁移至 play.new|
+        s=s.replace("|场景 ID", """|AC-2|ADDED|play.new|新行为|I-1|
+|AC-3|REMOVED|play.other|迁移至 play.new|I-1|
 |场景 ID""")
         self.spec.write_text(s+"""|S-4|AC-2|正常|原因|操作|结果|
 |S-5|AC-3|边界|旧入口|操作|提示新入口|

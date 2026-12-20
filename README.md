@@ -18,6 +18,8 @@ and the [format and recovery guide](docs/guidance/spec-driven-development.md).
 For Full work start with `research.md` and `make research-check CHANGE=<id>`.
 Review high-risk, performance and architecture research independently before design
 with `make spec-review-check CHANGE=<id> STAGE=research`.
+Before design, record user sources and scope. For Full and elevated Lite, an independent reader first returns a baseline from the original request alone, then checks the proposed scope. Run `make spec-review-check CHANGE=<id> STAGE=scope`. Suggestions require explicit user confirmation before delivery.
+
 Run `make spec-check` and `make spec-diff CHANGE=<id>` on proposals under
 `specs/changes/`. Use `make spec-review-check CHANGE=<id>` for independent
 Full and elevated Lite reviews. Confirm actual user approval separately. Preview verified changes with `make spec-archive CHANGE=<id>`.

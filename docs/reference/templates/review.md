@@ -1,11 +1,13 @@
 # 独立复核记录
 
 Review: SELF
+独立基线: TODO
 Digest: TODO
 
 |阶段|角色|审阅者|摘要|判断依据与反例|残余风险|结论|
 |---|---|---|---|---|---|---|
 |调研|调研|TODO|TODO|TODO|TODO|退回|
+|范围|范围|TODO|TODO|TODO|TODO|退回|
 |方案|产品|TODO|TODO|TODO|TODO|退回|
 |方案|技术|TODO|TODO|TODO|TODO|退回|
 |方案|测试|TODO|TODO|TODO|TODO|退回|

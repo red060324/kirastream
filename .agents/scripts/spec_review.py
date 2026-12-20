@@ -4,6 +4,7 @@ import re
 import subprocess
 from urllib.parse import urlsplit
 
+from spec_scope import sources
 from spec_format import PLACEHOLDER, content, metadata, research_digest, rows, safe, visible
 
 EVIDENCE = "证据 ID|类型|位置|版本或环境|输入与操作|实际观察"
@@ -77,6 +78,8 @@ def research(folder, branch, errors, spec=None):
     if not lines:
         fail(1, "先补充调查和可复查的证据")
         return fields
+    if spec is None:
+        sources(lines, "research.md", errors)
     for n, line in lines:
         if PLACEHOLDER.search(line):
             fail(n, "替换占位符")
@@ -125,25 +128,31 @@ def research(folder, branch, errors, spec=None):
     return fields
 
 
-def reviews(folder, fields, errors, digest=None):
-    """No design digest means that the proposal does not exist yet."""
-    first_only = digest is None
+def reviews(folder, fields, errors, digest=None, scope=None):
+    """Check only rounds that have been reached."""
+    first_only = scope is None and digest is None
     required = {"调研"} if needs_first(fields) else set()
-    if not first_only:
+    if scope is not None:
+        required.add("范围")
+    if digest is not None:
         required.add("方案")
     path = folder / "review.md"
     lines = list(visible(content(path)))
     meta = metadata(path)
-    expected = {"调研": research_digest(folder), "方案": digest}
-    roles = {"调研": {"调研"}, "方案": ROLES}
-    seen = {"调研": set(), "方案": set()}
+    expected = {"调研": research_digest(folder), "范围": scope, "方案": digest}
+    roles = {"调研": {"调研"}, "范围": {"范围"}, "方案": ROLES}
+    seen = {stage: set() for stage in roles}
 
     def fail(n, msg):
         errors.append(f"review.md:{n} {msg}")
 
-    if not first_only and (meta.get("review") != "INDEPENDENT" or meta.get("digest") != digest):
+    if digest is not None and (meta.get("review") != "INDEPENDENT" or meta.get("digest") != digest):
         fail(1, "需要 INDEPENDENT 独立复核并核对当前方案摘要")
-    if first_only and required and meta.get("review") != "INDEPENDENT":
+    if scope is not None:
+        baseline = meta.get("独立基线", "")
+        if not baseline or baseline in ("无", "…", "...", "-", "待定") or PLACEHOLDER.search(baseline):
+            fail(1, "先仅据原话形成独立基线，再对照候选")
+    if digest is None and required and meta.get("review") != "INDEPENDENT":
         fail(1, "调研阶段需要 INDEPENDENT 独立复核")
     parsed = set()
     for n, (stage, labels, reader, sha, example, risk, verdict) in rows(lines, ROUNDS, fail):
@@ -151,7 +160,7 @@ def reviews(folder, fields, errors, digest=None):
         if stage not in roles:
             fail(n, "核对评审阶段")
             continue
-        if first_only and stage != "调研":
+        if (first_only and stage != "调研") or (digest is None and stage == "方案"):
             continue
         if reader.casefold() in ("self", "作者", "本人", "主代理") or verdict != "通过":
             fail(n, f"{stage} 需要独立审阅者明确通过")
@@ -174,7 +183,7 @@ def reviews(folder, fields, errors, digest=None):
         if not re.fullmatch(r"REV-[1-9]\d*", key) or key in ids or stage not in roles:
             fail(n, f"{key} 核对问题编号和阶段")
         ids.add(key)
-        if first_only and stage != "调研":
+        if (first_only and stage != "调研") or (digest is None and stage == "方案"):
             continue
         if severity not in ("Blocker", "Major", "Minor", "Suggestion"):
             fail(n, f"{key} 核对严重性")
@@ -186,7 +195,7 @@ def reviews(folder, fields, errors, digest=None):
     for n, line in lines:
         if n in parsed:
             continue
-        if re.match(r"^\|?\s*(?:REV-\d+|方案|调研)\s*\|", line):
+        if re.match(r"^\|?\s*(?:REV-\d+|方案|范围|调研)\s*\|", line):
             fail(n, "未解析的评审记录，核对表头和空行")
         if re.match(r"^[-*# ]*(?:Blocker|Major)\b", line, re.I):
             fail(n, "严重意见须写入评审问题表，逐项处理")
