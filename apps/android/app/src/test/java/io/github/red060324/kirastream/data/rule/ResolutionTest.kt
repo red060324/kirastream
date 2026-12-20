@@ -64,8 +64,10 @@ class ResolutionTest {
     @Test fun localOutcomesDoNotClaimHttpOrPlayback() {
         assertFalse(CandidateResult.Missing.message.contains("超时"))
         assertTrue(CandidateResult.TimedOut.message.contains("超时"))
-        val entry = RuleDiagnosticEntry("time","嗅探","name","GET","",0,15,"已取得候选")
-        assertFalse(entry.statusLabel.contains("HTTP"))
-        assertEquals("HTTP 408",entry.copy(stage="搜索",statusCode=408).statusLabel)
+        val timeline = DiagnosticTimeline()
+        timeline.record("rule", DiagnosticEvent.Candidate, null, 200)
+        assertFalse(timeline.entries.value.first().summary.contains("HTTP"))
+        timeline.record("rule", DiagnosticEvent.SearchError, null, 408)
+        assertTrue(timeline.entries.value.first().summary.contains("HTTP 408"))
     }
 }

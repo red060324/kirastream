@@ -23,6 +23,7 @@ data class PlaybackLaunchPayload(
     val initialEpisodeIndex: Int = 0,
     val initialPositionMs: Long = 0L,
     val watchRoomCode: String? = null,
+    val diagnosticOperation: io.github.red060324.kirastream.data.rule.DiagnosticOperation? = null,
 )
 
 /**

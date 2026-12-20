@@ -279,7 +279,8 @@ fun DetailScreen(
         scope.launch {
             inlineSheetNotice = null
             loadingPlaylistMsg = "正在获取「${rule.name}」播放列表…"
-            ruleEngine.fetchChapterRoads(rule, detailUrl)
+            val operation = ruleEngine.diagnostics.begin()
+            ruleEngine.fetchChapterRoads(rule, detailUrl, operation)
                 .onSuccess { roads ->
                     loadingPlaylistMsg = null
                     if (roads.isEmpty()) {
@@ -316,6 +317,7 @@ fun DetailScreen(
                             title = detail.anime.displayTitle,
                             coverUrl = detail.anime.coverUrl,
                             detailUrl = detailUrl,
+                            diagnosticOperation = operation,
                             rule = rule,
                             roads = roads,
                             catalogEpisodes = detail.episodes,
@@ -508,7 +510,7 @@ fun DetailScreen(
     // Dialog: Rule Request Diagnostics (supports filtering by ruleName!)
     if (showDiagnosticsDialog) {
         val shownLogs = if (diagnosticsFilterRule != null) {
-            diagnostics.filter { it.ruleName == diagnosticsFilterRule }
+            diagnostics.filter { it.source == diagnosticsFilterRule }
         } else {
             diagnostics
         }
@@ -539,35 +541,19 @@ fun DetailScreen(
                             ) {
                                 Column(modifier = Modifier.padding(10.dp)) {
                                     Text(
-                                        text = "[${log.time}] ${log.ruleName} · ${log.stage} (${log.durationMs}ms)",
+                                        text = log.heading,
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold,
                                     )
                                     Text(
-                                        text = "${log.statusLabel} -> ${log.outcome}",
+                                        text = log.summary,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = if (log.statusCode in 200..299 && !log.outcome.startsWith("0 条")) {
+                                        color = if (!log.failed) {
                                             MaterialTheme.colorScheme.primary
                                         } else {
                                             MaterialTheme.colorScheme.error
                                         },
                                     )
-                                    Text(
-                                        text = "${log.method} ${log.url}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (log.snippet.isNotBlank()) {
-                                        Text(
-                                            text = log.snippet,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
                                 }
                             }
                         }
@@ -578,9 +564,7 @@ fun DetailScreen(
                 TextButton(
                     onClick = {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val text = shownLogs.joinToString("\n\n") {
-                            "[${it.time}] ${it.ruleName} ${it.stage}\n${it.method} ${it.url}\n${it.statusLabel} -> ${it.outcome}\n${it.snippet}"
-                        }
+                        val text = shownLogs.joinToString("\n\n") { it.export() }
                         cm?.setPrimaryClip(ClipData.newPlainText("KiraStream 规则诊断", text))
                     },
                 ) { Text("复制日志") }

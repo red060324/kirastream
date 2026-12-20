@@ -315,6 +315,15 @@ fun PlayerScreen(
     var activeStreamHeaders by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var activeStreamUseHls by remember { mutableStateOf(false) }
 
+    val playbackLog = remember(exoPlayer, ruleEngine) {
+        ruleEngine?.let { PlaybackDiagnostics(it.diagnostics) }
+    }
+    DisposableEffect(exoPlayer, playbackLog) {
+        playbackLog?.let { exoPlayer.addAnalyticsListener(it) }
+        onDispose { playbackLog?.let { exoPlayer.removeAnalyticsListener(it) } }
+    }
+    var initialOperation by remember(payload) { mutableStateOf(payload.diagnosticOperation) }
+
     fun currentMedia() = stillSelected() && progress.isCurrent(exoPlayer.currentMediaItem?.localConfiguration?.tag)
 
     fun loadStreamWithMode(
@@ -376,6 +385,7 @@ fun PlayerScreen(
 
         val tag = Any()
         val itemBuilder = MediaItem.Builder().setUri(url).setTag(tag)
+        playbackLog?.loading()?.let { itemBuilder.setMediaId(it) }
         if (useHls) {
             itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
@@ -403,6 +413,9 @@ fun PlayerScreen(
     // Kazumi-style in-player episode resolution: sniffing runs right here so episode/road switching is seamless
     LaunchedEffect(payload, selectedRoadIndex, selectedEpisodeIndex, resolveNonce) {
         progress.invalidate(activeEpisodeId)
+        val operation = initialOperation ?: ruleEngine?.diagnostics?.begin()
+        initialOperation = null
+        playbackLog?.select(rule?.name.orEmpty(), operation)
         autoFallbackStep = 0
         isAutoRetrying = false
         val ep = activeEpisodeObj
@@ -420,6 +433,7 @@ fun PlayerScreen(
                 rule = rule,
                 adBlockerEnabled = adBlockerEnabled,
                 ruleEngine = ruleEngine,
+                operation = operation,
             )
             if (!stillSelected()) return@LaunchedEffect
             isSniffing = false
@@ -589,19 +603,6 @@ fun PlayerScreen(
             }
         }
         val listener = object : Player.Listener {
-            override fun onRenderedFirstFrame() {
-                if (resolvedStreamUrl.isBlank() || isSniffing) return
-                ruleEngine?.recordDiagnostic(
-                    stage = "播放",
-                    ruleName = rule?.name ?: "ExoPlayer",
-                    method = "PLAYER",
-                    url = "",
-                    statusCode = 0,
-                    durationMs = 0L,
-                    outcome = "已出帧",
-                )
-            }
-
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (!currentMedia()) return
                 isBuffering = playbackState == Player.STATE_BUFFERING
@@ -653,16 +654,6 @@ fun PlayerScreen(
                 val httpCode = rangeFailure?.code ?: generateSequence(cause) { it.cause }
                     .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
                     .firstOrNull()?.responseCode ?: 0
-                ruleEngine?.recordDiagnostic(
-                    stage = "播放(${activeRetryMode.label})",
-                    ruleName = rule?.name ?: "ExoPlayer",
-                    method = "GET",
-                    url = resolvedStreamUrl,
-                    statusCode = httpCode,
-                    durationMs = 0L,
-                    outcome = "${error.errorCodeName}: ${cause?.message ?: error.message}",
-                    rawBody = "Referer=$resolvedReferer",
-                )
                 // Silent automatic 2-step smart fallback (no extra overlapping toast popups!):
                 if (autoFallbackStep == 0 && (httpCode == 403 || httpCode == 401 || httpCode == 400)) {
                     autoFallbackStep = 1

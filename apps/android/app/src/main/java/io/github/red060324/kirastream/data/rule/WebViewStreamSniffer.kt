@@ -445,6 +445,7 @@ object WebViewStreamSniffer {
         adBlockerEnabled: Boolean = true,
         timeoutMs: Long = 15_000L,
         ruleEngine: KazumiRuleEngine? = null,
+        operation: DiagnosticOperation? = null,
     ): CandidateResult {
         val startMs = System.currentTimeMillis()
         val ruleReferer = rule.referer.trim()
@@ -493,19 +494,14 @@ object WebViewStreamSniffer {
                 CandidateResult.PageFailure
             }
         }
-        val method = when {
-            direct -> "DIRECT"
-            url != null -> "DECODE"
-            else -> "PAGE"
+        val event = when (result) {
+            is CandidateResult.Found -> DiagnosticEvent.Candidate
+            CandidateResult.TimedOut -> DiagnosticEvent.TimedOut
+            CandidateResult.Missing -> DiagnosticEvent.NoCandidate
+            CandidateResult.PageFailure -> DiagnosticEvent.PageError
         }
-        ruleEngine?.recordDiagnostic(
-            stage = "嗅探($method)",
-            ruleName = rule.name,
-            method = method,
-            url = episodePageUrl,
-            statusCode = 0,
-            durationMs = System.currentTimeMillis() - startMs,
-            outcome = result.message,
+        ruleEngine?.diagnostics?.record(
+            rule.name, event, operation, durationMs = System.currentTimeMillis() - startMs,
         )
         return result
     }

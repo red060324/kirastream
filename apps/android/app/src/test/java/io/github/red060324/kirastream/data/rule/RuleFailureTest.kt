@@ -29,6 +29,6 @@ class RuleFailureTest {
         assertThrows(IllegalArgumentException::class.java) { ApiRuleExtractor.parseChapters("{", ApiChapterConfig(), host) }
         val server = engine(408,"not-json")
         assertTrue(server.search(api,"a").isFailure)
-        assertTrue(server.diagnosticsFlow.value.single().statusLabel.contains("HTTP 408"))
+        assertTrue(server.diagnosticsFlow.value.single().summary.contains("HTTP 408"))
     }
 }

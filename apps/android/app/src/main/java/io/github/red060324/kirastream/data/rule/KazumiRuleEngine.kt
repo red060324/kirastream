@@ -1,35 +1,13 @@
 package io.github.red060324.kirastream.data.rule
 
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.concurrent.TimeUnit
-
-data class RuleDiagnosticEntry(
-    val time: String,
-    val stage: String, // "搜索" | "选集" | "嗅探" | "仓库"
-    val ruleName: String,
-    val method: String,
-    val url: String,
-    val statusCode: Int,
-    val durationMs: Long,
-    val outcome: String,
-    val snippet: String = "",
-) {
-    val statusLabel: String
-        get() = if (statusCode in 100..599) "HTTP $statusCode" else "本地"
-}
 
 class KazumiRuleEngine(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -39,43 +17,10 @@ class KazumiRuleEngine(
         .followRedirects(true)
         .build(),
 ) {
-    private val _diagnosticsFlow = MutableStateFlow<List<RuleDiagnosticEntry>>(emptyList())
-    val diagnosticsFlow: StateFlow<List<RuleDiagnosticEntry>> = _diagnosticsFlow.asStateFlow()
+    internal val diagnostics = DiagnosticTimeline()
+    val diagnosticsFlow = diagnostics.entries
 
-    fun recordDiagnostic(
-        stage: String,
-        ruleName: String,
-        method: String,
-        url: String,
-        statusCode: Int,
-        durationMs: Long,
-        outcome: String,
-        rawBody: String = "",
-    ) {
-        val nowStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-        val cleanedSnippet = rawBody
-            .replace(Regex("""\s+"""), " ")
-            .trim()
-            .take(220)
-        val entry = RuleDiagnosticEntry(
-            time = nowStr,
-            stage = stage,
-            ruleName = ruleName,
-            method = method,
-            url = url,
-            statusCode = statusCode,
-            durationMs = durationMs,
-            outcome = outcome,
-            snippet = cleanedSnippet,
-        )
-        _diagnosticsFlow.update { prev ->
-            (listOf(entry) + prev).take(40)
-        }
-    }
-
-    fun clearDiagnostics() {
-        _diagnosticsFlow.value = emptyList()
-    }
+    fun clearDiagnostics() = diagnostics.clear()
 
     private fun resolveUserAgentFor(rule: KazumiRule, url: String): String {
         WebViewCookieJar.getVerifiedUserAgent(url)?.let { return it }
@@ -92,23 +37,18 @@ class KazumiRuleEngine(
     suspend fun search(rule: KazumiRule, keyword: String): Result<List<RuleSearchHit>> =
         withContext(Dispatchers.IO) {
             val startMs = System.currentTimeMillis()
-            var targetUrl = rule.baseURL
-            var method = if (rule.usePost) "POST" else "GET"
+            val started = diagnostics.begin()
             var statusCode = 0
-            var rawBody = ""
 
             runCatching {
                 if (rule.searchMode == "api" && rule.searchApiConfig != null) {
-                    method = rule.searchApiConfig.request.method.uppercase()
-                    val (url, code, body) = executeApiRequestDetailed(
+                    val (_, code, body) = executeApiRequestDetailed(
                         reqCfg = rule.searchApiConfig.request,
                         vars = mapOf("keyword" to keyword.trim()),
                         rule = rule,
                         onResponse = { statusCode = it },
                     )
-                    targetUrl = url
                     statusCode = code
-                    rawBody = body
                     val hits = ApiRuleExtractor.parseSearch(
                         rawJson = body,
                         config = rule.searchApiConfig,
@@ -116,15 +56,9 @@ class KazumiRuleEngine(
                         baseUrl = rule.baseURL,
                         resolveAsUrl = rule.chapterMode != "api",
                     )
-                    recordDiagnostic(
-                        stage = "搜索(API)",
-                        ruleName = rule.name,
-                        method = method,
-                        url = targetUrl,
-                        statusCode = statusCode,
-                        durationMs = System.currentTimeMillis() - startMs,
-                        outcome = buildOutcomeHint(hits.size, rawBody),
-                        rawBody = rawBody,
+                    diagnostics.record(
+                        rule.name, if (hits.isEmpty()) DiagnosticEvent.Empty else DiagnosticEvent.Hits,
+                        started, statusCode, System.currentTimeMillis() - startMs,
                     )
                     hits
                 } else {
@@ -143,85 +77,59 @@ class KazumiRuleEngine(
                     if (rule.usePost && rule.searchURL.contains("?")) {
                         val endpoint = rule.searchURL.substringBefore("?")
                         val formBody = rule.searchURL.substringAfter("?").replace("@keyword", encodedKw)
-                        targetUrl = endpoint
-                        method = "POST"
                         reqBuilder.url(endpoint)
                             .post(formBody.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
                     } else {
-                        targetUrl = rule.searchURL.replace("@keyword", encodedKw)
-                        method = "GET"
-                        reqBuilder.url(targetUrl).get()
+                        reqBuilder.url(candidateUrl).get()
                     }
 
                     httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                         statusCode = resp.code
-                        rawBody = resp.body?.string().orEmpty()
+                        val rawBody = resp.body?.string().orEmpty()
                         if (!resp.isSuccessful) error("HTTP ${resp.code}")
                         val hits = KazumiHtmlExtractor.parseSearchResults(rawBody, rule)
-                        recordDiagnostic(
-                            stage = "搜索(XPath)",
-                            ruleName = rule.name,
-                            method = method,
-                            url = targetUrl,
-                            statusCode = statusCode,
-                            durationMs = System.currentTimeMillis() - startMs,
-                            outcome = buildOutcomeHint(hits.size, rawBody),
-                            rawBody = rawBody,
+                        diagnostics.record(
+                            rule.name, if (hits.isEmpty()) DiagnosticEvent.Empty else DiagnosticEvent.Hits,
+                            started, statusCode, System.currentTimeMillis() - startMs,
                         )
                         hits
                     }
                 }
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err
-                recordDiagnostic(
-                    stage = "搜索",
-                    ruleName = rule.name,
-                    method = method,
-                    url = targetUrl,
-                    statusCode = statusCode,
-                    durationMs = System.currentTimeMillis() - startMs,
-                    outcome = "失败: ${err.message ?: err.javaClass.simpleName}",
-                    rawBody = rawBody,
+                diagnostics.record(
+                    rule.name, if (statusCode == 0 && err is java.io.IOException) DiagnosticEvent.ConnectionFailed else DiagnosticEvent.SearchError,
+                    started, statusCode, System.currentTimeMillis() - startMs,
                 )
             }
         }
 
-    suspend fun fetchChapterRoads(rule: KazumiRule, detailUrl: String): Result<List<RuleChapterRoad>> =
+    suspend fun fetchChapterRoads(
+        rule: KazumiRule,
+        detailUrl: String,
+        operation: DiagnosticOperation = diagnostics.begin(),
+    ): Result<List<RuleChapterRoad>> =
         withContext(Dispatchers.IO) {
             val startMs = System.currentTimeMillis()
-            var targetUrl = detailUrl
-            var method = "GET"
             var statusCode = 0
-            var rawBody = ""
 
             runCatching {
                 if (rule.chapterMode == "api" && rule.chapterApiConfig != null) {
-                    method = rule.chapterApiConfig.request.method.uppercase()
-                    val (url, code, body) = executeApiRequestDetailed(
+                    val (_, code, body) = executeApiRequestDetailed(
                         reqCfg = rule.chapterApiConfig.request,
                         vars = mapOf("source" to detailUrl, "url" to detailUrl),
                         rule = rule,
                         onResponse = { statusCode = it },
                     )
-                    targetUrl = url
                     statusCode = code
-                    rawBody = body
                     val roads = ApiRuleExtractor.parseChapters(body, rule.chapterApiConfig, rule.baseURL)
-                    val epTotal = roads.sumOf { it.episodes.size }
-                    recordDiagnostic(
-                        stage = "选集(API)",
-                        ruleName = rule.name,
-                        method = method,
-                        url = targetUrl,
-                        statusCode = statusCode,
-                        durationMs = System.currentTimeMillis() - startMs,
-                        outcome = "解析到 ${roads.size} 条线路 / 共 $epTotal 集",
-                        rawBody = rawBody,
+                    diagnostics.record(
+                        rule.name, if (roads.any { it.episodes.isNotEmpty() }) DiagnosticEvent.Chapters else DiagnosticEvent.NoChapters,
+                        operation, statusCode, System.currentTimeMillis() - startMs,
                     )
                     roads
                 } else {
                     val normalizedDetailUrl = KazumiHtmlExtractor.resolveUrl(rule.baseURL, detailUrl)
-                    targetUrl = normalizedDetailUrl
                     val req = Request.Builder()
                         .url(normalizedDetailUrl)
                         .header("User-Agent", resolveUserAgentFor(rule, normalizedDetailUrl))
@@ -233,52 +141,24 @@ class KazumiRuleEngine(
 
                     httpClient.newCall(req).execute().use { resp ->
                         statusCode = resp.code
-                        rawBody = resp.body?.string().orEmpty()
+                        val rawBody = resp.body?.string().orEmpty()
                         if (!resp.isSuccessful) error("HTTP ${resp.code}")
                         val roads = KazumiHtmlExtractor.parseChapterRoads(rawBody, rule)
-                        val epTotal = roads.sumOf { it.episodes.size }
-                        recordDiagnostic(
-                            stage = "选集(XPath)",
-                            ruleName = rule.name,
-                            method = "GET",
-                            url = detailUrl,
-                            statusCode = statusCode,
-                            durationMs = System.currentTimeMillis() - startMs,
-                            outcome = "解析到 ${roads.size} 条线路 / 共 $epTotal 集",
-                            rawBody = rawBody,
+                        diagnostics.record(
+                            rule.name, if (roads.any { it.episodes.isNotEmpty() }) DiagnosticEvent.Chapters else DiagnosticEvent.NoChapters,
+                            operation, statusCode, System.currentTimeMillis() - startMs,
                         )
                         roads
                     }
                 }
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err
-                recordDiagnostic(
-                    stage = "选集",
-                    ruleName = rule.name,
-                    method = method,
-                    url = targetUrl,
-                    statusCode = statusCode,
-                    durationMs = System.currentTimeMillis() - startMs,
-                    outcome = "失败: ${err.message ?: err.javaClass.simpleName}",
-                    rawBody = rawBody,
+                diagnostics.record(
+                    rule.name, DiagnosticEvent.ChapterError,
+                    operation, statusCode, System.currentTimeMillis() - startMs,
                 )
             }
         }
-
-    private fun buildOutcomeHint(hitCount: Int, rawBody: String): String {
-        if (hitCount > 0) return "命中 $hitCount 条"
-        val lower = rawBody.lowercase()
-        return when {
-            lower.contains("cf-turnstile") || lower.contains("just a moment") || lower.contains("cloudflare") ->
-                "0 条（疑似触发 Cloudflare 人机验证，可点「浏览器打开」确认）"
-            lower.contains("验证码") || lower.contains("captcha") || lower.contains("访问过于频繁") ->
-                "0 条（站点要求输入验证码或触发反爬频率限制）"
-            rawBody.isBlank() ->
-                "0 条（站点返回空响应）"
-            else ->
-                "0 条（可尝试点击上方简称/改词重搜）"
-        }
-    }
 
     private fun executeApiRequestDetailed(
         reqCfg: ApiRequestConfig,
@@ -340,6 +220,7 @@ class KazumiRuleEngine(
     suspend fun fetchRawText(url: String): Result<String> =
         withContext(Dispatchers.IO) {
             val startMs = System.currentTimeMillis()
+            val started = diagnostics.begin()
             var code = 0
             runCatching {
                 val req = Request.Builder()
@@ -353,14 +234,10 @@ class KazumiRuleEngine(
                     resp.body?.string().orEmpty()
                 }
             }.onFailure { err ->
-                recordDiagnostic(
-                    stage = "仓库",
-                    ruleName = "RemoteRepo",
-                    method = "GET",
-                    url = url.trim(),
-                    statusCode = code,
-                    durationMs = System.currentTimeMillis() - startMs,
-                    outcome = "拉取失败: ${err.message}",
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                diagnostics.record(
+                    "", DiagnosticEvent.RepositoryError,
+                    started, code, System.currentTimeMillis() - startMs,
                 )
             }
         }

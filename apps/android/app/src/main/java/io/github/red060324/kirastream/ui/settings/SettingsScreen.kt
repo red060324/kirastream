@@ -790,7 +790,7 @@ fun SettingsDetailSubScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = "最近规则请求诊断日志 (${diagnostics.size})",
+                                text = "本次运行的诊断记录 (${diagnostics.size})",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.primary,
                             )
@@ -799,9 +799,7 @@ fun SettingsDetailSubScreen(
                                     TextButton(
                                         onClick = {
                                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                            val txt = diagnostics.joinToString("\n\n") {
-                                                "[${it.time}] ${it.ruleName} ${it.stage} -> ${it.statusLabel} (${it.durationMs}ms)\n${it.url}\n${it.outcome}"
-                                            }
+                                            val txt = diagnostics.joinToString("\n\n") { it.export() }
                                             cm?.setPrimaryClip(ClipData.newPlainText("KiraStream 诊断", txt))
                                         },
                                     ) { Text("复制") }
@@ -824,25 +822,18 @@ fun SettingsDetailSubScreen(
                         items(diagnostics) { log ->
                             Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
                                 Text(
-                                    text = "[${log.time}] ${log.ruleName} · ${log.stage} (${log.durationMs}ms)",
+                                    text = log.heading,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    text = "${log.statusLabel} · ${log.outcome}",
+                                    text = log.summary,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (log.statusCode in 200..299 && !log.outcome.startsWith("0 条")) {
+                                    color = if (!log.failed) {
                                         MaterialTheme.colorScheme.primary
                                     } else {
                                         MaterialTheme.colorScheme.error
                                     },
-                                )
-                                Text(
-                                    text = "${log.method} ${log.url}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             HorizontalDivider(
