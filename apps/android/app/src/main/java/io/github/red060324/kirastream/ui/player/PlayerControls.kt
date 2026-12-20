@@ -150,14 +150,15 @@ internal fun playerClock(ms: Long): String {
 @Composable
 internal fun VideoControls(
     player: Player, title: String, fullscreen: Boolean, busy: Boolean,
-    speed: Float, danmaku: Boolean, onSpeed: () -> Unit, onDanmaku: () -> Unit,
+    speed: Float, danmaku: Boolean, onSpeed: (Float) -> Unit, onDanmaku: () -> Unit,
     onSettings: () -> Unit, onSend: () -> Unit,
     onPrevious: (() -> Unit)?, onNext: (() -> Unit)?, onFullscreen: () -> Unit,
     onPip: () -> Unit, onSkip: () -> Unit, onRetry: () -> Unit,
 ) {
     var visible by remember(fullscreen) { mutableStateOf(!fullscreen) }
     var revision by remember { mutableIntStateOf(0) }
-    var menuOpen by remember { mutableStateOf(false) }
+    var speedOpen by remember(fullscreen) { mutableStateOf(false) }
+    var menuOpen by remember(fullscreen) { mutableStateOf(false) }
     var preview by remember { mutableStateOf<Float?>(null) }
     var playing by remember { mutableStateOf(player.wantsPlay()) }
     var duration by remember { mutableLongStateOf(player.duration.coerceAtLeast(0L)) }
@@ -172,8 +173,8 @@ internal fun VideoControls(
         player.addListener(listener)
         onDispose { player.removeListener(listener) }
     }
-    LaunchedEffect(visible, revision, menuOpen, preview != null, busy, fullscreen) {
-        if (visible && !menuOpen && preview == null && !busy) {
+    LaunchedEffect(visible, revision, menuOpen, speedOpen, preview != null, busy, fullscreen) {
+        if (visible && !menuOpen && !speedOpen && preview == null && !busy) {
             delay(3500)
             visible = false
         }
@@ -254,7 +255,23 @@ internal fun VideoControls(
                                 Icon(if (danmaku) Icons.Default.Subtitles else Icons.Default.SubtitlesOff,
                                     if (danmaku) "关闭弹幕" else "打开弹幕")
                             }
-                            TextButton(onClick = { revision++; onSpeed() }) { Text("${speed}x", color = Color.White) }
+                            Box {
+                                TextButton(onClick = { if (!menuOpen) speedOpen = true }) {
+                                    Text("${speed}×", color = Color.White)
+                                }
+                                DropdownMenu(expanded = speedOpen, onDismissRequest = { speedOpen = false }) {
+                                    PLAYER_SPEEDS.forEach { option ->
+                                        DropdownMenuItem(
+                                            text = { Text("${option}×") },
+                                            trailingIcon = { if (speed == option) Text("✓") },
+                                            onClick = {
+                                                speedOpen = false
+                                                selectedSpeed(speed, option)?.let(onSpeed)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
                             IconButton(onClick = onFullscreen) {
                                 Icon(if (fullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
                                     if (fullscreen) "退出全屏" else "全屏")
@@ -274,3 +291,6 @@ internal fun VideoControls(
         }
     }
 }
+
+internal fun selectedSpeed(current: Float, choice: Float?): Float? =
+    choice?.takeIf { it != current && it in PLAYER_SPEEDS }
