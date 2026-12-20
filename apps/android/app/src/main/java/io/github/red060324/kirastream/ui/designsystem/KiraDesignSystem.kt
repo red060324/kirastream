@@ -248,6 +248,7 @@ fun KiraAnimeGridCard(
     posterId: Long = 0L,
     title: String,
     subtitle: String = "",
+    airDate: String = "",
     coverUrl: String,
     rating: Double = 0.0,
     badgeText: String? = null,
@@ -344,12 +345,15 @@ fun KiraAnimeGridCard(
             minLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        if (subtitle.isNotBlank()) {
+        if (airDate.isNotBlank() || subtitle.isNotBlank()) {
+            // Offer a break after the year so enlarged dates keep month and day together.
+            val isDate = airDate.isNotBlank()
             Text(
-                text = subtitle,
+                text = if (isDate) airDate.replaceFirst("-", "-\u200B") else subtitle,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                softWrap = true,
+                maxLines = if (isDate) Int.MAX_VALUE else 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
