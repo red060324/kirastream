@@ -29,7 +29,7 @@ class PlaybackProgressTest {
         assertFalse(progress.confirm(0, ready = false))
         assertEquals(target, progress.requestResume())
         assertFalse(progress.confirm(target, ready = true))
-        val seek = progress.onSeek(target)
+        val seek = progress.onSeek(0, target)
         seek.onFrameMetadata(0, 2)
         progress.onRenderedFrame(media, 2, target)
         assertFalse(progress.confirm(target, ready = true))
@@ -44,7 +44,7 @@ class PlaybackProgressTest {
     @Test fun waitsForThisSeekAndFrameThenResumesNormalProgress() {
         val opening = progress.open(episode, media)
         assertEquals(target, progress.requestResume())
-        val seek = progress.onSeek(target)
+        val seek = progress.onSeek(0, target)
         assertNull(progress.requestResume())
         opening.onFrameMetadata(target, 5)
         progress.onRenderedFrame(media, 5, target)
@@ -70,8 +70,8 @@ class PlaybackProgressTest {
         for (afterSeek in listOf(false, true)) {
             val state = PlaybackProgress(episode, target)
             val opening = state.open(episode, media)
-            val old = if (afterSeek) state.onSeek(state.requestResume()!!) else opening
-            val next = state.onSeek(80_000)
+            val old = if (afterSeek) state.onSeek(0, state.requestResume()!!) else opening
+            val next = state.onSeek(if (afterSeek) target else 0, 80_000)
             old.onFrameMetadata(target, 5)
             state.onRenderedFrame(media, 5, target)
             assertNull(state.requestResume())
@@ -87,7 +87,7 @@ class PlaybackProgressTest {
 
     @Test fun newEpisodeRejectsOldCallbacksAndStopsResuming() {
         progress.open(episode, media)
-        val stale = progress.onSeek(progress.requestResume()!!)
+        val stale = progress.onSeek(0, progress.requestResume()!!)
         val newMedia = Any()
         val next = progress.open(episode + 1, newMedia)
         assertNull(progress.requestResume())
@@ -108,7 +108,7 @@ class PlaybackProgressTest {
         for (explicitFailure in listOf(false, true)) {
             val state = PlaybackProgress(episode, target)
             state.open(episode, media)
-            val old = state.onSeek(state.requestResume()!!)
+            val old = state.onSeek(0, state.requestResume()!!)
             if (explicitFailure) state.invalidate()
             val retry = Any()
             val opening = state.open(episode, retry)
@@ -118,7 +118,7 @@ class PlaybackProgressTest {
             assertFalse(state.confirm(0, true))
             assertNull(state.positionForSave(retry, 0))
             assertEquals(target, state.requestResume())
-            val seek = state.onSeek(target)
+            val seek = state.onSeek(0, target)
             seek.onFrameMetadata(target, 4)
             state.onRenderedFrame(media, 5, target)
             assertFalse(state.confirm(target, true))
@@ -127,6 +127,48 @@ class PlaybackProgressTest {
             assertTrue(state.confirm(target, true))
             assertEquals(435000L, state.positionForSave(retry, 435000))
         }
+    }
+
+    @Test fun endBeforeResumeFrameBlocksAutoplayAndPreservesTargetAcrossRetry() {
+        progress.open(episode, media)
+        assertEquals(target, progress.requestResume())
+        val old = progress.onSeek(0, target)
+        val error = progress.onPlaybackEnded()
+        assertTrue(error != null && error.contains("恢复") && error.contains("重试") && error.contains("切换线路"))
+        assertFalse(progress.isCurrent(media))
+        old.onFrameMetadata(target, 1)
+        progress.onRenderedFrame(media, 2, target)
+        assertFalse(progress.confirm(target, ready = true))
+        assertNull(progress.positionForSave(media, 300_000))
+        advance15Seconds(media, 300_000)
+        assertTrue(local.isEmpty())
+        assertTrue(cloud.isEmpty())
+
+        val retry = Any()
+        progress.open(episode, retry)
+        assertEquals(target, progress.requestResume())
+        val current = progress.onSeek(0, target)
+        current.onFrameMetadata(target, 3)
+        progress.onRenderedFrame(retry, 4, target)
+        assertTrue(progress.confirm(target, ready = true))
+        assertNull(progress.onPlaybackEnded())
+        assertEquals(550_000L, progress.positionForSave(retry, 550_000))
+    }
+
+    @Test fun unchangedSeekKeepsOnlyAnAlreadyConfirmedPositionWritable() {
+        val state = PlaybackProgress(episode, 0)
+        val opening = state.open(episode, media)
+        opening.onFrameMetadata(0, 1)
+        state.onRenderedFrame(media, 1, 0)
+        state.confirm(0, ready = true)
+        assertEquals(0L, state.positionForSave(media, 0))
+
+        assertSame(opening, state.onSeek(0, 0))
+        assertEquals(15_000L, state.positionForSave(media, 15_000))
+        state.onSeek(15_000, 15_001)
+        assertNull(state.positionForSave(media, 15_001))
+        state.onSeek(15_001, 15_001)
+        assertNull(state.positionForSave(media, 15_001))
     }
 
     @Test fun changingEpisodeWhileResolvingAlsoDiscardsOldTarget() {

@@ -46,7 +46,9 @@ internal class PlaybackProgress(private val initialEpisode: Long, initialPositio
         return resumeMs?.also { requested = true }
     }
 
-    fun onSeek(positionMs: Long): Operation {
+    fun onSeek(previousPositionMs: Long, positionMs: Long): Operation {
+        // Media3 can acknowledge an unchanged seek without rendering another first frame.
+        if (canSave && previousPositionMs == positionMs) return operation
         if (!requested) resumeMs = null
         requested = false
         rendered = false
@@ -68,6 +70,13 @@ internal class PlaybackProgress(private val initialEpisode: Long, initialPositio
         resumeMs = null
         canSave = true
         return resumed
+    }
+
+    /** An end before the target frame is a failed resume, even if Media3 reported no error. */
+    fun onPlaybackEnded(): String? {
+        if (resumeMs == null) return null
+        invalidate()
+        return rangeError()
     }
 
     private val operationIsOpening get() = operation.targetMs == null

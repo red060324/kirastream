@@ -609,6 +609,14 @@ fun PlayerScreen(
                     val target = progress.requestResume()
                     if (target != null) exoPlayer.seekTo(target) else confirmProgress()
                 } else if (playbackState == Player.STATE_ENDED) {
+                    val resumeError = progress.onPlaybackEnded()
+                    if (resumeError != null) {
+                        isAutoRetrying = false
+                        playerErrorMsg = resumeError
+                        hlsPrefetcher.stop()
+                        PlaybackTrace.finish("续播失败")
+                        return
+                    }
                     val road = roads.getOrNull(selectedRoadIndex)
                     if (autoPlayNext && road != null && selectedEpisodeIndex + 1 < road.episodes.size) {
                         selectedEpisodeIndex += 1
@@ -705,7 +713,7 @@ fun PlayerScreen(
             ) {
                 if (reason != Player.DISCONTINUITY_REASON_SEEK || !currentMedia()) return
                 if (!progress.isCurrent(newPosition.mediaItem?.localConfiguration?.tag)) return
-                exoPlayer.observeFrames(progress.onSeek(newPosition.positionMs))
+                exoPlayer.observeFrames(progress.onSeek(oldPosition.positionMs, newPosition.positionMs))
                 if (activeStreamUseHls) {
                     hlsPrefetcher.onSeek(newPosition.positionMs)
                 }
