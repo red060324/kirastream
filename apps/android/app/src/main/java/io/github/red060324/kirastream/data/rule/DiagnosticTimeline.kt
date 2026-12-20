@@ -1,6 +1,5 @@
 package io.github.red060324.kirastream.data.rule
 
-import java.io.IOException
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -39,6 +38,7 @@ internal enum class DiagnosticEvent(
 
 class DiagnosticOperation internal constructor(val id: Long, internal val generation: Long)
 
+@ConsistentCopyVisibility
 data class RuleDiagnosticEntry internal constructor(
     val heading: String,
     val summary: String,

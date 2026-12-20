@@ -116,6 +116,7 @@ import io.github.red060324.kirastream.data.remote.CreateWatchPartyRequestDto
 import io.github.red060324.kirastream.data.remote.DanmakuSocketClient
 import io.github.red060324.kirastream.data.remote.WatchPartyClient
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
+import io.github.red060324.kirastream.data.rule.CandidateResult
 import io.github.red060324.kirastream.data.rule.WebViewStreamSniffer
 import io.github.red060324.kirastream.domain.model.CatalogResult
 import io.github.red060324.kirastream.domain.model.DanmakuConstants
@@ -210,7 +211,9 @@ fun PlayerScreen(
     }
 
     // Active resolved stream state
-    var resolvedStreamUrl by remember(payload) { mutableStateOf(payload.streamUrl) }
+    var resolvedStreamUrl by remember(payload, selectedRoadIndex, selectedEpisodeIndex, resolveNonce) {
+        mutableStateOf(if (rule != null && activeEpisodeObj != null) "" else payload.streamUrl)
+    }
     var resolvedReferer by remember(payload) { mutableStateOf(payload.referer.orEmpty()) }
     var resolvedUserAgent by remember(payload) { mutableStateOf(payload.userAgent.orEmpty()) }
     var resolvedCookie by remember(payload) { mutableStateOf(payload.cookie) }
@@ -409,7 +412,7 @@ fun PlayerScreen(
             hlsPrefetcher.stop()
             exoPlayer.stop()
 
-            val sniffed = WebViewStreamSniffer.sniff(
+            val candidate = WebViewStreamSniffer.sniff(
                 context = context,
                 episodePageUrl = ep.url,
                 rule = rule,
@@ -418,7 +421,8 @@ fun PlayerScreen(
                 operation = operation,
             )
             isSniffing = false
-            if (sniffed != null) {
+            if (candidate is CandidateResult.Found) {
+                val sniffed = candidate.media
                 resolvedStreamUrl = sniffed.streamUrl
                 resolvedReferer = sniffed.referer
                 resolvedUserAgent = sniffed.userAgent
@@ -434,7 +438,7 @@ fun PlayerScreen(
                 )
             } else {
                 resolvedStreamUrl = ""
-                playerErrorMsg = "未嗅探到「${ep.title}」视频流（超时 15s），可尝试切换下方线路或重试"
+                playerErrorMsg = "${candidate.message}，可尝试切换下方线路或重试"
             }
         } else if (payload.streamUrl.isNotBlank()) {
             loadStreamWithMode(

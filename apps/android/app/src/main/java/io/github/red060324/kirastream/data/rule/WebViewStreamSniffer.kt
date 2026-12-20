@@ -44,13 +44,10 @@ internal class ActiveSniffSession(
  * Top-level public JS bridge class kept explicitly in ProGuard/R8 so Android WebView reflection
  * always exposes `@JavascriptInterface` methods in minified Release APKs across all frames.
  */
-class KiraSniffJsBridge {
-    @Volatile
-    internal var activeSession: ActiveSniffSession? = null
+class KiraSniffJsBridge internal constructor(private val session: ActiveSniffSession) {
 
     @JavascriptInterface
     fun onM3u8Found(resolvedUrl: String, method: String?, body: String?) {
-        val session = activeSession ?: return
         if (session.deferred.isCompleted) return
         val cleanMethod = method?.trim()?.uppercase().orEmpty().ifEmpty { "GET" }
         val cleanUrl = resolvedUrl.trim()
@@ -64,7 +61,7 @@ class KiraSniffJsBridge {
                 (!cleanUrl.startsWith("http://", ignoreCase = true) && !cleanUrl.startsWith("https://", ignoreCase = true))
             )
 
-        if (needsLocalFile && body != null) {
+        if (needsLocalFile) {
             val baseForSegments = if (cleanUrl.startsWith("http://", ignoreCase = true) ||
                 cleanUrl.startsWith("https://", ignoreCase = true)
             ) {
@@ -100,7 +97,6 @@ class KiraSniffJsBridge {
 
     @JavascriptInterface
     fun onVideoFound(resolvedUrl: String) {
-        val session = activeSession ?: return
         if (session.deferred.isCompleted || resolvedUrl.isBlank()) return
         val cleanUrl = resolvedUrl.trim()
         if (cleanUrl.startsWith("blob:", ignoreCase = true)) return
@@ -118,7 +114,6 @@ class KiraSniffJsBridge {
 
     @JavascriptInterface
     fun onIframeFound(resolvedIframeUrl: String) {
-        val session = activeSession ?: return
         if (session.deferred.isCompleted || resolvedIframeUrl.isBlank()) return
         // Kazumi JSBridgeDebug: decode embedded stream URL from iframe query params without navigating main frame
         WebViewStreamSniffer.decodeVideoSource(resolvedIframeUrl)?.let { decoded ->
@@ -132,21 +127,10 @@ class KiraSniffJsBridge {
     }
 }
 
-/**
- * 1:1 Kotlin alignment with Kazumi's `VideoWebviewAndroidImpl` + `WebViewVideoSourceService`:
- * - Reuses a single persistent headless WebView across episodes (unloading to `about:blank` immediately
- *   on resolve) with `mediaPlaybackRequiresUserGesture = true` & `LOAD_NO_CACHE` so the hidden WebView
- *   never auto-plays video in the background or steals bandwidth from ExoPlayer.
- * - Eliminates premature `shouldInterceptRequest` URL guessing and `.jpg` blocking (many anime HLS streams
- *   disguise `.ts` segments as `.jpg`!).
- * - Resolves relative URLs inside JS against each frame's own `window.location.href` (fixing cross-origin
- *   player iframes) and rewrites `POST` / `Blob` `#EXTM3U` manifests into local `.m3u8` files via
- *   [M3u8LocalRewriter].
- */
+// A bridge belongs to exactly one document lifetime. A late JS call must
+// never be interpreted using the next episode's currently active session.
 object WebViewStreamSniffer {
     private val sniffMutex = Mutex()
-    private var sharedWebView: WebView? = null
-    private val sharedJsBridge = KiraSniffJsBridge()
 
     private val decodeMediaParamRegex = Regex(
         """(https?://[^\s"'<>]*?\.m3u8[^\s"'<>]*)|(https?://[^\s"'<>]*?\.mp4[^\s"'<>]*)""",
@@ -391,8 +375,7 @@ object WebViewStreamSniffer {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun getOrCreateSharedWebView(appContext: Context): WebView {
-        sharedWebView?.let { return it }
+    private fun createWebView(appContext: Context, session: ActiveSniffSession): WebView {
         val wv = WebView(appContext)
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
@@ -414,7 +397,7 @@ object WebViewStreamSniffer {
             }
             userAgentString = KazumiRuleEngine.DEFAULT_BROWSER_UA
         }
-        wv.addJavascriptInterface(sharedJsBridge, "KiraSniff")
+        wv.addJavascriptInterface(KiraSniffJsBridge(session), "KiraSniff")
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             runCatching {
                 WebViewCompat.addDocumentStartJavaScript(
@@ -428,7 +411,7 @@ object WebViewStreamSniffer {
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 if (url != null && !url.startsWith("about:blank") &&
-                    sharedJsBridge.activeSession?.deferred?.isCompleted == false
+                    !session.deferred.isCompleted
                 ) {
                     view?.evaluateJavascript(KAZUMI_UNIFIED_HOOK_SCRIPT, null)
                 }
@@ -437,7 +420,7 @@ object WebViewStreamSniffer {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (url != null && !url.startsWith("about:blank") &&
-                    sharedJsBridge.activeSession?.deferred?.isCompleted == false
+                    !session.deferred.isCompleted
                 ) {
                     view?.evaluateJavascript(KAZUMI_UNIFIED_HOOK_SCRIPT, null)
                 }
@@ -452,7 +435,6 @@ object WebViewStreamSniffer {
                 handler?.proceed()
             }
         }
-        sharedWebView = wv
         return wv
     }
 
@@ -464,95 +446,63 @@ object WebViewStreamSniffer {
         timeoutMs: Long = 15_000L,
         ruleEngine: KazumiRuleEngine? = null,
         operation: DiagnosticOperation? = null,
-    ): SniffedMediaStream? {
+    ): CandidateResult {
         val startMs = System.currentTimeMillis()
         val ruleReferer = rule.referer.trim()
         val verifiedUa = WebViewCookieJar.getVerifiedUserAgent(episodePageUrl)
             ?: WebViewCookieJar.getVerifiedUserAgent(rule.baseURL)
         val resolvedUa = verifiedUa ?: rule.userAgent.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA }
 
-        // 0ms Fast-Path #1: Direct .m3u8 / .mp4 media URL
-        if (KazumiHtmlExtractor.isDirectMediaStreamUrl(episodePageUrl)) {
-            val isHls = episodePageUrl.contains("m3u8", ignoreCase = true)
-            ruleEngine?.diagnostics?.record(
-                rule.name, DiagnosticEvent.Candidate, operation,
-                durationMs = System.currentTimeMillis() - startMs,
+        val direct = KazumiHtmlExtractor.isDirectMediaStreamUrl(episodePageUrl)
+        val url = if (direct) episodePageUrl else decodeVideoSource(episodePageUrl)
+        val result = when {
+            url != null -> CandidateResult.Found(
+                SniffedMediaStream(
+                    streamUrl = url,
+                    referer = ruleReferer,
+                    userAgent = resolvedUa,
+                    isHls = url.contains("m3u8", ignoreCase = true),
+                ),
             )
-            return SniffedMediaStream(
-                streamUrl = episodePageUrl,
-                referer = ruleReferer,
-                userAgent = resolvedUa,
-                isHls = isHls,
-            )
-        }
-
-        // 0ms Fast-Path #2: Wrapper URL with direct media URL in query parameter (e.g. giriGiriLove atom.php?url=...m3u8)
-        decodeVideoSource(episodePageUrl)?.let { decodedStream ->
-            val isHls = decodedStream.contains("m3u8", ignoreCase = true)
-            ruleEngine?.diagnostics?.record(
-                rule.name, DiagnosticEvent.Candidate, operation,
-                durationMs = System.currentTimeMillis() - startMs,
-            )
-            return SniffedMediaStream(
-                streamUrl = decodedStream,
-                referer = ruleReferer,
-                userAgent = resolvedUa,
-                isHls = isHls,
-            )
-        }
-
-        if (!rule.useWebview) {
-            ruleEngine?.diagnostics?.record(rule.name, DiagnosticEvent.NoCandidate, operation)
-            return null
-        }
-
-        val appCtx = context.applicationContext
-        return sniffMutex.withLock {
-            withContext(Dispatchers.Main) {
-                val webView = getOrCreateSharedWebView(appCtx)
-                val session = ActiveSniffSession(
-                    cacheDir = appCtx.cacheDir,
-                    episodePageUrl = episodePageUrl,
-                    useLegacyParser = rule.useLegacyParser,
-                    ruleReferer = ruleReferer,
-                    resolvedUa = resolvedUa,
-                )
-                sharedJsBridge.activeSession = session
-
-                try {
-                    // Kazumi unloadPage() before starting new episode load
-                    webView.stopLoading()
-                    webView.settings.userAgentString = resolvedUa
-
-                    val extraHeaders = if (ruleReferer.isNotEmpty()) {
-                        mapOf("Referer" to ruleReferer)
-                    } else {
-                        emptyMap()
-                    }
-                    webView.loadUrl(episodePageUrl, extraHeaders)
-
-                    val found = withTimeoutOrNull(timeoutMs) {
-                        session.deferred.await()
-                    }
-                    ruleEngine?.diagnostics?.record(
-                        rule.name, if (found == null) DiagnosticEvent.TimedOut else DiagnosticEvent.Candidate,
-                        // Legacy shared bridges cannot prove the source of a successful message.
-                        if (found == null) operation else null,
-                        durationMs = System.currentTimeMillis() - startMs,
-                    )
-                    found
-                } finally {
-                    if (sharedJsBridge.activeSession === session) {
-                        sharedJsBridge.activeSession = null
-                    }
-                    // Immediately unload to about:blank (like Kazumi unloadPage()) without destroying
-                    // the WebView instance so zero background network/CPU continues and next episode is warm.
-                    runCatching {
-                        webView.stopLoading()
-                        webView.loadUrl("about:blank")
+            !rule.useWebview -> CandidateResult.Missing
+            else -> try {
+                sniffMutex.withLock {
+                    withContext(Dispatchers.Main) {
+                        val app = context.applicationContext
+                        val session = ActiveSniffSession(
+                            app.cacheDir, episodePageUrl, rule.useLegacyParser, ruleReferer, resolvedUa,
+                        )
+                        val view = createWebView(app, session)
+                        try {
+                            view.settings.userAgentString = resolvedUa
+                            val headers = if (ruleReferer.isNotEmpty()) mapOf("Referer" to ruleReferer) else emptyMap()
+                            view.loadUrl(episodePageUrl, headers)
+                            withTimeoutOrNull(timeoutMs) {
+                                CandidateResult.Found(session.deferred.await())
+                            } ?: CandidateResult.TimedOut
+                        } finally {
+                            session.deferred.cancel()
+                            view.removeJavascriptInterface("KiraSniff")
+                            view.stopLoading()
+                            view.destroy()
+                        }
                     }
                 }
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (_: RuntimeException) {
+                CandidateResult.PageFailure
             }
         }
+        val event = when (result) {
+            is CandidateResult.Found -> DiagnosticEvent.Candidate
+            CandidateResult.TimedOut -> DiagnosticEvent.TimedOut
+            CandidateResult.Missing -> DiagnosticEvent.NoCandidate
+            CandidateResult.PageFailure -> DiagnosticEvent.PageError
+        }
+        ruleEngine?.diagnostics?.record(
+            rule.name, event, operation, durationMs = System.currentTimeMillis() - startMs,
+        )
+        return result
     }
 }
