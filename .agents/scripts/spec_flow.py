@@ -1,6 +1,7 @@
 """Offline checks and behavior diff. No shell interpretation of repository data."""
 import spec_archive as archive
 import spec_review as review
+from spec_scope import Scope
 import os
 from pathlib import Path
 import re
@@ -68,9 +69,11 @@ def competing(item):
             continue
         def bad(n,msg):
             item.issue(str(path),n,msg)
-        for n, (_,_,key,_) in rows(visible(content(path)),AC,bad):
-            if key in item.rules:
-                bad(n,f"{item.folder.name} 与 {other.name} 冲突 {key}，合并需求或撤销一方")
+        for header in (AC, AC.rsplit("|", 1)[0]):
+            for n, row in rows(visible(content(path)), header, bad):
+                key = row[2]
+                if key in item.rules:
+                    bad(n,f"{item.folder.name} 与 {other.name} 冲突 {key}，合并需求或撤销一方")
 
 
 def preview(item, display):
@@ -187,8 +190,8 @@ def run(action, name, apply, expect, locked=False):
             return int(fields.get("branch")!=branch or any("批准" not in s for s in issues))
         raise ValueError(f"找不到 {folder}，核对 CHANGE")
     stage = os.getenv("STAGE", "spec")
-    if action == "review" and stage not in ("research", "spec"):
-        raise ValueError("STAGE 使用 research 或 spec")
+    if action == "review" and stage not in ("research", "scope", "spec"):
+        raise ValueError("STAGE 使用 research、scope 或 spec")
     if action == "research" or (action == "review" and stage == "research"):
         errors = []
         fields = review.research(folder, branch, errors)
@@ -203,11 +206,35 @@ def run(action, name, apply, expect, locked=False):
         if not errors:
             print("引用结构已核对，证据含义和独立性需另行核实")
         return int(bool(errors))
+    if action == "review" and stage == "scope":
+        errors = []
+        meta = metadata(folder/"spec.md")
+        full = meta.get("tier") == "Full"
+        if (not branch or branch == "main" or meta.get("branch") != branch
+                or meta.get("spec id") != name or meta.get("tier") not in ("Lite", "Full")
+                or meta.get("format") != "2" or not re.fullmatch(r"[a-f0-9]{40}", meta.get("base", ""))
+                or meta.get("status") not in ("DRAFT", "APPROVED", "IMPLEMENTED")
+                or (not full and meta.get("risk", "normal") not in ("normal", "elevated"))):
+            errors.append("spec.md:1 核对范围草稿的 ID、格式、基线、分支、状态、风险和档位")
+        fields = review.research(folder, branch, errors, meta) if full else {}
+        scope = Scope(folder, errors, full, research_digest(folder) if full else None)
+        print(name, "SCOPE")
+        print("Scope-Digest:", scope.digest)
+        if full or meta.get("risk") == "elevated":
+            review.reviews(folder, fields, errors, scope=scope.digest)
+        for err in errors:
+            print("ERROR", name, err)
+        if not errors:
+            print("范围记录已核对，请继续核对原话和最小方案，不能据此推断实施授权")
+        return int(bool(errors))
     item = Change(folder,branch)
+    scope = Scope(folder, item.errors, item.full, item.research)
+    scope.delivery(item)
+    print("Scope-Digest:", scope.digest)
     if item.full or item.elevated:
         fields = review.research(folder, branch, item.errors, item.meta) if item.full else {}
         target = item.warnings if item.status == "DRAFT" and action != "review" else item.errors
-        review.reviews(folder, fields, target, item.digest)
+        review.reviews(folder, fields, target, item.digest, scope.digest)
         if item.status in ("APPROVED", "IMPLEMENTED"):
             if metadata(folder/"review.md").get("approval-digest") != item.digest:
                 item.issue("review.md", 1, "核对用户批准范围与 Approval-Digest，变化后须重新确认")

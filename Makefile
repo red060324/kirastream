@@ -45,12 +45,13 @@ test-agent-check: ## 在独立 Git 仓库中验证通用检查和 Hook
 	@python3 -B .agents/scripts/test_agent_check.py
 	@python3 -B .agents/scripts/test_spec_flow.py
 	@python3 -B .agents/scripts/test_research.py
+	@python3 -B .agents/scripts/test_scope.py
 
 .PHONY: spec-check spec-diff spec-archive research-check spec-review-check
 research-check: ## 只读核对指定 CHANGE 的证据、引用和结论
 	@python3 -B "$(dir $(firstword $(MAKEFILE_LIST))).agents/scripts/spec_flow.py" research
 
-spec-review-check: ## 严格核对独立评审，STAGE=research 可在正式方案前运行
+spec-review-check: ## 严格核对独立评审，STAGE=research 或 scope 可在正式方案前运行
 	@python3 -B "$(dir $(firstword $(MAKEFILE_LIST))).agents/scripts/spec_flow.py" review
 
 spec-check: ## 按当前分支或 CHANGE 检查需求、场景、任务和验收结果

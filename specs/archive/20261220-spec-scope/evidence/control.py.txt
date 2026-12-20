@@ -1,0 +1,19 @@
+import sys
+sys.path.insert(0,'.agents/scripts')
+from test_spec_flow import Changes
+from test_research import seed,record
+t=Changes()
+t.setUp()
+try:
+ t.fixture()
+ seed(t,True)
+ old=t.spec.read_text()
+ tests=t.tests.read_text()
+ for sample in ("十秒提示","设置专属动效","持久保存24小时","评审者增设独立入口","保护旧进度与关闭响应"):
+  t.spec.write_text(old.replace("新读法",sample)+("\nOPEN-1 等待决定\n" if sample=="十秒提示" else ""))
+  t.tests.write_text(tests.replace("输出abc",sample))
+  record(t,True)
+  r=t.cli("review")
+  print(sample,"旧版严格检查退出 0", "有待决警告" if 'OPEN-1' in r else "未要求提供来源")
+finally:
+ t.doCleanups()

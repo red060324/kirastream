@@ -5,7 +5,7 @@ import re
 
 CHANGE = re.compile(r"[a-z0-9][a-z0-9-]{0,95}")
 RULE = re.compile(r"[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*")
-AC = "AC|操作|能力 ID|行为全文"
+AC = "AC|操作|能力 ID|行为全文|范围 ID"
 SCENE = "场景 ID|AC|类型|前提|触发|预期"
 TEST = "测试 ID|场景 ID|方法|输入|可观察断言|级别"
 RESULT = "测试 ID|环境|输入|实际输出|证据|结果"
@@ -57,7 +57,7 @@ def metadata(path):
         key, sep, value = line.partition(":")
         if sep:
             key = key.strip(" -*").lower()
-            if key in fields and key in ("status","tier","spec id","format","base","branch","digest","review","risk","kind","approval-digest"):
+            if key in fields and key in ("status","tier","spec id","format","base","branch","digest","review","risk","kind","approval-digest","独立基线"):
                 raise ValueError(f"{path}:{n} 重复字段 {key}")
             fields[key] = value.strip().strip("`")
     return fields
@@ -78,7 +78,7 @@ def rows(lines, header, error):
         if values == keys:
             active = separator = True
             continue
-        if values[0] in ("测试 ID", "场景 ID", "AC", "门禁"):
+        if values[0] in ("测试 ID", "场景 ID", "AC", "门禁", "来源 ID", "范围 ID", "证据 ID", "结论 ID"):
             active = False
         if not active:
             continue
@@ -134,7 +134,7 @@ def digest(folder, investigation=None):
 
 
 class Change:
-    def __init__(self, folder, branch):
+    def __init__(self, folder, branch, hook=False):
         self.folder = folder
         self.meta = metadata(folder/"spec.md")
         self.status = self.meta.get("status", "UNKNOWN")
@@ -142,8 +142,9 @@ class Change:
         self.done = self.status == "IMPLEMENTED"
         self.errors, self.warnings, self.files = [], [], {}
         self.rules, self.scenes, self.tests = {}, {}, {}
+        self.scope_links = {}
         self.elevated = not self.full and self.meta.get("risk") == "elevated"
-        self.research = research_digest(folder) if self.full else None
+        self.research = research_digest(folder) if self.full and not hook else None
         self.digest = digest(folder, self.research)
         self.read(branch)
 
@@ -189,20 +190,21 @@ class Change:
             for n, line in lines:
                 if PLACEHOLDER.search(line):
                     self.issue(name,n,"用具体内容替换占位符")
-                if re.search(r"\bOPEN-\d+\b",line) or re.match(r"^[-* ]*OPEN\b", line):
+                if re.search(r"(?<![a-zA-Z0-9_])OPEN-\d+(?![a-zA-Z0-9_])",line) or re.match(r"^[-* ]*OPEN\b", line):
                     self.issue(name,n,f"解决待决项后再批准 {line[:72]}",draft)
         if not self.full and not any("反例" in s and not s.startswith("#") for _,s in self.files[spec]):
             self.issue(spec,1,"补充 Lite 自审反例")
         if not self.full and self.meta.get("risk", "normal") not in ("normal", "elevated"):
             self.issue(spec,1,"高风险改用 Full，复杂 Lite 写 Risk: elevated")
         acs = {}
-        for n, ac, op, key, text in self.table(spec, AC, r"AC-[1-9]\d*"):
+        for n, ac, op, key, text, refs in self.table(spec, AC, r"AC-[1-9]\d*"):
             if not RULE.fullmatch(key) or key in self.rules or op not in ("ADDED","MODIFIED","REMOVED"):
                 self.issue(spec,n,f"{ac} 修正操作或重复、非法能力 ID {key}")
                 continue
             if op == "REMOVED" and not re.search("迁移|替代",text):
                 self.issue(spec,n,f"{key} 写明迁移或替代")
             self.rules[key] = (op,text,ac,n)
+            self.scope_links[ac] = refs.split()
             acs[ac] = key
         types = set()
         for n,sid,ac,kind,given,when,then in self.table(spec,SCENE,r"S-[1-9]\d*"):
@@ -215,6 +217,8 @@ class Change:
         assigned, ids = set(), set()
         for n,line in self.files[tasks]:
             if not line.startswith("- ["):
+                if re.search(r"\[(?:PRE_MERGE|FOLLOW_UP)\]|^(?:[-+*]|\d+[.)])\s*\[[ xX]\]", line):
+                    self.issue(tasks, n, "任务必须单行使用标准列表格式 - [ ] [阶段] T-编号 AC-编号")
                 continue
             m = re.fullmatch(r"- \[([ xX])\] \[(PRE_MERGE|FOLLOW_UP)\] (T-[1-9]\d*) ((?:AC-\d+ )+)(.+)",line)
             if not m or m[3] in ids:

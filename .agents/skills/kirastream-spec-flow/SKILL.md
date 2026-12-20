@@ -24,7 +24,8 @@ description: >-
 
 1. 按 [kirastream-research](../kirastream-research/SKILL.md) 区分故障、新功能、性能、交互和架构。确认原始问题、可推翻的解释和证据边界。优先向用户说明现象、原因、可信程度、影响与建议。没有现场就不能替用户断定根因。
 2. 普通 Lite 内联依据。复杂 Lite 在头部写 Risk: elevated，附 review.md。Full 先只写 research.md，核实附件与结论，跑 `make research-check CHANGE=<id>`。核心播放、迁移、发布安全等按 high 分档。high、performance、architecture 必须先按 [kirastream-spec-review](../kirastream-spec-review/SKILL.md) 另起无对话上下文的独立调研评审，再跑 `make spec-review-check CHANGE=<id> STAGE=research`。证据不足先补，不提前锁定方案。
-3. 通过调查后再写 spec.md，聚焦用户问题、确认程度、预期操作、保留行为、交互和产品取舍。技术证据与备选细节分放 research.md、plan.md。先定测试再拆任务。只读讨论始终走第 1 节，不转入文件编写。
+3. 在设计前按[范围规则](../kirastream-spec-review/references/scope-review.md)写来源和范围表。普通 Lite 自查。复杂 Lite 和 Full 先启动无上下文独立读者，只发送原始要求与约束。保留第一份回信后才给候选，查漏项与额外行为。`make spec-review-check CHANGE=<id> STAGE=scope` 通过后再写 AC、计划、任务和测试。缺独立判断只能讨论。范围改变须重新对照。不要把每个实现细节交给用户选择。
+4. 通过范围复核再补全 spec.md，聚焦用户问题、确认程度、预期操作、保留行为、交互和产品取舍。技术证据与备选细节分放 research.md、plan.md。先定测试再拆任务。只读讨论始终走第 1 节，不转入文件编写。
 
 ### 交稿前的退回条件
 

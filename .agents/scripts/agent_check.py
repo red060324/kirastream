@@ -7,7 +7,8 @@ import sys
 import time
 
 
-from spec_format import CHANGE, Change, metadata, safe
+from spec_format import CHANGE, Change, metadata, safe, content, visible
+from spec_scope import ITEMS, Scope
 from spec_review import needs_first
 
 
@@ -88,12 +89,34 @@ def inspect(cwd):
             active += 1
             needs_review = True
             state = "分支不符，" if research.get("branch") != branch else ""
+            lines.append("范围盲审只给用户原话和约束，先记录最小范围，不给候选稿。")
             lines.append(f"{folder} RESEARCH {state}先核对证据 make research-check CHANGE={folder.name}")
             if needs_first(research):
                 lines.append(f"独立调研复核后运行 make spec-review-check CHANGE={folder.name} STAGE=research")
             continue
         fields = metadata(path / "spec.md")
         status, issues, historical = evaluate(path, fields)
+        if modern and status != "SUPERSEDED":
+            review = metadata(path/"review.md")
+            independent = fields.get("tier") == "Full" or fields.get("risk") == "elevated"
+            spec_lines = [line for _, line in visible(content(path/"spec.md"))]
+            has_scope = any(ITEMS.replace(" ", "") in line.replace(" ", "") for line in spec_lines)
+            if has_scope and status == "DRAFT" and not any(re.match(r"^\|\s*AC-\d+", line) for line in spec_lines):
+                active += 1
+                needs_review = True
+                mode = "先据原话独立定界，再核对候选" if independent else "按原话自查范围"
+                lines.append(f"{folder} SCOPE {mode}。make spec-review-check CHANGE={folder.name} STAGE=scope")
+                continue
+            if not has_scope or (independent and not review.get("独立基线")):
+                issues.insert(0, "SCOPE 缺来源、范围或独立基线；先按原话定界")
+            if independent:
+                hints = []
+                scope = Scope(path, hints, fields.get("tier") == "Full")
+                if not hints:
+                    scope.delivery(Change(path, branch, hook=True))
+                if hints:
+                    issues.insert(0, "SCOPE 范围或交付依据异常，核对未确认、未知与未决引用")
+                issues.append(f"核对未确认扩展 make spec-review-check CHANGE={folder.name} STAGE=scope")
         if modern and status != "SUPERSEDED" and (
                 fields.get("tier") == "Full" or fields.get("risk") == "elevated"):
             # Keep Git blob lookups and unbounded attachment hashing out of PreInvocation.
@@ -117,6 +140,7 @@ def inspect(cwd):
             historical = False
         elif modern and status != "SUPERSEDED":
             item = Change(path, branch)
+            Scope(path,item.errors).delivery(item)
             problems = item.errors + item.warnings
             issues.extend(problems[:3])
             issues.append("涉及 " + ", ".join(item.rules) + "，运行 make spec-check CHANGE=" + folder.name)
@@ -140,7 +164,7 @@ def inspect(cwd):
     if not active and branch and branch != "main":
         lines.append("交付前核对 PR 的 release 标签和版本预览；发布后运行 make release-check 和 make branch-check。")
     if not active:
-        lines.append("只读咨询不改文件或发起审批。当前行为见 specs/capabilities，增量见 specs/changes。需求明确后按 kirastream-spec-flow 分档，先调查再起草 Lite / Full 并等待批准。")
+        lines.append("只读咨询不改文件或发起审批。当前行为见 specs/capabilities，增量见 specs/changes。需求明确后按 kirastream-spec-flow 分档，先按原话划界并调查，再起草 Lite / Full 并等待批准。")
     elif active > 1:
         lines.append("多份候选，逐项核对任务和授权。")
     if active:
