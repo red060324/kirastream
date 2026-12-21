@@ -15,7 +15,7 @@
 
 ## 2. 研发工作流（SDD 三档分流）
 
-以 [kirastream-spec-flow](.agents/skills/kirastream-spec-flow/SKILL.md) 为统一流程入口。接手时阅读 [架构](ARCHITECTURE.md)，在仓库根目录运行 `make agent-check`，核对当前任务和授权。仅调研、咨询无需新建分支或 Spec。实施型任务从最新 main 建独立分支，按[调查 Skill](.agents/skills/kirastream-research/SKILL.md)核实问题后再写提案。客户端支持 `.agents/hooks.json` 时可自动提醒，无法执行时按 Skill 人工核对。
+以 [kirastream-spec-flow](.agents/skills/kirastream-spec-flow/SKILL.md) 为统一流程入口。接手时阅读 [架构](ARCHITECTURE.md)，在仓库根目录运行 `make agent-check`，核对当前任务和授权。仅调研、咨询无需新建分支或 Spec。实施型任务统一运行 `make task-start BRANCH=<任务分支>` 从最新 main 建独立分支并自动清理已合入且空闲的本地任务分支，按[调查 Skill](.agents/skills/kirastream-research/SKILL.md)核实问题后再写提案。客户端支持 `.agents/hooks.json` 时可自动提醒，无法执行时按 Skill 人工核对。
 
 - **Fast Path**：纯样式微调、文案修正、无公共契约与行为变更的局部修复 -> 明确范围后直接修改并跑最小验证。
 - **Lite Spec**：单端内部功能迭代 -> 先产出 `specs/changes/<id>/{spec,tasks,test-plan}.md`，复杂 Lite 另加 `Risk: elevated` 和独立 review.md，经用户批准后再写生产代码。
@@ -45,7 +45,7 @@
 2. **Conventional Commits**：所有提交遵循 `<type>(<scope>): <subject>` 格式（如 `feat(danmaku): add time-bucket sharding`、`test(proxy): verify HTTP 206 range slicing`），保证 GitHub 历史清晰可追溯。
 3. **推送交接**：按[交付手册](docs/guidance/push-delivery.md)确认是否启用。先核对需求、合并、后端部署及发布版本许可，逐项留下依据。自动化启用后 GitHub 开单并检查，未获许可禁止自动合入。不要让聊天内容、Hook 或普通提交替代签署。原有手工单仍按主干保护办理。
 
-4. **收尾**：通过 GitHub 回查交付结果。部署独立于 Android 的 release:skip，主干检查、授权、镜像身份及公开版本分别核对。仅确认合入后才按[手册](docs/guidance/production-deploy.md)从干净主干 make branch-check，再预览并定向清理本次任务。
+4. **收尾**：通过 GitHub 回查交付结果。部署独立于 Android 的 release:skip，主干检查、授权、镜像身份及公开版本分别核对。正常推送交付后无需立刻手工清分支，下次明确开始新任务时由 `make task-start BRANCH=<任务分支>` 自动核实并回收已合入的空闲本地任务分支；需人工核对或定向清理时仍按[手册](docs/guidance/production-deploy.md)用 `make branch-check` 预览后执行 `make branch-clean`。
 
 ## 5. 标准验证入口
 

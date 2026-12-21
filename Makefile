@@ -1,4 +1,4 @@
-.PHONY: branch-check branch-clean release-check test-lifecycle agent-check test-agent-check help infra-up infra-down test-go bench-go vet-go test-ts typecheck compliance-scan test-quick pre-merge
+.PHONY: task-start branch-check branch-clean release-check test-lifecycle agent-check test-agent-check help infra-up infra-down test-go bench-go vet-go test-ts typecheck compliance-scan test-quick pre-merge
 
 help: ## 显示所有可用的工程与门禁命令
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -63,17 +63,21 @@ spec-diff: ## 查看指定 CHANGE 与能力基线的差异
 spec-archive: ## 预览归档，仅 APPLY=1 EXPECT=指纹 时写入
 	@python3 -B .agents/scripts/spec_flow.py archive
 
+task-start: ## 刷新主干、自动清理已合入的空闲本地任务分支并创建新分支（指定 BRANCH=feat/example）
+	@python3 -B "$(dir $(firstword $(MAKEFILE_LIST))).agents/scripts/branches.py" start
+
 branch-check: ## 刷新远端引用并核对本地分支与 PR
-	@python3 -B .agents/scripts/branches.py
+	@python3 -B "$(dir $(firstword $(MAKEFILE_LIST))).agents/scripts/branches.py"
 
 branch-clean: ## 默认预览，指定 BRANCH、TIP 和 APPLY=1 执行
-	@python3 -B .agents/scripts/branches.py $(if $(filter 1,$(APPLY)),--apply) $(if $(filter 1,$(WORKTREE)),--worktree)
+	@python3 -B "$(dir $(firstword $(MAKEFILE_LIST))).agents/scripts/branches.py" $(if $(filter 1,$(APPLY)),--apply) $(if $(filter 1,$(WORKTREE)),--worktree)
 
 release-check: ## 只读核验最新正式 APK、校验和、签名与线上 OTA
 	@python3 -B .agents/scripts/release.py check
 
 test-lifecycle: test-delivery ## 在临时仓库回归分支清理、发版和 OTA
 	@python3 -B .agents/scripts/test_lifecycle.py
+	@python3 -B .agents/scripts/test_local_branch_cleanup.py
 
 .PHONY: test-delivery
 test-delivery: ## 在临时 Git 仓库及模拟 API 上验证无人值守交付
