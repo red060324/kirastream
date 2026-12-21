@@ -52,7 +52,7 @@ def inspect(cwd):
                  if git("rev-parse", "--verify", "--quiet", ref, optional=True)), "")
     lines = [f"分支 {branch or '分离 HEAD'} | 基线 {base or '基线缺失，请获取 origin/main'}"]
     if not branch or branch == "main":
-        lines.append("实施前从最新 main 创建独立分支。")
+        lines.append("开始新任务请用 make task-start BRANCH=<任务分支> 从最新 main 创建独立分支并自动清理已合入的空闲本地任务分支。")
     paths = set()
     if base:
         ancestor = git("merge-base", base, "HEAD", optional=True)
@@ -160,15 +160,15 @@ def inspect(cwd):
             needs_review = True
         lines.append(f"{folder} {status} {'，'.join(issues)}".rstrip())
     if not active and branch == "main":
-        lines.append("拉取主干后用 make branch-check 核对遗留；清理前先预览，不自动删除。")
+        lines.append("手工核对或预览遗留分支仍可用 make branch-check / make branch-clean；只读问答不自动删除。")
     if not active and branch and branch != "main":
-        lines.append("推送前核对交付授权。GitHub 接手后的状态见 docs/guidance/push-delivery.md。")
+        lines.append("推送前核对交付授权，状态见 docs/guidance/push-delivery.md。开始新任务用 make task-start BRANCH=<任务分支>（核实已合入后切出并清理）；继续原任务不自动清理。")
     if not active:
         lines.append("只读咨询不改文件或发起审批。当前行为见 specs/capabilities，增量见 specs/changes。需求明确后按 kirastream-spec-flow 分档，先按原话划界并调查，再起草 Lite / Full 并等待批准。")
     elif active > 1:
         lines.append("多份候选，逐项核对任务和授权。")
     if active:
-        lines.append("推送前分别核对合并、部署与版本授权。自动交付启用后，普通推送仅开单检查，未授权不发版。合入后先 make branch-check。")
+        lines.append("推送前分别核对合并、部署与版本授权。自动交付启用后，普通推送仅开单检查，未授权不发版。下次新任务用 make task-start，手工核对用 make branch-check。")
         lines.append("只实施本次明确批准且材料齐全的范围。范围变化先更新并确认 Spec。")
     quiet = bool(base and branch and branch != "main" and active == 1 and not needs_review)
     return "\n".join(lines), quiet
@@ -189,11 +189,11 @@ def hook(event):
         return {}
     message, quiet = inspect(cwd)
     if quiet:
-        if not isinstance(prompt, str) or not re.search(r"推送|合并|发布|发版|清理分支|push|merge|release", prompt, re.I):
+        if not isinstance(prompt, str) or not re.search(r"推送|合并|发布|发版|清理分支|新任务|新需求|切换分支|task-start|push|merge|release", prompt, re.I):
             return {}
-        message = "推送前核对已批准范围及合并、部署、版本许可。按 push-delivery.md 绑定签名，GitHub 接手后勿重复建单。按需 make release-check，收尾先 make branch-check。"
+        message = "推送前核对已批准范围及合并、部署、版本许可。按 push-delivery.md 绑定签名，GitHub 接手后勿重复建单。按需 make release-check；下次开始新任务用 make task-start BRANCH=<任务分支> 自动清理已合入旧分支，手工核对用 make branch-check。"
     if isinstance(prompt, str) and re.search("只读|不修改|为什么|为啥|仅评审", prompt):
-        message = "只读咨询按问题答复，不改状态、不弹窗。\n" + message
+        message = "只读咨询按问题答复，不改状态、不自动删分支、不弹窗。\n" + message
     return {"injectSteps": [{"systemMessage": {"systemMessage": message}}], "terminationBehavior": ""}
 
 

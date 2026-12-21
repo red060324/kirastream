@@ -18,7 +18,7 @@ description: >-
 |Lite 局部单端行为|普通 Lite 三份材料、自审反例和明确批准。复杂 Lite 加独立综合复核|
 |Full 播放或渲染管线、契约、跨端、迁移及持久写入流程|先调查，再有方案比较、独立复核及交付报告|
 
-按能否独立验收、撤销和部署拆分。日期裁切可跟随导航，核心续播与服务日志分开。先查可答的问题，再列产品取舍、推荐项及代价。需求明确后刷新 main，建独立分支，保留已有工作。恢复任务先核对分支与授权。试写多份候选可在隔离仓库同分支预演，投产前逐份重设基线并复核。
+按能否独立验收、撤销和部署拆分。日期裁切可跟随导航，核心续播与服务日志分开。先查可答的问题，再列产品取舍、推荐项及代价。需求明确开始新任务时，无论是否启用 Hook，统一在动手改业务文件前运行 `make task-start BRANCH=<任务分支>`，刷新 `origin/main`、自动核实并回收已合入且空闲的本地任务分支后建新分支，保留未完成和被占用工作。只读问答与继续原任务不触发自动清理。恢复任务先核对分支与授权。试写多份候选可在隔离仓库同分支预演，投产前逐份重设基线并复核。
 
 ## 2. 先调查，后写提案
 
@@ -64,4 +64,5 @@ After approval:
 
 - 自动交付依赖受信签名和当前主干。更改标签不能授予许可。说明取已确认的公开材料，核对中文说明、测试结果和版本。release:skip 不会阻止 ECS。
 - 开发机可离线。仅在用户要求跟踪或核实交付时查询 PR、主干、发布和线上结果。失败按手册区分重试和替代任务，绝不重复发布。禁止从 Spec 批准推导上线许可。
-- In a clean checkout update main by fast-forward. Run `make branch-check`, then preview `make branch-clean BRANCH=...`. Confirm the merged PR head and scope. Apply only with `APPLY=1 TIP=<full SHA>`. Use `WORKTREE=1` only for a clean disposable worktree. Verify remaining branches, remote refs and worktrees. Report any retained work. A clean git status alone does not establish cleanup.
+- 正常交付推送后无需每次手工清分支，下次开始新任务时由 `make task-start BRANCH=<任务分支>` 自动核实并回收已合入的空闲本地任务分支。
+- 若需手工核对、预览或回收一次性临时工作树：In a clean checkout update main by fast-forward. Run `make branch-check`, then preview `make branch-clean BRANCH=...`. Confirm the merged PR head and scope. Apply only with `APPLY=1 TIP=<full SHA>`. Use `WORKTREE=1` only for a clean disposable worktree. Verify remaining branches, remote refs and worktrees. Report any retained work. A clean git status alone does not establish cleanup.

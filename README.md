@@ -9,11 +9,7 @@
 Start with [AGENTS.md](AGENTS.md), [architecture](ARCHITECTURE.md) and the
 [development workflow](.agents/skills/kirastream-spec-flow/SKILL.md).
 Run `make agent-check` from the repository root with Python 3 and Git.
-No personal Skill installation is required. For read-only research, keep the
-current checkout. For implementation, clarify scope, create a branch from
-current main, then draft the applicable Spec for review. Wait for explicit
-approval before implementing Lite or Full work. Present drafts in a normal chat
-message and stop. Consult [current behavior](specs/capabilities/README.md)
+No personal Skill installation is required. For read-only research, keep the current checkout. For implementation, clarify scope, run `make task-start BRANCH=<branch>` to refresh main, auto-clean verified merged local task branches, and create a new branch, then draft the applicable Spec for review. Wait for explicit approval before implementing Lite or Full work. Present drafts in a normal chat message and stop. Consult [current behavior](specs/capabilities/README.md)
 and the [format and recovery guide](docs/guidance/spec-driven-development.md).
 For Full work start with `research.md` and `make research-check CHANGE=<id>`.
 Review high-risk, performance and architecture research independently before design
@@ -28,9 +24,12 @@ Only explicitly applied archives update capabilities. Legacy Specs stay in place
 ## Android releases and branch cleanup
 
 Read the [release runbook](docs/guidance/production-deploy.md) before merging.
-Use `make branch-check` for branch inventory, `make branch-clean` for a preview and
-`make release-check` for read-only production validation. A merged PR with a release
-label can publish automatically. No label means skip.
+Next time you start a new task, `make task-start BRANCH=<branch>` automatically
+cleans verified merged local task branches before creating the new branch.
+For manual inspection or targeted cleanup, use `make branch-check` for branch
+inventory, `make branch-clean` for a preview and `make release-check` for
+read-only production validation. A merged PR with a release label can publish
+automatically. No label means skip.
 
 ## Architecture Overview
 

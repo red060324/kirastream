@@ -47,7 +47,9 @@ keytool -genkeypair -v \
 
 ### 本地验收与收尾
 
-在项目根目录使用 Git、gh（已登录）、Python 3.9+、Make、JDK 17 和 Android SDK，确保已获取正式标签。下列版本检查只读。
+正常推送交付后无需立刻手动清理本地分支：下次明确开始新任务时运行 `make task-start BRANCH=<任务分支>`，会在安全核实同仓已合入 PR、最新提交相符且空闲后自动回收旧本地任务分支（未合入、有新提交、被其他工作树占用、远端同名仍存在或网络异常均保留）。
+
+需要人工核验线上版本或手工定向清理时，在项目根目录使用 Git、gh（已登录）、Python 3.9+、Make、JDK 17 和 Android SDK，确保已获取正式标签。下列版本检查与预览只读。
 
 ```bash
 git fetch --prune --tags origin
@@ -58,4 +60,4 @@ make branch-check
 make branch-clean BRANCH=feat/example
 ```
 
-将 SDK 目录改为已安装的构建工具版本。分支检查刷新远端引用，列出远端、工作树和 PR 证据。核对本次 PR 对应的分支及完整提交号后，用 `make branch-clean BRANCH=feat/example TIP=<完整SHA> APPLY=1` 清理本地引用。仅在本次临时工作树确认无任何改动和忽略文件时追加 `WORKTREE=1`。再次运行 `make branch-check` 验证。GitHub 只自动处理已合入 PR 的远端分支，其他远端分支或无法核实的本地分支保留，另行核对。不要用强制清理代替审核。
+将 SDK 目录改为已安装的构建工具版本。手工清理先预览并核对本次 PR 对应的分支及完整提交号，再用 `make branch-clean BRANCH=feat/example TIP=<完整SHA> APPLY=1` 清理本地引用。仅在本次临时工作树确认无任何改动和忽略文件时追加 `WORKTREE=1`。再次运行 `make branch-check` 验证。GitHub 只自动处理已合入 PR 的远端分支，其他远端分支或无法核实的本地分支保留，另行核对。不要用强制清理代替审核。
