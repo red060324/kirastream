@@ -50,8 +50,11 @@ def check():
         present = {s["name"] for s in get("/environments/"+name+"/secrets?per_page=100")["secrets"]}
         for missing in sorted(names-present):
             issues.append(name+" 缺 "+missing)
-    if secret_names & set.union(*ENVS.values()):
-        issues.append("仓库层仍有应迁移到环境的秘密")
+    if secret_names & ENVS["delivery-control"]:
+        issues.append("App 私钥只能保存于 delivery-control 环境")
+    retained = secret_names & (ENVS["android-production"] | ENVS["ecs-production"])
+    if retained:
+        print(f"警告：仓库层保留了 {len(retained)} 项生产凭据，未受环境分支策略限制。")
     if not get("/branches/main")["protected"]:
         issues.append("主干未保护")
     else:

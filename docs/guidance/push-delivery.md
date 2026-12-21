@@ -35,7 +35,7 @@ git push -u origin HEAD
 
 1. 保存现有仓库设置和活动分支快照。先在隔离仓以测试 App、测试身份、模拟发布端和假 ECS 演练。生产脚本固定主项目，隔离副本需将仓库常量、工作流仓库限制、签名证书、镜像地址和线上端点全部换为测试值，禁止携带生产秘密。保留可复查的运行和收件证据。
 2. 要求 main 仅经 PR、严格最新分支、禁止强推及删除，管理员也不绕过。先要求 CI 中原有三个完整作业名通过。首次接入只允许经过人工复核的流程 PR，禁止夹带 API 或 Compose 改动，保持开关关闭。确认旧部署任务已排空。迁移凭据前不得合入。修改部署工作流本身会触发路径过滤，预检必须在取生产密钥之前跳过。
-3. 创建仅允许 main 分支的 delivery-control、android-production 和 ecs-production 三个环境，不许可同名标签。将 Android 密钥及 OTA SSH 凭据、ECS 的 ACR 和 SSH 凭据分别迁移到对应环境，清除仓库层同名副本。App 仅安装主项目，授予 Contents、Pull requests、Issues、Checks 写入及 Actions 读取。私钥只进 delivery-control 的 DELIVERY_APP_KEY。协调器写权限按此单仓安装限定，勿给管理权限或保护绕过。
+3. 创建仅允许 main 分支的 delivery-control、android-production 和 ecs-production 三个环境，不许可同名标签。将 Android 密钥及 OTA SSH 凭据、ECS 的 ACR 和 SSH 凭据分别配置到对应环境。按维护者决定保留仓库级的 8 项原有配置，直到维护者另行授权删除。仓库级凭据不受环境分支策略限制。检查只核对名称，无法由此确认新旧值相同或可用。App 仅安装主项目，授予 Contents、Pull requests、Issues、Checks 写入及 Actions 读取。私钥只进 delivery-control 的 DELIVERY_APP_KEY。协调器写权限按此单仓安装限定，勿给管理权限或保护绕过。
 4. 配置仓库变量 DELIVERY_APP_ID、DELIVERY_MAINTAINER（GitHub 登录名）、DELIVERY_SIGNERS（公钥）、DELIVERY_BOOTSTRAP（引导合并 SHA）、DELIVERY_EXISTING（启用前分支到 SHA 的 JSON 对象）。保留生产 API 地址。先启用 observe。核验真实 PR 能跑检查，设置必需检查 KiraStream delivery authorization 并锁定签发 App，三项标准检查锁定 GitHub Actions。确认合并提交方式与合并后自动删分支开启。通过 admin 审核后切到 merge。使用一单获准的 skip 任务验证，无须开启原生自动合并。
 5. 以 PR 结果和 Actions 记录核对版本、附件、线上响应、部署镜像以及维护者的站内通知。后端手动 dispatch 仅允许在明确授权时临时设置 DELIVERY_MANUAL_ECS 为目标主干 SHA，用后清除。已公开版本的 OTA 失败仅重跑同一主干任务，禁止重复打标签。
 
