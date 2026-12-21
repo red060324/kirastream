@@ -21,9 +21,9 @@ class ResolutionTest {
                     else -> Result.success(emptyList())
                 }
             }!!
-            assertEquals(sequence, if ('+' in sequence) listOf(hit) else emptyList<RuleSearchHit>(), result.hits)
+            assertEquals(sequence, if ('+' in sequence.substringBefore('1')) listOf(hit) else emptyList<RuleSearchHit>(), result.hits)
             assertEquals(sequence, sequence.substringBefore('+').contains('1'), result.failure != null)
-            assertEquals(if (sequence.startsWith('+')) listOf("first") else listOf("first","second"), calls)
+            assertEquals(if (sequence.first() != '0') listOf("first") else listOf("first","second"), calls)
         }
     }
 

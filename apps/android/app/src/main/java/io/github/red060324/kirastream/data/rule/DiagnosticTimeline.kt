@@ -16,6 +16,7 @@ internal enum class DiagnosticEvent(
     val http: Boolean = false,
     val failed: Boolean = false,
 ) {
+    Challenge("搜索", "需要网站验证", true),
     Hits("搜索", "找到结果", true),
     Empty("搜索", "无结果", true),
     ConnectionFailed("搜索", "连接失败", true, true),

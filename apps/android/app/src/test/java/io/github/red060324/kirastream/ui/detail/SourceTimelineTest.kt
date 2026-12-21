@@ -15,7 +15,7 @@ class SourceTimelineTest {
             attempts.add(word)
             if (word == "title") {
                 now += 900
-                Result.failure(IllegalStateException())
+                Result.success(emptyList())
             } else {
                 now += 20
                 Result.success(listOf(hit))
