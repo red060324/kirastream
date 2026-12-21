@@ -146,6 +146,7 @@ class Workflow(unittest.TestCase):
         # Docs, Skills and Makefile all point to the same unified entry.
         for rel in (
             "AGENTS.md",
+            "README.md",
             "Makefile",
             "docs/guidance/spec-driven-development.md",
             "docs/guidance/push-delivery.md",
