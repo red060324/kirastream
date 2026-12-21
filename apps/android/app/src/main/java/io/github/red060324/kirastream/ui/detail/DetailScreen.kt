@@ -1,14 +1,9 @@
 package io.github.red060324.kirastream.ui.detail
 
 import io.github.red060324.kirastream.ui.designsystem.*
-import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.webkit.CookieManager
-import android.webkit.WebChromeClient
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
@@ -90,12 +85,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import io.github.red060324.kirastream.data.local.FavoriteStatus
 import io.github.red060324.kirastream.data.local.LocalLibraryStore
-import io.github.red060324.kirastream.data.rule.ApiRuleExtractor
+import io.github.red060324.kirastream.data.rule.TitleTarget
+import io.github.red060324.kirastream.data.rule.VerificationRequired
+import io.github.red060324.kirastream.data.rule.rankedSearch
 import io.github.red060324.kirastream.data.rule.KazumiRule
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
@@ -113,6 +109,8 @@ import kotlinx.coroutines.launch
 internal enum class SourceSearchStatus {
     PENDING,
     SUCCESS,
+    CANDIDATE,
+    CHALLENGE,
     NO_RESULT,
     ERROR,
 }
@@ -123,7 +121,9 @@ private data class RulePrecheckState(
     val status: SourceSearchStatus = SourceSearchStatus.PENDING,
     val elapsedMs: Long? = null,
     val hits: List<RuleSearchHit> = emptyList(),
-    val errorMsg: String? = null,
+    val blocked: SourceSearchStatus? = null,
+    val resumed: Boolean = false,
+    val evidence: List<RuleSearchHit> = hits,
 )
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -170,8 +170,12 @@ fun DetailScreen(
     // Per-rule precheck map (silent background concurrent search across all installed rules!)
     val ruleStates = remember(currentBgmId) { mutableStateMapOf<String, RulePrecheckState>() }
     val ruleSearchTokens = remember(currentBgmId) { mutableMapOf<String, Int>() }
+    val restoring = remember(currentBgmId) { mutableMapOf<String, RulePrecheckState>() }
+    androidx.compose.runtime.DisposableEffect(ruleSearchTokens, currentBgmId) {
+        onDispose { ruleSearchTokens.clear() }
+    }
     val expandedRules = remember(currentBgmId) { mutableStateMapOf<String, Boolean>() }
-    var autoExpandedFirst by remember(currentBgmId) { mutableStateOf(false) }
+
 
     var showSourceSheet by remember { mutableStateOf(false) }
     var showFavoritePicker by remember { mutableStateOf(false) }
@@ -206,54 +210,60 @@ fun DetailScreen(
         }
     }
 
-    val defaultKeyword = candidateKeywords.firstOrNull()
+    val target = remember(detailData) {
+        detailData?.let { TitleTarget(it.anime.displayTitle, it.anime.title, it.aliases) }
+    }
+    val defaultKeyword = target?.words?.firstOrNull()
         ?: detailData?.anime?.displayTitle?.trim().orEmpty()
 
-    suspend fun searchSingleRule(rule: KazumiRule, query: String, allowFallbackAlias: Boolean) {
-        val cleanQuery = query.trim()
-        if (cleanQuery.isEmpty() || rule !in ruleStore.getRules()) return
-        val sessionToken = (ruleSearchTokens[rule.name] ?: 0) + 1
-        ruleSearchTokens[rule.name] = sessionToken
-
-        ruleStates[rule.name] = RulePrecheckState(
-            rule = rule,
-            keyword = cleanQuery,
-            status = SourceSearchStatus.PENDING,
-        )
-        val normalizedPrimary = cleanQuery.trimEnd('!', '！', '?', '？', '.', '。').trim()
-        val fallbacks = if (allowFallbackAlias) {
-            val distinct = candidateKeywords.filter { cand ->
-                cand.length >= 2 &&
-                    cand != cleanQuery &&
-                    cand.trimEnd('!', '！', '?', '？', '.', '。').trim() != normalizedPrimary
+    suspend fun searchSingleRule(
+        rule: KazumiRule,
+        query: String,
+        allowFallbackAlias: Boolean,
+        resume: Boolean = false,
+        harvested: List<RuleSearchHit>? = null,
+        verificationUrl: String? = null,
+    ) {
+        val clean = query.trim()
+        if (clean.isEmpty() || rule !in ruleStore.getRules() || target == null) return
+        val prior = ruleStates[rule.name]?.takeIf { resume && it.rule == rule }
+        val previous = prior?.evidence.orEmpty()
+        if (prior != null) restoring[rule.name] = prior else restoring.remove(rule.name)
+        if (inAppVerifyRule?.first == rule) inAppVerifyRule = null
+        val token = (ruleSearchTokens[rule.name] ?: 0) + 1
+        ruleSearchTokens[rule.name] = token
+        fun current() = ruleSearchTokens[rule.name] == token && rule in ruleStore.getRules()
+        ruleStates[rule.name] = RulePrecheckState(rule, clean, resumed = resume)
+        val result = if (harvested != null) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                rankedSearch(target, clean, previous + harvested)
             }
-            val chineseFallbacks = distinct.filter { RecommendedKazumiRules.isChineseCandidate(it) }
-            (chineseFallbacks.ifEmpty { distinct }).take(2)
         } else {
-            emptyList()
+            searchAliases(
+                if (allowFallbackAlias) target.words else listOf(clean),
+                ::current, target = target, previous = previous,
+            ) { word -> ruleEngine.search(rule, word) } ?: return
         }
-
-        val result = searchAliases(
-            listOf(cleanQuery) + fallbacks,
-            isCurrent = { ruleSearchTokens[rule.name] == sessionToken && rule in ruleStore.getRules() },
-        ) { word -> ruleEngine.search(rule, word) } ?: return
+        if (!current()) return
+        restoring.remove(rule.name)
+        if (verificationUrl != null && result.failure == null && (harvested != null || result.hits.any { it !in previous })) {
+            val ua = ruleEngine.resolveUserAgentFor(rule, verificationUrl)
+            WebViewCookieJar.recordVerifiedUserAgent(verificationUrl, ua)
+            WebViewCookieJar.recordVerifiedUserAgent(rule.baseURL, ua)
+        }
+        val blocked = when (result.failure) {
+            is VerificationRequired -> SourceSearchStatus.CHALLENGE
+            null -> null
+            else -> SourceSearchStatus.ERROR
+        }
         val status = when {
-            result.hits.isNotEmpty() -> SourceSearchStatus.SUCCESS
-            result.failure != null -> SourceSearchStatus.ERROR
-            else -> SourceSearchStatus.NO_RESULT
+            result.matched -> SourceSearchStatus.SUCCESS
+            result.hits.isNotEmpty() -> SourceSearchStatus.CANDIDATE
+            else -> blocked ?: SourceSearchStatus.NO_RESULT
         }
         ruleStates[rule.name] = RulePrecheckState(
-            rule = rule,
-            keyword = result.keyword,
-            status = status,
-            elapsedMs = result.elapsedMs,
-            hits = result.hits,
-            errorMsg = result.failure?.message,
+            rule, result.keyword, status, result.elapsedMs, result.hits, blocked, resume, result.evidence,
         )
-        if (status == SourceSearchStatus.SUCCESS && !autoExpandedFirst) {
-            autoExpandedFirst = true
-            expandedRules[rule.name] = true
-        }
     }
 
     // Zero-Wait Silent Concurrent Pre-Check: starts automatically when entering DetailScreen,
@@ -266,6 +276,7 @@ fun DetailScreen(
             if (ruleStates[name]?.rule !in installedRules) {
                 ruleSearchTokens[name] = (ruleSearchTokens[name] ?: 0) + 1
                 ruleStates.remove(name)
+                restoring.remove(name)
                 expandedRules.remove(name)
             }
         }
@@ -473,32 +484,18 @@ fun DetailScreen(
         )
     }
 
-    // Dialog: In-App Shared-Cookie Verification WebView (replaces broken external browser jump!)
     inAppVerifyRule?.let { (rule, kw) ->
-        InAppVerificationWebViewDialog(
-            rule = rule,
-            keyword = kw,
-            onVerifiedAndRetry = verified@{ harvestedHtml ->
+        val round = ruleSearchTokens[rule.name]
+        androidx.compose.runtime.key(currentBgmId, rule, kw, round) {
+            VerificationDialog(rule, kw, ruleEngine, finish = done@{ hits, url ->
+                if (inAppVerifyRule != (rule to kw) || round != ruleSearchTokens[rule.name] ||
+                    rule !in ruleStore.getRules()) return@done
                 inAppVerifyRule = null
-                expandedRules[rule.name] = true
-                if (rule !in ruleStore.getRules()) return@verified
-                val harvestedHits = harvestedHtml?.let { ruleEngine.tryParseHarvestedSearch(rule, it) }
-                if (!harvestedHits.isNullOrEmpty()) {
-                    // An older automatic search cannot overwrite verified hits.
-                    ruleSearchTokens[rule.name] = (ruleSearchTokens[rule.name] ?: 0) + 1
-                    ruleStates[rule.name] = RulePrecheckState(
-                        rule = rule,
-                        keyword = kw,
-                        status = SourceSearchStatus.SUCCESS,
-                        hits = harvestedHits,
-                    )
-                    Toast.makeText(context, "验证成功，已获取 ${harvestedHits.size} 个结果", Toast.LENGTH_SHORT).show()
-                } else {
-                    scope.launch { searchSingleRule(rule, kw, allowFallbackAlias = false) }
+                scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                    searchSingleRule(rule, kw, allowFallbackAlias = false, resume = true, harvested = hits, verificationUrl = url)
                 }
-            },
-            onDismiss = { inAppVerifyRule = null },
-        )
+            }, dismiss = { inAppVerifyRule = null })
+        }
     }
 
     // Only show standalone loading indicator when resuming directly from DetailScreen (outside SourceSheet)
@@ -595,7 +592,14 @@ fun DetailScreen(
     if (showSourceSheet && detailData != null) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
-            onDismissRequest = { showSourceSheet = false },
+            onDismissRequest = {
+                restoring.forEach { (name, prior) ->
+                    ruleSearchTokens[name] = (ruleSearchTokens[name] ?: 0) + 1
+                    ruleStates[name] = prior
+                }
+                restoring.clear()
+                showSourceSheet = false
+            },
             sheetState = sheetState,
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ) {
@@ -619,9 +623,9 @@ fun DetailScreen(
                             fontWeight = FontWeight.Bold,
                         )
                         val sub = if (pendingCount > 0) {
-                            "并发检索中 ${installedRules.size - pendingCount}/${installedRules.size} · 已找到 $totalHitCount 个条目"
+                            "并发检索中 ${installedRules.size - pendingCount}/${installedRules.size} · 匹配 $matchedSourceCount 个来源"
                         } else {
-                            "${installedRules.size} 个规则 · $matchedSourceCount 个源命中 ($totalHitCount 个条目)"
+                            "${installedRules.size} 个规则 · 匹配 $matchedSourceCount 个来源 ($totalHitCount 个条目)"
                         }
                         Text(
                             text = sub,
@@ -733,8 +737,10 @@ fun DetailScreen(
                                         }
                                     }
                                     val statusText = when (st.status) {
-                                        SourceSearchStatus.PENDING -> "检索中…"
-                                        SourceSearchStatus.SUCCESS -> "${st.hits.size} 个结果"
+                                        SourceSearchStatus.PENDING -> if (st.resumed) "正在恢复…" else "检索中…"
+                                        SourceSearchStatus.CANDIDATE -> "待确认 · ${st.hits.size} 条"
+                                        SourceSearchStatus.CHALLENGE -> if (st.resumed) "仍需验证" else "需要网站验证"
+                                        SourceSearchStatus.SUCCESS -> "匹配本番 · ${st.hits.size} 条"
                                         SourceSearchStatus.NO_RESULT -> "无结果"
                                         SourceSearchStatus.ERROR -> "搜索失败"
                                     }
@@ -784,7 +790,8 @@ fun DetailScreen(
                                                 )
                                             }
                                             DropdownMenuItem(
-                                                text = { Text("App 内置网页过验证") },
+                                                text = { Text("手动网站验证") },
+                                                enabled = st.status != SourceSearchStatus.PENDING,
                                                 onClick = {
                                                     menuOwner = null
                                                     inAppVerifyRule = rule to st.keyword
@@ -795,7 +802,7 @@ fun DetailScreen(
                                                 onClick = {
                                                     menuOwner = null
                                                     scope.launch {
-                                                        searchSingleRule(rule, st.keyword, allowFallbackAlias = false)
+                                                        searchSingleRule(rule, st.keyword, allowFallbackAlias = false, resume = true)
                                                     }
                                                 },
                                             )
@@ -803,73 +810,40 @@ fun DetailScreen(
                                     }
                                 }
 
-                                if (isExpanded) {
-                                    HorizontalDivider(
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
-                                        modifier = Modifier.padding(horizontal = 16.dp),
-                                    )
-                                    when (st.status) {
-                                        SourceSearchStatus.PENDING -> {
-                                            Row(
-                                                modifier = Modifier.padding(16.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            ) {
-                                                CircularProgressIndicator(modifier = Modifier.size(18.dp))
-                                                Text("正在检索…", style = MaterialTheme.typography.bodySmall)
-                                            }
-                                        }
-                                        SourceSearchStatus.SUCCESS -> {
-                                            Column(modifier = Modifier.padding(vertical = 6.dp)) {
-                                                st.hits.forEach { hit ->
-                                                    Row(
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .clickable {
-                                                                if (ruleStates[rule.name] !== st || rule !in ruleStore.getRules()) return@clickable
-                                                                launchWithRuleAndDetailUrl(
-                                                                    rule = rule,
-                                                                    detailUrl = hit.detailUrl,
-                                                                )
-                                                            }
-                                                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                    ) {
-                                                        Text(
-                                                            text = hit.title,
-                                                            style = MaterialTheme.typography.bodyLarge,
-                                                            modifier = Modifier.weight(1f),
-                                                        )
-                                                        Spacer(modifier = Modifier.width(12.dp))
-                                                        Icon(
-                                                            imageVector = Icons.Default.PlayArrow,
-                                                            contentDescription = "播放",
-                                                            tint = MaterialTheme.colorScheme.primary,
-                                                        )
-                                                    }
+                                if (st.hits.isNotEmpty()) {
+                                    HorizontalDivider()
+                                    val visible = if (isExpanded) st.hits else st.hits.take(1)
+                                    visible.forEach { hit ->
+                                        Row(
+                                            Modifier.fillMaxWidth().clickable {
+                                                if (ruleStates[rule.name] === st && rule in ruleStore.getRules()) {
+                                                    launchWithRuleAndDetailUrl(rule, hit.detailUrl)
                                                 }
-                                            }
-                                        }
-                                        SourceSearchStatus.NO_RESULT, SourceSearchStatus.ERROR -> {
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                            ) {
-                                                FilledTonalButton(
-                                                    onClick = {
-                                                        editKeywordInput = st.keyword
-                                                        editKeywordTargetRule = rule
-                                                    },
-                                                ) { Text("修改检索词") }
-                                                TextButton(
-                                                    onClick = { inAppVerifyRule = rule to st.keyword },
-                                                ) { Text("内置网页过验证") }
-                                            }
+                                            }.padding(horizontal = 16.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(hit.title, modifier = Modifier.weight(1f))
+                                            Icon(Icons.Default.PlayArrow, contentDescription = "播放")
                                         }
                                     }
+                                    if (st.hits.size > 1) {
+                                        TextButton(onClick = { expandedRules[rule.name] = !isExpanded }) {
+                                            Text(if (isExpanded) "收起其他条目" else "展开全部 ${st.hits.size} 条")
+                                        }
+                                    }
+                                }
+                                when (st.blocked ?: st.status) {
+                                    SourceSearchStatus.CHALLENGE -> TextButton(onClick = {
+                                        inAppVerifyRule = rule to st.keyword
+                                    }) { Text(if (st.resumed) "仍需验证 · 去验证" else "去验证") }
+                                    SourceSearchStatus.ERROR -> TextButton(onClick = {
+                                        scope.launch { searchSingleRule(rule, st.keyword, false, resume = true) }
+                                    }) { Text(if (st.hits.isEmpty()) "重试" else "补搜失败 · 重试") }
+                                    SourceSearchStatus.NO_RESULT -> TextButton(onClick = {
+                                        editKeywordInput = st.keyword
+                                        editKeywordTargetRule = rule
+                                    }) { Text("修改检索词") }
+                                    else -> Unit
                                 }
                             }
                         }
@@ -962,9 +936,9 @@ fun DetailScreen(
                                         pendingCount > 0 && matchedSourceCount == 0 ->
                                             "正在预检片源 (${installedRules.size - pendingCount}/${installedRules.size}) · 点击选择"
                                         matchedSourceCount > 0 ->
-                                            "选择播放源 (已匹配 $matchedSourceCount 个可用源)"
-                                        else ->
-                                            "选择播放源 (手动改词或验证)"
+                                            "选择播放源 (已匹配 $matchedSourceCount 个来源)"
+                                        totalHitCount > 0 -> "选择播放源 (请手动确认)"
+                                        else -> "选择播放源"
                                     }
                                     Text(label)
                                 }
@@ -1233,90 +1207,13 @@ private fun DetailQuickAction(
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-private fun InAppVerificationWebViewDialog(
-    rule: KazumiRule,
-    keyword: String,
-    onVerifiedAndRetry: (String?) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val targetUrl = remember(rule, keyword) {
-        if (rule.searchMode == "api" || rule.searchURL.isBlank()) {
-            rule.baseURL
-        } else {
-            rule.searchURL.replace("@keyword", ApiRuleExtractor.encodeUriComponent(keyword))
-        }
-    }
-    val verifyUa = remember(rule) {
-        rule.userAgent.ifBlank { KazumiRuleEngine.DEFAULT_BROWSER_UA }
-    }
-    var heldWebView by remember { mutableStateOf<WebView?>(null) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("应用内网页验证 · ${rule.name}") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "若站点开启人机验证，请在下方完成验证后点击「验证完成并重搜」（Cookie 与 UA 将自动绑定同步）：",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                AndroidView(
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            heldWebView = this
-                            CookieManager.getInstance().setAcceptCookie(true)
-                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.userAgentString = verifyUa
-                            webViewClient = WebViewClient()
-                            webChromeClient = WebChromeClient()
-                            loadUrl(targetUrl)
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(340.dp)
-                        .clip(RoundedCornerShape(12.dp)),
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    runCatching { CookieManager.getInstance().flush() }
-                    WebViewCookieJar.recordVerifiedUserAgent(targetUrl, verifyUa)
-                    WebViewCookieJar.recordVerifiedUserAgent(rule.baseURL, verifyUa)
-                    val wv = heldWebView
-                    if (wv != null) {
-                        wv.evaluateJavascript("(function(){return document.documentElement?document.documentElement.outerHTML:'';})()") { rawJsonStr ->
-                            val decodedHtml = runCatching {
-                                kotlinx.serialization.json.Json.decodeFromString<String>(rawJsonStr ?: "\"\"")
-                            }.getOrNull()
-                            onVerifiedAndRetry(decodedHtml)
-                        }
-                    } else {
-                        onVerifiedAndRetry(null)
-                    }
-                },
-            ) {
-                Text("验证完成并重搜")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
-    )
-}
-
 internal fun sourceGroup(status: SourceSearchStatus?, elapsed: Long?) = when (status) {
     SourceSearchStatus.SUCCESS -> if (elapsed != null) 0 else 1
-    SourceSearchStatus.NO_RESULT -> 3
-    SourceSearchStatus.ERROR -> 4
-    else -> 2
+    SourceSearchStatus.CANDIDATE -> if (elapsed != null) 2 else 3
+    SourceSearchStatus.PENDING, null -> 4
+    SourceSearchStatus.CHALLENGE -> 5
+    SourceSearchStatus.NO_RESULT -> 6
+    SourceSearchStatus.ERROR -> 7
 }
 
 internal fun <T> rankSources(items: List<T>, state: (T) -> Pair<SourceSearchStatus?, Long?>): List<T> =

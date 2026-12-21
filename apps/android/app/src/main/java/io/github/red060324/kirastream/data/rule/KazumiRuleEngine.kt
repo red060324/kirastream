@@ -22,14 +22,14 @@ class KazumiRuleEngine(
 
     fun clearDiagnostics() = diagnostics.clear()
 
-    private fun resolveUserAgentFor(rule: KazumiRule, url: String): String {
+    internal fun resolveUserAgentFor(rule: KazumiRule, url: String): String {
         WebViewCookieJar.getVerifiedUserAgent(url)?.let { return it }
         WebViewCookieJar.getVerifiedUserAgent(rule.baseURL)?.let { return it }
         return rule.userAgent.ifBlank { DEFAULT_BROWSER_UA }
     }
 
     fun tryParseHarvestedSearch(rule: KazumiRule, pageHtml: String): List<RuleSearchHit>? {
-        if (pageHtml.isBlank() || rule.searchMode == "api" || rule.usePost) return null
+        if (pageHtml.isBlank() || rule.searchMode == "api" || rule.usePost || requiresVerification(rule, pageHtml)) return null
         val hits = runCatching { KazumiHtmlExtractor.parseSearchResults(pageHtml, rule) }.getOrNull()
         return hits?.takeIf { it.isNotEmpty() }
     }
@@ -83,9 +83,10 @@ class KazumiRuleEngine(
                         reqBuilder.url(candidateUrl).get()
                     }
 
-                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    httpClient.newCall(reqBuilder.build()).apply { timeout().timeout(20, TimeUnit.SECONDS) }.execute().use { resp ->
                         statusCode = resp.code
                         val rawBody = resp.body?.string().orEmpty()
+                        if (requiresVerification(rule, rawBody)) throw VerificationRequired()
                         if (!resp.isSuccessful) error("HTTP ${resp.code}")
                         val hits = KazumiHtmlExtractor.parseSearchResults(rawBody, rule)
                         diagnostics.record(
@@ -98,7 +99,11 @@ class KazumiRuleEngine(
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err
                 diagnostics.record(
-                    rule.name, if (statusCode == 0 && err is java.io.IOException) DiagnosticEvent.ConnectionFailed else DiagnosticEvent.SearchError,
+                    rule.name, when {
+                        err is VerificationRequired -> DiagnosticEvent.Challenge
+                        statusCode == 0 && err is java.io.IOException -> DiagnosticEvent.ConnectionFailed
+                        else -> DiagnosticEvent.SearchError
+                    },
                     started, statusCode, System.currentTimeMillis() - startMs,
                 )
             }
@@ -195,10 +200,11 @@ class KazumiRuleEngine(
             reqBuilder.get()
         }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        httpClient.newCall(reqBuilder.build()).apply { if ("keyword" in vars) timeout().timeout(20, TimeUnit.SECONDS) }.execute().use { resp ->
             onResponse(resp.code)
-            if (!resp.isSuccessful) error("API HTTP ${resp.code}")
             val body = resp.body?.string().orEmpty()
+            if ("keyword" in vars && requiresVerification(rule, body)) throw VerificationRequired()
+            if (!resp.isSuccessful) error("API HTTP ${resp.code}")
             return Triple(finalUrl.toString(), resp.code, body)
         }
     }
