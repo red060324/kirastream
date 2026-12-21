@@ -162,13 +162,13 @@ def inspect(cwd):
     if not active and branch == "main":
         lines.append("拉取主干后用 make branch-check 核对遗留；清理前先预览，不自动删除。")
     if not active and branch and branch != "main":
-        lines.append("交付前核对 PR 的 release 标签和版本预览；发布后运行 make release-check 和 make branch-check。")
+        lines.append("推送前核对交付授权。GitHub 接手后的状态见 docs/guidance/push-delivery.md。")
     if not active:
         lines.append("只读咨询不改文件或发起审批。当前行为见 specs/capabilities，增量见 specs/changes。需求明确后按 kirastream-spec-flow 分档，先按原话划界并调查，再起草 Lite / Full 并等待批准。")
     elif active > 1:
         lines.append("多份候选，逐项核对任务和授权。")
     if active:
-        lines.append("PR 选择 release:skip/patch/minor/major；合并前核对版本与授权，收尾先 make branch-check。")
+        lines.append("推送前分别核对合并、部署与版本授权。自动交付启用后，普通推送仅开单检查，未授权不发版。合入后先 make branch-check。")
         lines.append("只实施本次明确批准且材料齐全的范围。范围变化先更新并确认 Spec。")
     quiet = bool(base and branch and branch != "main" and active == 1 and not needs_review)
     return "\n".join(lines), quiet
@@ -189,9 +189,9 @@ def hook(event):
         return {}
     message, quiet = inspect(cwd)
     if quiet:
-        if not isinstance(prompt, str) or not re.search(r"合并|发布|发版|清理分支|merge|release", prompt, re.I):
+        if not isinstance(prompt, str) or not re.search(r"推送|合并|发布|发版|清理分支|push|merge|release", prompt, re.I):
             return {}
-        message = "合入前核对 PR 版本预览、授权、主干与 CI。发布后执行 make release-check，收尾先 make branch-check。"
+        message = "推送前核对已批准范围及合并、部署、版本许可。按 push-delivery.md 绑定签名，GitHub 接手后勿重复建单。按需 make release-check，收尾先 make branch-check。"
     if isinstance(prompt, str) and re.search("只读|不修改|为什么|为啥|仅评审", prompt):
         message = "只读咨询按问题答复，不改状态、不弹窗。\n" + message
     return {"injectSteps": [{"systemMessage": {"systemMessage": message}}], "terminationBehavior": ""}

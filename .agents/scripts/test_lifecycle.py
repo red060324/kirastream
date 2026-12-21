@@ -96,7 +96,7 @@ class ReleaseTests(unittest.TestCase):
                 release.notes("## 用户更新说明\n- " + text)
 
     def test_skip_has_no_release_side_effects(self):
-        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, GITHUB_SHA="abc",
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, GITHUB_ACTIONS="false", GITHUB_SHA="abc",
                 GITHUB_EVENT_PATH=d + "/event"), patch.object(release, "latest") as latest:
             Path(d, "event").write_text('{"pull_request":{"labels":[{"name":"release:skip"}]}}')
             release.plan()
@@ -128,7 +128,7 @@ class ReleaseTests(unittest.TestCase):
     def test_recovery_after_publish(self):
         old = dict(version="1.6.0", code=162, sha="same")
         pr = dict(labels=[{"name":"release:minor"}])
-        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, GITHUB_SHA="same",
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, GITHUB_ACTIONS="false", GITHUB_SHA="same",
                 GITHUB_EVENT_PATH=d + "/event", GITHUB_OUTPUT=d + "/output"), patch.object(
                 release, "merged_pr", return_value=pr), patch.object(release, "guard"), patch.object(
                 release, "metadata", return_value=old), patch.object(release, "latest", return_value="v1.6.0"), patch.object(

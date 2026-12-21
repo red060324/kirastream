@@ -1,3 +1,4 @@
+<!-- 自动交付启用后由机器人生成受管内容，手工单不自动接管。策略标签不能代替签署，后端部署需另获许可。 -->
 ## 关联规范 (Spec Reference)
 
 - **Active Spec**: `specs/archive/<id>/` (或注明旧路径、`Fast Path`)

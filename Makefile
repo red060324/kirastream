@@ -72,5 +72,13 @@ branch-clean: ## 默认预览，指定 BRANCH、TIP 和 APPLY=1 执行
 release-check: ## 只读核验最新正式 APK、校验和、签名与线上 OTA
 	@python3 -B .agents/scripts/release.py check
 
-test-lifecycle: ## 在临时仓库回归分支清理、发版和 OTA
+test-lifecycle: test-delivery ## 在临时仓库回归分支清理、发版和 OTA
 	@python3 -B .agents/scripts/test_lifecycle.py
+
+.PHONY: test-delivery
+test-delivery: ## 在临时 Git 仓库及模拟 API 上验证无人值守交付
+	@python3 -B -m unittest discover -s .agents/scripts -p 'test_delivery*.py'
+
+.PHONY: delivery-check
+delivery-check: ## 只读核对 GitHub 交付环境及主干保护
+	@python3 -B .agents/scripts/delivery_check.py

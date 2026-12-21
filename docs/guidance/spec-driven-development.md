@@ -1,5 +1,7 @@
 # 如何写一份可验收的变更
 
+遵循[推送交付手册](push-delivery.md)。Spec 批准仅准入开发，交付许可单独绑定最终提交。草稿普通消息交稿后暂停。Hook 非阻塞，缺失时 make agent-check 核对，禁止自动签署。
+
 入口为[流程 Skill](../../.agents/skills/kirastream-spec-flow/SKILL.md)。只需 Git、Make 和 Python 3.9+，归档锁使用 POSIX flock。Windows 请用 WSL。仓库根目录先跑 `make agent-check`。它检查当前分支相对主干和工作树的变动，含只改任务的目录。首轮 PreInvocation 复用轻量检查，非阻塞，5 秒预算。无 Hook、无 Git、分离 HEAD 或超时，人工核对分支、主干、文档和用户授权。只读咨询直接回答。显式跳过仅适用本项。
 
 ## 从问题到草稿

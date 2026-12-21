@@ -102,6 +102,7 @@ class Workflow(unittest.TestCase):
 
     def test_release_and_cleanup_advice(self):
         self.spec("APPROVED")
+        self.assertIn("推送前", str(self.hook(lastUserInput="git push")))
         self.assertIn("release-check", str(self.hook(lastUserInput="准备发布")))
         self.assertEqual(self.hook(lastUserInput="检查 UI"), {})
         self.git("switch", "main")
