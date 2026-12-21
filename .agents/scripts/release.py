@@ -103,12 +103,48 @@ def guard(sha):
         raise ValueError("release requires current main")
 
 
+def bootstrap_check(base, head, mode):
+    import delivery
+    controller = ".github/workflows/delivery.yml"
+    if run("git","ls-tree",base,"--",controller):
+        return
+    changed = delivery.paths(base,head)
+    if controller in changed and (mode != "skip" or any(
+            p == "deploy/docker-compose.ecs.yml" or p.startswith("services/api/") for p in changed)):
+        raise ValueError("首次启用只能跳过发布，禁止混入 API 或 Compose")
+
+
 def plan():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    if "pull_request" not in event and os.getenv("GITHUB_EVENT_NAME") == "push" and os.getenv("GITHUB_ACTIONS") == "true":
+        from delivery_guard import guard as preflight
+        import delivery
+        approved = preflight("android")
+        if approved["policy"] == "skip":
+            return
+        sha = os.environ["GITHUB_SHA"]
+        old = metadata(latest())
+        if old.get("sha") == sha:
+            if (old["version"], old["code"], delivery.digest(old["changes"])) != (
+                    approved["version"], approved["code"], approved["aggregate"]):
+                raise ValueError("published metadata differs from approved delivery")
+            data = old
+            output("resume", "true")
+        else:
+            rows = delivery.preview(approved, REPO, os.environ["DELIVERY_SIGNERS"])
+            data = dict(version=approved["version"], code=approved["code"], sha=sha,
+                        previous=approved["previous"], text="；".join(rows), changes=rows)
+        PLAN.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        output("version", data["version"])
+        output("code", data["code"])
+        output("ready","true")
+        return
     preview = "pull_request" in event
     sha = os.environ["GITHUB_SHA"]
     pr = event["pull_request"] if preview else merged_pr(sha)
     mode = policy([item["name"] for item in pr["labels"]]) if pr else "skip"
+    if preview and os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("GITHUB_EVENT_NAME") == "pull_request":
+        bootstrap_check(pr["base"]["sha"],pr["head"]["sha"],mode)
     if mode == "skip":
         summary("Android · release:skip，不创建版本或发布 APK")
         return
@@ -212,10 +248,19 @@ def publish(data, sdk, url):
     run("gh", "release", "edit", tag, "--target", data["sha"], "--notes=" + body, "--draft=false")
 
 
+def verify_remote_tag(tag, sha):
+    ref = "refs/tags/" + tag
+    lines = run("git","ls-remote","--tags","origin",ref,ref+"^{}").splitlines()
+    refs = {name: oid for oid, name in (line.split() for line in lines)}
+    if ref not in refs or refs.get(ref+"^{}", refs[ref]) != sha:
+        raise ValueError("remote tag does not resolve to approved commit")
+
+
 def verify(data, sdk, url):
     tag = "v" + data["version"]
     if latest() != tag:
         raise ValueError("not latest")
+    verify_remote_tag(tag,data["sha"])
     with tempfile.TemporaryDirectory() as folder:
         name = f"KiraStream-{tag}.apk"
         for asset in (name, name + ".sha256"):
@@ -258,6 +303,16 @@ if __name__ == "__main__":
         verify_ota(data, url)
         sys.exit()
     data = json.loads(PLAN.read_text())
+    if cmd in ("publish","verify") and os.getenv("GITHUB_ACTIONS") == "true":
+        from delivery_guard import guard as preflight
+        import delivery
+        record = preflight("android")
+        if (record["policy"] == "skip" or data["sha"] != os.environ["GITHUB_SHA"]
+                or data["version"] != record["version"] or data["code"] != record["code"]
+                or data["previous"] != record["previous"]
+                or delivery.digest(data["changes"]) != record["aggregate"]
+                or data["text"] != "；".join(data["changes"])):
+            raise ValueError("release inputs changed")
     if cmd == "publish":
         publish(data, sdk, url)
     elif cmd == "verify":

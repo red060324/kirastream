@@ -26,6 +26,8 @@ description: >-
 
 ## 3. Release verification
 
+推送交付需运行 make test-delivery 及 actionlint。逐条记录隔离仓真实事件、签名、主干保护、断线、部署和站内通知。模拟 API 只证明分支逻辑。交付未启用、外部授权缺失或验收未完成时不得标记为已上线。
+
 Run `make test-agent-check test-lifecycle` and lint changed Actions workflows with actionlint.
 For Android version changes verify both Gradle builds and test that an unexpected signing certificate fails.
 Check skip, conflicting policies, stale main, failed OTA rollback and same-commit retries.

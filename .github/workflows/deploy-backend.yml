@@ -15,12 +15,40 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  DELIVERY_MODE: ${{ vars.DELIVERY_MODE }}
+  DELIVERY_SIGNERS: ${{ vars.DELIVERY_SIGNERS }}
+  DELIVERY_STOPPED: ${{ vars.DELIVERY_STOPPED }}
+  DELIVERY_REPLACEMENT: ${{ vars.DELIVERY_REPLACEMENT }}
+  DELIVERY_BOOTSTRAP: ${{ vars.DELIVERY_BOOTSTRAP }}
+  DELIVERY_MANUAL_ECS: ${{ vars.DELIVERY_MANUAL_ECS }}
   ACR_PUBLIC_REGISTRY: crpi-80dvxw9gjxwditzc.cn-hangzhou.personal.cr.aliyuncs.com
   ACR_VPC_REGISTRY: crpi-80dvxw9gjxwditzc-vpc.cn-hangzhou.personal.cr.aliyuncs.com
   ACR_REPO: red-1/kirastream-api
 
 jobs:
+  preflight:
+    if: github.ref == 'refs/heads/main' && vars.DELIVERY_MODE == 'merge'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      ship: ${{ steps.gate.outputs.ship }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .agents/scripts/delivery_guard.py ecs
   build-and-deploy:
+    needs: preflight
+    environment: ecs-production
+    permissions:
+      contents: read
+      pull-requests: read
     name: Build Go API Image & Deploy to Hangzhou ECS
     runs-on: ubuntu-latest
     steps:
@@ -53,6 +81,7 @@ jobs:
           echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Build and push image to ACR
+        id: image
         uses: docker/build-push-action@v6
         with:
           context: services/api
@@ -81,20 +110,27 @@ jobs:
           ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
           ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
           ACR_VPC_REGISTRY: ${{ env.ACR_VPC_REGISTRY }}
+          KIRASTREAM_IMAGE: ${{ env.ACR_VPC_REGISTRY }}/${{ env.ACR_REPO }}@${{ steps.image.outputs.digest }}
         with:
           host: ${{ secrets.ECS_HOST }}
           username: root
           key: ${{ secrets.ECS_SSH_KEY }}
-          envs: ACR_USERNAME,ACR_PASSWORD,ACR_VPC_REGISTRY
+          envs: ACR_USERNAME,ACR_PASSWORD,ACR_VPC_REGISTRY,KIRASTREAM_IMAGE
           script: |
             set -euo pipefail
             echo "$ACR_PASSWORD" | docker login --username "$ACR_USERNAME" --password-stdin "$ACR_VPC_REGISTRY"
             cd /opt/kirastream
+            [[ "$KIRASTREAM_IMAGE" =~ @sha256:[a-f0-9]{64}$ ]]
+            export KIRASTREAM_IMAGE
             docker compose -f docker-compose.ecs.yml pull api
+            expected=$(docker image inspect --format '{{.Id}}' "$KIRASTREAM_IMAGE")
             docker compose -f docker-compose.ecs.yml up -d --no-deps api
             for i in $(seq 1 15); do
               if curl -fsS http://127.0.0.1:8080/healthz; then
                 echo ""
+                container=$(docker compose -f docker-compose.ecs.yml ps -q api)
+                test -n "$container"
+                test "$(docker inspect --format '{{.Image}}' "$container")" = "$expected"
                 echo "kirastream-api healthy!"
                 docker image prune -f >/dev/null 2>&1 || true
                 exit 0

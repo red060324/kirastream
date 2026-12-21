@@ -43,9 +43,9 @@
    - 缺陷修复：`fix/<issue-summary>`
    - 工程/文档：`chore/<topic>` 或 `docs/<topic>`
 2. **Conventional Commits**：所有提交遵循 `<type>(<scope>): <subject>` 格式（如 `feat(danmaku): add time-bucket sharding`、`test(proxy): verify HTTP 206 range slicing`），保证 GitHub 历史清晰可追溯。
-3. **Pull Request 合入**：推送分支到 GitHub 后，通过 PR 关联对应 `specs/archive/<id>/`，核对最新提交的流程检查、PRE_MERGE 和 Android 三项 CI。全绿且已获合并授权后合入 `main`。发布须有对应版本的授权，已明确授权的步骤无需重复确认。
+3. **推送交接**：按[交付手册](docs/guidance/push-delivery.md)确认是否启用。先核对需求、合并、后端部署及发布版本许可，逐项留下依据。自动化启用后 GitHub 开单并检查，未获许可禁止自动合入。不要让聊天内容、Hook 或普通提交替代签署。原有手工单仍按主干保护办理。
 
-4. **版本与收尾**：按[发布手册](docs/guidance/production-deploy.md)选择一个 `release:skip`、`release:patch`、`release:minor` 或 `release:major`。默认跳过。合并发版 PR 会自动发布，须先核对预览及版本授权。后端单独部署。合入后检查主干结果、适用的 ECS 和 OTA，再从干净 main 执行 `make branch-check`。只有确认已合入且属于当前任务时才定向清理，不得按分支前缀或日期批量删除。
+4. **收尾**：通过 GitHub 回查交付结果。部署独立于 Android 的 release:skip，主干检查、授权、镜像身份及公开版本分别核对。仅确认合入后才按[手册](docs/guidance/production-deploy.md)从干净主干 make branch-check，再预览并定向清理本次任务。
 
 ## 5. 标准验证入口
 

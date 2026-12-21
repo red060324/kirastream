@@ -1,0 +1,44 @@
+# 推送后的交付
+
+**启用条件**　先运行 `make delivery-check`，核实仓库变量 DELIVERY_MODE 和最近一次真实演练。未配置时自动建单、Android 发布和自动部署默认关闭。observe 模式会发起 PR、检查和通知，禁止自动合并与生产写入。merge 模式才允许按下列规则交付。严禁在尚未迁移凭据、启用保护、完成隔离验收的仓库直接开启。
+
+## 开发者如何判断推送结果
+
+同仓 feat/、fix/、chore/、docs/、refactor/ 任务分支采用英文、数字、点、下划线、短横线和斜杠。推送后可以关机。GitHub 按最新提交创建或更新一个 PR，预览版本、检查当前提交并提及配置的维护者。建单前故障查 Issues，写评论也失败时查 Actions 的 Reconcile delivery。定期对账补漏。手建、草稿和关闭的 PR 不由机器人接管，请勿复用已关闭的分支名。通知能否转为邮件由个人设置决定。
+
+|许可|结果|
+|---|---|
+|仅批准需求|完成开发和本地验收后按用户要求推送，未签名的提交只开单和检查|
+|允许合并|有可信签署且检查通过后合入，默认跳过 Android 发版|
+|允许发布|另绑定策略、上版、版本号和版本码，预览一致才合入|
+|涉及 API、ECS Compose 或部署工作流|必须同时允许部署，skip 仅影响 Android|
+
+合并前出错在原分支修正后绑定新 head。主干有变化先刷新基线，不沿用旧绿灯。合并后 GitHub 删除远端分支，独立核对主干、ECS、正式包和 OTA。没有确认完成时只能报告已推送或已合并。除非用户要求，正常发布无需本机再下载。分支清理按照 [发布手册](production-deploy.md) 定向核实，不删除未提交工作。
+
+## 签署操作
+
+在可信工作区使用已审查的主干工具，完成 Spec 审批、验证和归档后再提交。先核对实际授权和 diff。普通推送不要求签名。具备合并许可时，使用仓库外的受信 SSH 签署设施。在本地设置 DELIVERY_SIGNERS 为维护者批准的 SSH allowed_signers 公钥文本、DELIVERY_BOOTSTRAP 为首次接入提交。签署程序生成一个签名的空提交，原业务提交不改写。不要让候选代码、构建工具或其他模型接触签署密钥，确认未配置不可信 Git Hook 或签名程序。签署者对原始许可负责。
+
+以下示例要求已有合并许可且不触发部署。变量分别取已审核的工具目录、任务、批准材料摘要、公开测试说明、签名公钥绝对路径和核准基线。Fast Path 也须提供已批准范围的摘要。
+
+```sh
+git fetch origin main --tags
+python3 -B "$TRUSTED_SCRIPTS/delivery.py" --repo red060324/kirastream \
+  --task "$TASK" --approval "$APPROVED_DIGEST" --evidence "$PUBLIC_RESULT" \
+  --key "$SIGNING_PUBLIC_KEY" --base "$APPROVED_BASE" --merge
+git push -u origin HEAD
+```
+
+需要上线后端则另加 --deploy。改交付流程、部署配置或 Makefile 需明确许可并加 --control。发版另加 --policy patch、minor 或 major 之一，以及 --version 和 --code，先按批准值核对。说明可重复传 --note，缺省从 feat 和 fix 标题提取。签署前审核全部公开文字，严禁凭据和会话原文。受信工具需要能访问前一版元数据。不可为通过检查伪造批准、测试、签名或改标。
+
+## 管理员启用与回退
+
+1. 保存现有仓库设置和活动分支快照。先在隔离仓以测试 App、测试身份、模拟发布端和假 ECS 演练。生产脚本固定主项目，隔离副本需将仓库常量、工作流仓库限制、签名证书、镜像地址和线上端点全部换为测试值，禁止携带生产秘密。保留可复查的运行和收件证据。
+2. 要求 main 仅经 PR、严格最新分支、禁止强推及删除，管理员也不绕过。先要求 CI 中原有三个完整作业名通过。首次接入只允许经过人工复核的流程 PR，禁止夹带 API 或 Compose 改动，保持开关关闭。确认旧部署任务已排空。迁移凭据前不得合入。修改部署工作流本身会触发路径过滤，预检必须在取生产密钥之前跳过。
+3. 创建仅允许 main 分支的 delivery-control、android-production 和 ecs-production 三个环境，不许可同名标签。将 Android 密钥及 OTA SSH 凭据、ECS 的 ACR 和 SSH 凭据分别配置到对应环境。按维护者决定保留仓库级的 8 项原有配置，直到维护者另行授权删除。仓库级凭据不受环境分支策略限制。检查只核对名称，无法由此确认新旧值相同或可用。App 仅安装主项目，授予 Contents、Pull requests、Issues、Checks 写入及 Actions 读取。私钥只进 delivery-control 的 DELIVERY_APP_KEY。协调器写权限按此单仓安装限定，勿给管理权限或保护绕过。
+4. 配置仓库变量 DELIVERY_APP_ID、DELIVERY_MAINTAINER（GitHub 登录名）、DELIVERY_SIGNERS（公钥）、DELIVERY_BOOTSTRAP（引导合并 SHA）、DELIVERY_EXISTING（启用前分支到 SHA 的 JSON 对象）。保留生产 API 地址。先启用 observe。核验真实 PR 能跑检查，设置必需检查 KiraStream delivery authorization 并锁定签发 App，三项标准检查锁定 GitHub Actions。确认合并提交方式与合并后自动删分支开启。通过 admin 审核后切到 merge。使用一单获准的 skip 任务验证，无须开启原生自动合并。
+5. 以 PR 结果和 Actions 记录核对版本、附件、线上响应、部署镜像以及维护者的站内通知。后端手动 dispatch 仅允许在明确授权时临时设置 DELIVERY_MANUAL_ECS 为目标主干 SHA，用后清除。已公开版本的 OTA 失败仅重跑同一主干任务，禁止重复打标签。
+
+## 故障时谁可以继续
+
+暂停新合并先回到 observe。保留保护规则，人工取消在途写任务，确认已停止并核对已写资源。仓库变量变化不会撤回已签发的令牌。持续失败须维护者明确授权终止，将失败 SHA 加入 DELIVERY_STOPPED（空格分隔），以 DELIVERY_REPLACEMENT 指定失败 SHA、冒号与获准修复 head。修复单仍需完整授权和检查。旧任务禁重放，原失败记录不删除，修复完成清除替代映射。若仅临时故障直接重跑同 SHA，不设置替代。无法恢复 App 时，先配置等效人工保护再停用 App，保留发布记录及签名材料。已有公开版本只允许更高版本修复。

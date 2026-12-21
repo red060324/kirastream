@@ -1,0 +1,11 @@
+name: Delivery signal
+on:
+  push:
+    branches: ['feat/**', 'fix/**', 'docs/**', 'refactor/**', 'chore/**']
+permissions: {}
+jobs:
+  signal:
+    if: github.event.deleted == false
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Branch updated"

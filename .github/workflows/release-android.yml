@@ -12,9 +12,35 @@ concurrency:
   group: kirastream-android-release
   cancel-in-progress: false
 
+env:
+  DELIVERY_MODE: ${{ vars.DELIVERY_MODE }}
+  DELIVERY_SIGNERS: ${{ vars.DELIVERY_SIGNERS }}
+  DELIVERY_STOPPED: ${{ vars.DELIVERY_STOPPED }}
+  DELIVERY_REPLACEMENT: ${{ vars.DELIVERY_REPLACEMENT }}
+  DELIVERY_BOOTSTRAP: ${{ vars.DELIVERY_BOOTSTRAP }}
+
 jobs:
+  preflight:
+    if: github.ref == 'refs/heads/main' && vars.DELIVERY_MODE == 'merge'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      ship: ${{ steps.gate.outputs.ship }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .agents/scripts/delivery_guard.py android
   release:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: preflight
+    environment: android-production
+    if: needs.preflight.outputs.ship == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -36,7 +62,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git diff --name-only "$BEFORE" "$GITHUB_SHA" > "$RUNNER_TEMP/changed"
+          git diff --no-renames --name-only "$BEFORE" "$GITHUB_SHA" > "$RUNNER_TEMP/changed"
           if grep -Eq '^(services/api/|deploy/docker-compose\.ecs\.yml$|\.github/workflows/deploy-backend\.yml$)' "$RUNNER_TEMP/changed"; then
             for i in {1..90}; do
               result=$(gh run list --workflow deploy-backend.yml --event push --commit "$GITHUB_SHA" --limit 1 --json conclusion --jq '.[0].conclusion // ""')

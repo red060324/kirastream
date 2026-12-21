@@ -1,5 +1,9 @@
 name: KiraStream CI
 
+run-name: >-
+  ${{ github.event_name == 'pull_request' &&
+      format('PR {0} {1} {2} {3}', github.event.pull_request.number, github.event.pull_request.head.sha, github.event.pull_request.base.sha, join(github.event.pull_request.labels.*.name, ',')) ||
+      format('Main {0}', github.sha) }}
 on:
   push:
     branches: [main]
@@ -7,6 +11,8 @@ on:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, edited]
 
+# GitHub may start simultaneous PR events out of run ID order.
+# Do not cancel a newer check when an older event reaches the runner later.
 permissions:
   contents: read
   pull-requests: read
@@ -86,4 +92,4 @@ jobs:
       contents: write
       pull-requests: read
       actions: read
-    secrets: inherit
+    # Secrets are scoped to android-production, never inherited by PR jobs.

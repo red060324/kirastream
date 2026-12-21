@@ -1,0 +1,53 @@
+name: Reconcile delivery
+on:
+  workflow_run:
+    workflows: [Delivery signal, KiraStream CI, Deploy Backend to ECS]
+    types: [completed]
+  schedule:
+    - cron: '13,43 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: trusted-delivery
+  cancel-in-progress: false
+jobs:
+  coordinate:
+    if: >-
+      github.repository == 'red060324/kirastream' && github.ref == 'refs/heads/main' &&
+      (vars.DELIVERY_MODE == 'observe' || vars.DELIVERY_MODE == 'merge') &&
+      (github.event_name != 'workflow_run' ||
+        (github.event.workflow_run.head_repository.full_name == github.repository &&
+         (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'pull_request')))
+    runs-on: ubuntu-latest
+    environment: delivery-control
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.DELIVERY_APP_ID }}
+          private-key: ${{ secrets.DELIVERY_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+          permission-checks: write
+          permission-actions: read
+      - name: Reconcile from trusted main
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          DELIVERY_BOT: ${{ steps.app.outputs.app-slug }}
+          DELIVERY_APP_ID: ${{ vars.DELIVERY_APP_ID }}
+          DELIVERY_SIGNERS: ${{ vars.DELIVERY_SIGNERS }}
+          DELIVERY_BOOTSTRAP: ${{ vars.DELIVERY_BOOTSTRAP }}
+          DELIVERY_MAINTAINER: ${{ vars.DELIVERY_MAINTAINER }}
+          DELIVERY_EXISTING: ${{ vars.DELIVERY_EXISTING }}
+          DELIVERY_REPLACEMENT: ${{ vars.DELIVERY_REPLACEMENT }}
+          DELIVERY_STOPPED: ${{ vars.DELIVERY_STOPPED }}
+          DELIVERY_MODE: ${{ vars.DELIVERY_MODE }}
+        run: python3 -B .agents/scripts/delivery_controller.py
