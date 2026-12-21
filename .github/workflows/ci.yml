@@ -92,4 +92,12 @@ jobs:
       contents: write
       pull-requests: read
       actions: read
-    # Secrets are scoped to android-production, never inherited by PR jobs.
+    # Pass only the release inputs. The protected job resolves same-name
+    # environment values. PRs cannot invoke this job.
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      ECS_HOST: ${{ secrets.ECS_HOST }}
+      ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
