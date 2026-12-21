@@ -2,6 +2,19 @@ name: Release Android APK
 
 on:
   workflow_call:
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: true
+      ANDROID_STORE_PASSWORD:
+        required: true
+      ANDROID_KEY_ALIAS:
+        required: true
+      ANDROID_KEY_PASSWORD:
+        required: true
+      ECS_HOST:
+        required: true
+      ECS_SSH_KEY:
+        required: true
 
 permissions:
   contents: write
@@ -55,6 +68,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B .agents/scripts/release.py plan
+      - name: Check release inputs
+        if: steps.plan.outputs.ready == 'true'
+        env:
+          RESUME: ${{ steps.plan.outputs.resume }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          : "${ECS_HOST:?}" "${ECS_SSH_KEY:?}"
+          if [[ "$RESUME" != true ]]; then
+            : "${ANDROID_KEYSTORE_BASE64:?}" "${ANDROID_STORE_PASSWORD:?}" "${ANDROID_KEY_ALIAS:?}" "${ANDROID_KEY_PASSWORD:?}"
+          fi
       - name: Require matching ECS deployment when backend changed
         if: steps.plan.outputs.ready == 'true'
         env:

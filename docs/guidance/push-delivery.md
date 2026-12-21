@@ -54,3 +54,12 @@ git push -u origin HEAD
 |delivery-control|协调器 App 私钥|1|
 
 两个生产环境都使用 `ECS_HOST` 和 `ECS_SSH_KEY`，所以前两行合计有八个不同名称。仓库级保留的八项不能替代缺失的环境配置。检查警告不代表需要删除，任何清理都要等维护者明确授权。
+
+## Android 签名与 OTA 输入回归
+
+[首次失败](https://github.com/red060324/kirastream/actions/runs/50757008559)及同提交重跑均在签名前缺少 ANDROID_KEYSTORE_BASE64。环境清单能核对名称，无法证明运行器能读到值。恢复 [V-6.a 发布验收](../../specs/archive/20261221-push-delivery/test-plan.md) 时，按以下步骤检查。
+
+1. 在调用方 publish 逐项传递四项 Android 签名输入和两项 OTA 输入，在被调方 workflow_call 逐项声明。只有经过主干预检的 release 作业绑定 android-production。参见 [GitHub 可复用工作流的密钥传递规则](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow)。
+2. 运行 make test-delivery。回归测试核对两端名称，在合成环境逐一删除输入执行实际预检脚本。首次发布须六项齐备。已公开版本恢复 OTA 时只要求两项 OTA 输入。错误只记录缺少的变量名。
+3. 修改传递方式后，在私有验收仓创建独立环境。仅在环境中放入本地生成的短期测试证书、配套参数及两个无连接能力的模拟值。预先保存测试证书指纹。禁止使用生产材料。运行器必须从环境恢复证书，禁止现场生成替代证书。
+4. [隔离对照记录](https://github.com/red060324/kirastream-delivery-check/actions/runs/50759807509)中，两组共用环境。未传参组断言六项均为空。具名传参组通过预检，恢复证书，签署无业务代码的测试 APK，验证证书 SHA-256 和版本 1.5.14 / 164。模拟值只验证传入，不连接 ECS。正式发布仍须核对公开附件、签名、OTA 版本、下载地址与健康检查。
