@@ -80,9 +80,9 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Run Android Unit Tests & Build Debug/Release APKs
+      - name: Run Android & Shared Core Unit Tests and Build Debug/Release APKs
         working-directory: apps/android
-        run: gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
+        run: gradle :core-anime:desktopTest :core-anime:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
 
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

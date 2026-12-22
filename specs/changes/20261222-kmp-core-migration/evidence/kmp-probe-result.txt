@@ -1,0 +1,34 @@
+# Isolated KMP Multi-Target Compilation & Unit Test Probe (Sanitized)
+Date: 2026-12-22
+Environment (local alternative): macOS Apple Silicon, OpenJDK 17.0.21.1, Gradle 9.9.4, ANDROID_HOME=$HOME/Library/Android/sdk, NO Xcode (/Library/Developer/CommandLineTools only)
+Plugins: org.jetbrains.kotlin.multiplatform 2.1.0, com.android.library 8.7.3, org.jetbrains.kotlin.plugin.serialization 2.1.0
+Dependencies:
+- commonMain: kotlinx-coroutines-core 1.10.1, kotlinx-serialization-json 1.7.3, ktor-client-{core,content-negotiation,websockets} 3.1.0, ktor-serialization-kotlinx-json 3.1.0, okio 3.10.2
+- commonTest: kotlin("test"), kotlinx-coroutines-test 1.10.1, ktor-client-mock 3.1.0
+- jvmCommonMain (shared by androidMain + desktopMain with applyDefaultHierarchyTemplate()): ktor-client-okhttp 3.1.0, org.jsoup:jsoup 1.18.3
+- iosMain (auto-created by applyDefaultHierarchyTemplate()): ktor-client-darwin 3.1.0
+
+Command:
+ANDROID_HOME="$HOME/Library/Android/sdk" gradle -p /tmp/kirastream-kmp-probe2 :core:desktopTest :core:testDebugUnitTest :core:compileKotlinIosArm64 :core:compileKotlinIosSimulatorArm64 --no-daemon
+
+Observed tasks (all PASSED, exit code 0):
+> Task :core:compileKotlinDesktop
+> Task :core:compileKotlinIosArm64
+> Task :core:compileTestKotlinDesktop
+> Task :core:compileKotlinIosSimulatorArm64
+> Task :core:desktopTest
+> Task :core:compileDebugKotlinAndroid
+> Task :core:compileDebugUnitTestKotlinAndroid
+> Task :core:testDebugUnitTest
+BUILD SUCCESSFUL in 22s (21 actionable tasks executed)
+
+Verified capabilities in probe:
+1. Custom shared `jvmCommonMain` (for Jsoup + Ktor OkHttp engine) coexists cleanly with `applyDefaultHierarchyTemplate()` so `iosMain` (`iosArm64` + `iosSimulatorArm64`) remains intact.
+2. Explicit engine construction (`HttpClient(OkHttp)` in jvmCommonMain, `HttpClient(Darwin)` in iosMain) avoids Ktor ServiceLoader engine discovery, preventing R8 ServiceLoader runtime failures.
+3. `ktor-client-websockets:3.1.0`, `HttpTimeout`, `kotlin.concurrent.Volatile`, `okio.ByteString.sha256()`, `ktor-client-mock:3.1.0` and `kotlinx-serialization-json:1.7.3` compile and execute in `desktopTest` + `testDebugUnitTest` and compile for `iosArm64` / `iosSimulatorArm64` without Xcode.
+4. Gradle 9.9.4 emits deprecation warning for `by getting`; use `named(...)` / `getByName(...)` in real build scripts to keep both Gradle 8.10.2 (CI) and Gradle 9.9.4 (local) clean.
+
+Remaining environment boundaries (not tested by this probe):
+- Ubuntu Linux + Gradle 8.10.2 (original CI environment) will be validated in CI PR run.
+- `:app:assembleRelease` R8/ProGuard minification with Ktor 3 + Okio + `:core-anime` and `release.py` DEX URL check will be verified directly in the implementation build.
+- iOS Simulator runtime tests (`iosSimulatorArm64Test`) require Xcode and remain out of scope for this stage.
