@@ -1,23 +1,28 @@
 package io.github.red060324.kirastream
 
 import io.github.red060324.kirastream.data.rule.ApiChapterConfig
+import io.github.red060324.kirastream.data.rule.ApiEpisodePageConfig
 import io.github.red060324.kirastream.data.rule.ApiRuleExtractor
 import io.github.red060324.kirastream.data.rule.ApiSearchConfig
 import io.github.red060324.kirastream.data.rule.KazumiHtmlExtractor
 import io.github.red060324.kirastream.data.rule.KazumiRule
 import io.github.red060324.kirastream.data.rule.KazumiRuleCatalogParser
 import io.github.red060324.kirastream.data.rule.KazumiRuleParser
+import io.github.red060324.kirastream.data.rule.M3u8LocalRewriter
+import io.github.red060324.kirastream.data.rule.writeLocalPlaylist
 import io.github.red060324.kirastream.data.rule.RecommendedKazumiRules
-import io.github.red060324.kirastream.data.rule.RuleCatalogItem
 import io.github.red060324.kirastream.data.rule.RuleInstallStatus
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
-import org.junit.Test
+import java.io.File
+import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.util.Base64
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class KazumiRuleEngineTest {
 
@@ -33,7 +38,7 @@ class KazumiRuleEngineTest {
     )
 
     @Test
-    fun `KazumiRuleParser parses single JSON, array JSON, string booleans, and Base64`() {
+    fun kazumiRuleParser_parsesSingleArrayStringBooleansAndBase64() {
         val rawArray = """
             [
               {
@@ -72,7 +77,7 @@ class KazumiRuleEngineTest {
     }
 
     @Test
-    fun `KazumiHtmlExtractor extracts search hits and resolves relative URLs`() {
+    fun kazumiHtmlExtractor_extractsSearchHitsAndResolvesRelativeUrls() {
         val html = """
             <html><body>
               <div class="module-card-item">
@@ -92,7 +97,7 @@ class KazumiRuleEngineTest {
     }
 
     @Test
-    fun `KazumiHtmlExtractor extracts multi-road episode lists`() {
+    fun kazumiHtmlExtractor_extractsMultiRoadEpisodeLists() {
         val html = """
             <html><body>
               <div class="module-play-list">
@@ -116,7 +121,7 @@ class KazumiRuleEngineTest {
     }
 
     @Test
-    fun `isDirectMediaStreamUrl distinguishes HLS and MP4 from static web assets`() {
+    fun isDirectMediaStreamUrl_distinguishesHlsAndMp4FromStaticAssets() {
         assertTrue(KazumiHtmlExtractor.isDirectMediaStreamUrl("https://cdn.example.org/hls/index.m3u8?token=123"))
         assertTrue(KazumiHtmlExtractor.isDirectMediaStreamUrl("https://cdn.example.org/v/ep01.mp4"))
         assertFalse(KazumiHtmlExtractor.isDirectMediaStreamUrl("https://example.org/app.js"))
@@ -124,7 +129,7 @@ class KazumiRuleEngineTest {
     }
 
     @Test
-    fun `KazumiRuleCatalogParser parses index json, resolves rule URLs, and detects updates`() {
+    fun kazumiRuleCatalogParser_parsesIndexResolvesUrlsAndDetectsUpdates() {
         val indexJson = """
             [
               {"name": "DemoSite", "version": "1.2", "useNativePlayer": true, "author": "dev", "lastUpdate": 1730000000},
@@ -142,12 +147,10 @@ class KazumiRuleEngineTest {
         assertEquals(RuleInstallStatus.UPDATE, KazumiRuleCatalogParser.computeStatus(catalog[0], listOf(sampleRule)))
         assertEquals(RuleInstallStatus.INSTALL, KazumiRuleCatalogParser.computeStatus(catalog[1], listOf(sampleRule)))
 
-        // Repo URL validation (rejects github.com webpage, accepts raw/proxy URLs)
         assertNotNull(KazumiRuleCatalogParser.validateRepoUrl("https://github.com/org/repo"))
         assertNotNull(KazumiRuleCatalogParser.validateRepoUrl("https://rules.example.org/index.json?foo=1"))
         assertNull(KazumiRuleCatalogParser.validateRepoUrl("https://raw.githubusercontent.com/org/repo/main/index.json"))
 
-        // Multi-mirror automatic failover chain (gh-proxy -> ghfast -> direct)
         val rawGh = "https://raw.githubusercontent.com/red060324/kirastream-rules/main/index.json"
         val failover = KazumiRuleCatalogParser.resolveIndexCandidateUrls(rawGh, useMirror = true)
         assertEquals(
@@ -162,7 +165,7 @@ class KazumiRuleEngineTest {
     }
 
     @Test
-    fun `ApiRuleExtractor parses JSON API search and both nested and delimited chapter formats`() {
+    fun apiRuleExtractor_parsesSearchAndNestedOrDelimitedChapters() {
         val searchJson = """{"data":[{"id":"42","title":"葬送的芙莉莲"}]}"""
         val searchCfg = ApiSearchConfig(
             listPath = "$.data[*]",
@@ -206,7 +209,7 @@ class KazumiRuleEngineTest {
     }
 
     @Test
-    fun `Self-hosted kirastream-rules default repo, URI percent-20 encoding, keyword candidates, and pure API source ID work`() {
+    fun selfHostedDefaultRepoUriEncodingKeywordCandidatesAndPureApiSourceIdWork() {
         val rawRepo = RecommendedKazumiRules.DEFAULT_REPO_URL
         assertEquals("https://raw.githubusercontent.com/red060324/kirastream-rules/main/index.json", rawRepo)
         assertNull(KazumiRuleCatalogParser.validateRepoUrl(rawRepo))
@@ -221,11 +224,9 @@ class KazumiRuleEngineTest {
             mirroredRule,
         )
 
-        // Custom non-GitHub repo stays untouched even when mirror toggle is on
         val customRepo = "https://rules.example.org/main/index.json"
         assertEquals(customRepo, KazumiRuleCatalogParser.resolveIndexUrl(customRepo, useMirror = true))
 
-        // Spaces encode as %20 (not +) and @roadNumber / @episodeNumber render cleanly
         assertEquals(
             "https://api.example.org/search/A%20B",
             ApiRuleExtractor.renderTemplate("https://api.example.org/search/@keyword", mapOf("keyword" to "A B"), urlEncode = true),
@@ -233,23 +234,21 @@ class KazumiRuleEngineTest {
         val nestedChaptersJson = """{"data":{"roads":[{"name":"主线","episodes":[{"name":"第1话","url":""}]}]}}"""
         val nestedCfg = ApiChapterConfig(
             format = "nested",
-            episodePage = io.github.red060324.kirastream.data.rule.ApiEpisodePageConfig(
+            episodePage = ApiEpisodePageConfig(
                 url = "/play/@roadNumber-@episodeNumber.html",
             ),
         )
         val nestedRoads = ApiRuleExtractor.parseChapters(nestedChaptersJson, nestedCfg, "https://api.example.org")
         assertEquals("https://api.example.org/play/1-1.html", nestedRoads[0].episodes[0].url)
 
-        // Smart search keyword candidate derivation strips brackets and season suffixes
         val candidates = RecommendedKazumiRules.deriveSearchCandidates(
             primaryTitle = "【我推的孩子】 第三季（仅限港澳台地区）",
             originalTitle = "【推しの子】 第3期",
             aliases = listOf("我推的孩子"),
         )
         assertEquals("我推的孩子 第三季", candidates.first())
-        assertEquals(true, candidates.contains("我推的孩子"))
+        assertTrue(candidates.contains("我推的孩子"))
 
-        // Verify pure API rule (chapterMode == "api" with empty sourceTemplate) preserves raw vod_id
         val pureApiSearchCfg = ApiSearchConfig(
             listPath = "$.info.rows[*]",
             namePath = "$.vod_name",
@@ -269,7 +268,7 @@ class KazumiRuleEngineTest {
     }
 
     @Test
-    fun `KazumiHtmlExtractor scopes multi-branch union XPaths to road container and filters non-navigable hrefs`() {
+    fun kazumiHtmlExtractor_scopesMultiBranchUnionXPathsAndFiltersNonNavigableHrefs() {
         val dm84StyleRule = KazumiRule(
             name = "DM84Style",
             baseURL = "https://dm84.top/",
@@ -319,5 +318,48 @@ class KazumiRuleEngineTest {
             ),
             roads[0].episodes.map { it.url },
         )
+    }
+
+    @Test
+    fun kazumiHtmlExtractor_distinguishesPlayerWrappersAndUpgradesSameHostHttps() {
+        val wrapperUrl = "https://pl.example.org/addons/aplyer/atom.php?key=0&url=https%3A%2F%2Fcdn.example.org%2F01%2Fplaylist.m3u8"
+        assertFalse(KazumiHtmlExtractor.isDirectMediaStreamUrl(wrapperUrl))
+        assertTrue(KazumiHtmlExtractor.isDirectMediaStreamUrl("https://cdn.example.org/01/playlist.m3u8?token=abc"))
+
+        val upgraded = KazumiHtmlExtractor.resolveUrl("https://www.example.org", "http://www.example.org/detail/20220121")
+        assertEquals("https://www.example.org/detail/20220121", upgraded)
+
+        val candidates = RecommendedKazumiRules.deriveSearchCandidates("孤独摇滚！", "ぼっち・ざ・ろっく！")
+        assertTrue(candidates.contains("孤独摇滚"))
+    }
+
+    @Test
+    fun m3u8LocalRewriter_absolutizesSegmentsKeysAndProducesValidFileUriWithSpacesAndCjk() {
+        val rawM3u8 = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-KEY:METHOD=AES-128,URI="enc.key",IV=0x1234
+            #EXTINF:5.527,
+            000.jpg
+            #EXTINF:5.922,
+            /chunks/001.jpg
+        """.trimIndent()
+
+        val tmpDir = Files.createTempDirectory("kira m3u8 测试").toFile()
+        try {
+            val fileUri = M3u8LocalRewriter.writeLocalPlaylist(
+                cacheRootDir = tmpDir,
+                rawM3u8Body = rawM3u8,
+                baseUrl = "https://cdn.example.org/hls/ep01/playlist.m3u8?token=xyz",
+            )
+            assertTrue(fileUri.startsWith("file:///"))
+            val parsedUri = URI(fileUri)
+            val written = File(parsedUri).readText()
+            assertTrue(written.contains("""URI="https://cdn.example.org/hls/ep01/enc.key""""))
+            assertTrue(written.contains("https://cdn.example.org/hls/ep01/000.jpg"))
+            assertTrue(written.contains("https://cdn.example.org/chunks/001.jpg"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }

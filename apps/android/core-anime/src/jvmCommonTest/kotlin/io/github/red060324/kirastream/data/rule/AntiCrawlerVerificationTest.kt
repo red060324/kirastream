@@ -1,16 +1,16 @@
 package io.github.red060324.kirastream.data.rule
 
 import kotlinx.serialization.json.Json
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
-import org.junit.Test
+import kotlin.test.Test
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class AntiCrawlerVerificationTest {
 
     private fun ruleWith(configJson: String?) = KazumiRule(
         name = "A",
         baseURL = "https://example.org",
-        antiCrawlerConfig = configJson?.let { Json.parseToJsonElement(it) }
+        antiCrawlerConfig = configJson?.let { Json.parseToJsonElement(it) },
     )
 
     private val validConfig = """{"enabled":true,"captchaDetectType":2,"captchaDetectValue":"shared.js","captchaButton":"//button[@id='verify']"}"""
@@ -37,9 +37,12 @@ class AntiCrawlerVerificationTest {
     }
 
     @Test
-    fun sameQueryPage_ignoresFragmentOnlyAndRejectsMalformedUrls() {
+    fun sameQueryPage_ignoresFragmentDefaultPortHostCaseAndRejectsMalformedUrls() {
         assertTrue(sameQueryPage("https://example.org/search?q=1#top", "https://example.org/search?q=1#bottom"))
         assertTrue(sameQueryPage("https://example.org/search?q=1", "https://example.org/search?q=1#section"))
+        assertTrue(sameQueryPage("https://EXAMPLE.ORG:443/search?q=1", "https://example.org/search?q=1"))
+        assertTrue(sameQueryPage("http://Example.Org:80/a", "http://example.org/a"))
+        assertFalse(sameQueryPage("https://example.org:8443/a", "https://example.org/a"))
         assertFalse(sameQueryPage("https://example.org/search?q=1", "https://example.org/search?q=2"))
         assertFalse(sameQueryPage("https://example.org/a", "https://example.org/b"))
         assertFalse(sameQueryPage("http://example.org/a", "https://example.org/a"))

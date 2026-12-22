@@ -1,17 +1,17 @@
 package io.github.red060324.kirastream
 
 import io.github.red060324.kirastream.data.local.SettingsValidator
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
-import org.junit.Test
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class SettingsValidatorTest {
 
     @Test
-    fun `generateProfileId creates unique ks-prefixed ids`() {
+    fun generateProfileId_createsUniqueKsPrefixedIds() {
         val id1 = SettingsValidator.generateProfileId()
         val id2 = SettingsValidator.generateProfileId()
 
@@ -22,7 +22,7 @@ class SettingsValidatorTest {
     }
 
     @Test
-    fun `normalizeBaseUrl appends trailing slash and accepts http or https`() {
+    fun normalizeBaseUrl_appendsTrailingSlashAndAcceptsHttpOrHttps() {
         assertEquals(
             "https://api.kirastream.dev/",
             SettingsValidator.normalizeBaseUrl("  https://api.kirastream.dev  "),
@@ -34,7 +34,7 @@ class SettingsValidatorTest {
     }
 
     @Test
-    fun `normalizeBaseUrl rejects invalid schemes and malformed hosts`() {
+    fun normalizeBaseUrl_rejectsInvalidSchemesAndMalformedHosts() {
         assertNull(SettingsValidator.normalizeBaseUrl(""))
         assertNull(SettingsValidator.normalizeBaseUrl("ftp://example.com"))
         assertNull(SettingsValidator.normalizeBaseUrl("api.kirastream.dev"))
@@ -43,7 +43,7 @@ class SettingsValidatorTest {
     }
 
     @Test
-    fun `normalizeProfileId validates allowed charset and length`() {
+    fun normalizeProfileId_validatesAllowedCharsetAndLength() {
         assertEquals("ks_ab12cd34", SettingsValidator.normalizeProfileId("  ks_ab12cd34 "))
         assertEquals("my-sync_01", SettingsValidator.normalizeProfileId("my-sync_01"))
         assertNull(SettingsValidator.normalizeProfileId("ab"))

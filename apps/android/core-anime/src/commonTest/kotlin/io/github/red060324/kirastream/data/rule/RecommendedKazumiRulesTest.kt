@@ -1,8 +1,8 @@
 package io.github.red060324.kirastream.data.rule
 
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
-import org.junit.Test
+import kotlin.test.Test
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class RecommendedKazumiRulesTest {
 
@@ -19,10 +19,10 @@ class RecommendedKazumiRulesTest {
         val enAliasIdx = candidates.indexOf("Chou Kaguya-hime")
         val jpOrigIdx = candidates.indexOf("超かぐや姫")
 
-        assertTrue("Primary clean title must be first: $candidates", primaryIdx == 0)
-        assertTrue("Chinese alias must exist: $candidates", cnAliasIdx > 0)
-        assertTrue("Chinese alias must precede English alias: $candidates", cnAliasIdx < enAliasIdx)
-        assertTrue("Chinese alias must precede Japanese title: $candidates", cnAliasIdx < jpOrigIdx)
+        assertTrue(primaryIdx == 0, "Primary clean title must be first: $candidates")
+        assertTrue(cnAliasIdx > 0, "Chinese alias must exist: $candidates")
+        assertTrue(cnAliasIdx < enAliasIdx, "Chinese alias must precede English alias: $candidates")
+        assertTrue(cnAliasIdx < jpOrigIdx, "Chinese alias must precede Japanese title: $candidates")
     }
 
     @Test
