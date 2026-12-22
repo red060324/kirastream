@@ -36,7 +36,6 @@ description: >-
    - **Cross-End Contract Ownership**: SQL schema, `docs/api/openapi.yaml`, `packages/shared-types`, Go DTOs, and Electron `preload.ts` types align cleanly.
    - **Resource Lifecycle**: Explicit TTL on every new Redis key (`0` is forbidden for undecided TTL); stream `pipeline` teardown on `HTTP 206` disconnect; WebGL texture/shader `dispose()` and `Web Worker` termination on unmount; Go WebSocket goroutine `Context` cancellation.
    - **Boundary Error Normalization**: Driver sentinels (`pgx.ErrNoRows`, `redis.Nil`) and raw third-party HTTP errors normalize inside `repository` / `provider` adapters.
-   - **Compliance Purity**: Zero hardcoded pirated site URLs in repo; zero video hosting/proxying on the Go cloud server.
 
 ### 普通消息交稿后必须停下
 
@@ -48,7 +47,7 @@ After approval:
 
 1. Recheck the branch and approved scope with `make agent-check`, `make spec-check CHANGE=<id>` and the actual approval message. Never commit feature work directly on `main`.
 2. Implement strictly in **`Contract -> Core Engine/Domain -> Adapter -> UI Wiring`** order using Conventional Commits (`feat(...)`, `fix(...)`, `test(...)`, `docs(...)`).
-3. When touching cross-end contracts, activate `kirastream-contract-bridge`.
+3. When designing or modifying KMP modules, domain models, multi-platform ports/adapters, or client shell wiring, activate `kirastream-kmp-architecture`. When touching cross-end contracts, activate `kirastream-contract-bridge`.
 4. If scope, schema, or contract changes mid-flight, update the Spec first and obtain approval for the change before modifying affected code.
 5. Never place `test-only` branches, temporary hardcoded mocks, `//nolint`, or `@ts-ignore` in production paths.
 
