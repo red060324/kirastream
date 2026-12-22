@@ -23,14 +23,6 @@ import java.io.File
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 
-data class SniffedMediaStream(
-    val streamUrl: String,
-    val referer: String,
-    val userAgent: String,
-    val cookie: String? = null,
-    val isHls: Boolean = false,
-)
-
 internal class ActiveSniffSession(
     val cacheDir: File,
     val episodePageUrl: String,

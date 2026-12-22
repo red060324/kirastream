@@ -75,6 +75,7 @@ android {
 }
 
 dependencies {
+    implementation(project(":core-anime"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
@@ -95,8 +96,6 @@ dependencies {
     implementation(libs.androidx.media3.database)
     implementation(libs.androidx.media3.ui)
 
-    implementation(libs.retrofit.core)
-    implementation(libs.retrofit.kotlinx.serialization)
     implementation(libs.okhttp.core)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
