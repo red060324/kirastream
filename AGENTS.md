@@ -1,16 +1,13 @@
 # AGENTS.md — KiraStream 全局项目宪法
 
-本文件是 `kirastream` 仓库（Go 高并发后端 + Electron 桌面端 + React 19 / WebGL 播放器）的最高工程准则。任何人类开发者或 AI Agent 在修改代码前必须遵守以下边界与门禁。
+本文件是 `kirastream` 仓库（Go 云端服务 + KMP 多端共享核心 + Android / iOS / macOS / Windows / Web 平台壳）的最高工程准则。任何人类开发者或 AI Agent 在修改代码前必须遵守以下边界与门禁。
 
-## 1. 核心产品与合规红线（不可逾越）
+## 1. 安全基线与外部 API 礼仪
 
-1. **云端与端侧权责分离**：
-   - `services/api`（Go 云端服务）**严禁存储、抓取、反向代理或分发任何第三方盗版视频流与采集规则**。仅负责公开元数据（Bangumi / `bangumi-data`）、完全自研的弹幕引擎、多端播放进度同步与 AI 语义检索。
-   - `apps/desktop`（Electron 客户端）出厂**保持 100% 纯净**（仅内置开源 CC 授权测试流、本地文件与 WebDAV 协议支持；自定义源扩展仅提供本地通用沙箱接口，主仓严禁内置违规站点 URL）。
-2. **Electron 安全基线**：
+1. **Electron 安全基线**：
    - 渲染进程强制 `nodeIntegration: false`、`contextIsolation: true`、`sandbox: true`（或最小必要权限）。
    - 严禁将整个 `ipcRenderer` 直接暴露给 `window`；所有跨进程调用必须在 `packages/shared-types` 定义强类型契约并经 `preload.ts` 白名单桥接。
-3. **外部开放 API 礼仪**：
+2. **外部开放 API 礼仪**：
    - 调用 Bangumi Open API (`https://api.bgm.tv/v0/...`) 必须携带合规 `User-Agent: kirastream/kirastream-desktop/<version> (https://github.com/red060324/kirastream)`，严禁使用 HTTP 库默认 UA 或无节制并发刷接口。
 
 ## 2. 研发工作流（SDD 三档分流）
@@ -25,15 +22,21 @@
 
 > **铁律**：当实现过程中发现需求范围、表结构或跨端接口需调整时，**必须先更新活跃 Spec，确认新增范围后再修改生产代码**。严禁在生产路径遗留 `test-only`、硬编码 Mock 或 `//nolint` / `@ts-ignore`。
 
-## 3. 三端分层与资源生命周期底线
+## 3. 多端分层与资源生命周期底线
+
+完整工程标准见 [engineering-standards.md](docs/reference/engineering-standards.md)，多平台 KMP 架构与领域建模细则见 [kirastream-kmp-architecture](.agents/skills/kirastream-kmp-architecture/SKILL.md)。
 
 1. **Go 后端 (`services/api/internal/`)**：
    - 严格单向依赖：`transport (HTTP/WS)` -> `service (领域编排)` -> `repository (PG/Redis/外部API)`。
    - 底层驱动哨兵错误（如 `pgx.ErrNoRows`、`redis.Nil`）必须在 `repository` 边界归一化为领域语义错误，禁止泄漏至 `service` 或 `transport`。
    - 所有新增 Redis Key 必须明确声明 TTL（严禁用 `0` 表示未决 TTL）；所有后台/WebSocket Goroutine 必须绑定 `context.Context` 优雅退出。
-2. **Electron 主进程 (`apps/desktop/electron/`)**：
+2. **KMP 多端共享核心与平台壳 (`apps/android/` 及未来五端壳)**：
+   - **微内核业务无关**：`:core-common` 不包含任何单业务域概念、封闭业务枚举或平台布尔清单；垂直业务插件（`:core-anime`、`:core-music` 及未来新域）彼此零依赖，仅单向依赖 `:core-common`。
+   - **三层复用与窄接口**：`commonMain` 保持纯函数内核（Functional Core）且严禁平台 import（`android.*`/`java.*`/`okhttp3.*`/`org.jsoup.*`）；平台差异优先用**窄 Port + 构造注入**（缺能力传 `null` 或空列表），JVM 族共享放 `jvmCommonMain`，`expect/actual` 仅限极底层无状态原语。
+   - **资源生命周期与 R8 守卫**：每个含 `@Serializable` 的 KMP 模块须自配 `consumer-rules.pro`；Android 端全进程共享单一 `StandaloneDatabaseProvider`、在线与离线 `SimpleCache` 物理分目录、双域 Coil `ImageLoader` 共享单一 `MemoryCache`、`targetSdk=35` 离线下载前台服务合规声明 `dataSync`。
+3. **Electron 主进程 (`apps/desktop/electron/`)**：
    - 本地 `HTTP 206 Range` 流媒体代理必须监听客户端连接关闭事件（`req.on('close')` / `AbortSignal`），立即销毁底层文件流或网络流，防止文件描述符与内存背压泄漏。
-3. **React + WebGL/Worker 渲染层 (`apps/desktop/src/`)**：
+4. **React + WebGL/Worker 渲染层 (`apps/desktop/src/`)**：
    - 切集或卸载播放器组件时，必须显式调用 `gl.deleteTexture / deleteFramebuffer / deleteProgram` 并 `worker.terminate()`，严禁 GPU 显存与线程泄漏。
 
 ## 4. Git 分支、开源提交与 PR 规范（GitHub Flow）

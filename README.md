@@ -1,6 +1,6 @@
 # KiraStream
 
-> Next-generation full-stack anime desktop client powered by **Go**, **Electron**, **React 19**, **WebGL2 Anime4K**, and a self-hosted real-time Danmaku engine.
+> Next-generation multi-platform media client (Android / iOS / macOS / Windows / Web) powered by **Go**, **Kotlin Multiplatform (KMP)**, **Jetpack Compose / Media3**, and **React 19 / Electron**.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
@@ -45,8 +45,9 @@ KiraStream separates **cloud intelligence** from **local media playback**:
   - Main-process `HTTP 206 Range` loopback streaming proxy with backpressure control & CORS headers (local files, WebDAV/Alist, extensible clean plugin interface)
   - WebGL2 `Anime4K` real-time upscaling shader pipeline with split-screen comparison
   - `OffscreenCanvas` + `Web Worker` 60fps high-density Danmaku renderer & Wasm ASS subtitle engine
-
-> **Compliance Notice**: KiraStream's cloud backend never stores, scrapes, or proxies third-party copyrighted video streams. The repository contains zero built-in unauthorized streaming sources.
+- **Multi-Platform Shared Core & Android Client (`apps/android` — KMP + Compose + Media3 + Room)**
+  - Business-agnostic KMP microkernel (`:core-common`) + independent vertical domain plugins (`:core-anime`, `:core-music`, and future domains)
+  - Narrow Port + constructor injection across platforms (`commonMain` -> `jvmCommonMain`/`appleMain` -> thin platform shells)
 
 ## Quick Start
 
@@ -65,6 +66,7 @@ This repository follows a Spec-Driven Development (SDD) workflow governed by [AG
 - `kirastream-research` — investigate source versions, evidence, alternatives and limitations
 - `kirastream-spec-review` — independent research, product, technical and testing reviews
 - `kirastream-spec-flow`: Adaptive Fast / Lite / Full Spec lifecycle & approval gates
+- `kirastream-kmp-architecture`: Business-agnostic 5-platform KMP microkernel, vertical domain plugins, AI-friendly conventions & boundary checker
 - `kirastream-contract-bridge`: Cross-language contract sync (SQL / OpenAPI / Shared TS / Electron IPC)
 - `kirastream-test-guard`: Open-source test & compliance gate (`go test -race`, `Vitest`, compliance scan)
 - `kirastream-media-bench`: `HTTP 206 Range` proxy probe, Go concurrency benchmarks & GPU resource checks

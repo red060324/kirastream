@@ -7,7 +7,6 @@ info:
     Legacy keys remain readable. From 10^15 to below 8*10^15, the key is
     10^15 + subjectId * 10^8 + Bangumi episode ID. Higher keys are isolated
     identities without automatic external matching.
-    Contains zero copyrighted video hosting endpoints by architectural design.
 servers:
   - url: http://localhost:8080
     description: Local development Go server

@@ -29,3 +29,24 @@
    - 视频高频播放进度（`timeupdate` / `requestVideoFrameCallback`）通过瞬态 Ref 或细粒度 Zustand selector 订阅，禁止挂载在顶层页面 State 引发整页重绘。
 2. **WebGL 资源确定性回收**：
    - `Anime4K` 着色器管线必须封装统一的 `dispose()` 方法，在组件卸载及 WebGL Context Lost 时清理所有纹理、帧缓冲与着色器程序。
+
+## 4. 全平台 KMP 核心、领域建模与 AI-Friendly 架构标准 (`apps/android` 及未来五端)
+
+面向 **Android / iOS / macOS / Windows / Web** 五端演进，所有客户端核心模块与平台壳层遵守以下标准（完整多平台切分指南、踩坑库与当前域蓝图见 `.agents/skills/kirastream-kmp-architecture/SKILL.md`）：
+
+1. **业务无关微内核 + 平等垂直业务插件（Microkernel + Vertical Slices）**：
+   - **双契约锚点**：全 5 端共享云端契约（`docs/api/openapi.yaml` ↔ `packages/shared-types` ↔ `services/api` ↔ KMP DTO）；原生四端（Android / iOS / macOS / Windows）共享 KMP 核心，且领域模型不强绑本地文件系统以保留未来 Web `wasmJs` 演化空间。
+   - **微内核 `:core-common` 零业务耦合**：严禁包含单业务域概念、封闭业务枚举（如写死 `{ANIME, MUSIC}`）或平台功能布尔清单。仅提供基础设施原语（HTTP/KV/Cookie/时钟/锁/URL/`KtorApiSupport`）与开放扩展契约：`DomainId(val value: String)`、`StorageTier`、`StorageDomainRegistration`、`OfflineDownloadItem/Store`、`MediaFocusCoordinator`、`AppPreferences`。
+   - **垂直域零互依 + 开放源 SPI**：每个业务域（`:core-anime`、`:core-music` 及未来任意 `:core-<domain>`）只单向依赖 `:core-common`，兄弟域彼此零依赖；外部内容源统一通过开放 `SourceProvider` SPI 注册，跨域联动（如点击关联 OST 试听、独占前景播放暂停后台音频）仅由平台壳或微内核 `MediaFocusCoordinator` 编排。
+2. **三层多平台复用 + 能力即注册（Capability by Presence）**：
+   - 优先使用 **窄 `interface` Port + 显式构造注入**（85% 场景）：有能力就注入 Adapter/Provider 列表，不支持的平台（如 Web 无本地离线或嗅探）传 `null` 或空列表，禁止维护集中式平台布尔开关。
+   - 同技术族共享库（如 Android + Desktop 共用 `OkHttp`/`Jsoup`/`PipePipe`）放 `jvmCommonMain`（未来 Apple 族放 `appleMain`）；`expect/actual` 仅限极底层无状态 OS 原语（全仓严控数量）。
+   - `commonMain` 严禁引入 `android.*`、`androidx.*`、`java.*`、`javax.*`、`retrofit2.*`、`okhttp3.*` 或 `org.jsoup.*`。
+3. **Functional Core / Imperative Shell + 三层模型隔离（ACL）**：
+   - 每个业务域内部分清**纯函数内核**（不可变领域模型 + 零 I/O 纯状态机/策略，在 `commonTest` 秒级测透）与**薄命令式外壳**（数据适配与无状态 UI）。
+   - 严格区分 **Wire DTO**（`*Dto`）、**Storage Entity**（Room `@Entity` / 磁盘 `Cached*`）与 **Domain Model**（不可变 `val`，不暴露 `okio.Path`、Room 注解或框架类型）；所有跨端实体使用**业务自然键或稳定 UUID**（如 `bgmId`、`AudioTrackKey(providerId, sourceCode, trackId)`、`OfflineItemId`、`playlistId`）与 `updatedAtEpochMs`，严禁以本地自增 ID 作为对外主键。
+   - 显式构造注入优先于隐式 DI/反射；遵循 `T04` 避免 1 行空壳 `UseCase`；新文件与重构屏幕按 `State/ViewModel + Policy + 无状态组件 + Screen 容器` 控制在 ~200–450 行内，避免上千行上帝文件。
+4. **平台资源生命周期、R8 守卫与机械自检**：
+   - 每个含 `@Serializable` 的 KMP 模块必须自带 `consumer-rules.pro` 保护其包下 `$$serializer`、`Companion` 与枚举；
+   - Android 端媒体与存储组件须遵守单锁/内存守卫：全进程共享单一 `StandaloneDatabaseProvider`、在线与离线 `SimpleCache` 物理分目录、双域 Coil `ImageLoader` 共享单一 `MemoryCache`、`targetSdk=35` 前台下载服务合规声明 `dataSync`；
+   - 修改 KMP 模块或边界后运行 `.agents/skills/kirastream-kmp-architecture/scripts/check_kmp_boundaries.sh` 做机械自检。
