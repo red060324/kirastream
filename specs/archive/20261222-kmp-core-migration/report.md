@@ -1,0 +1,51 @@
+# 交付记录
+
+Digest: 2b0fcbbd073a9659238f9859895844e977c79b79216e66979bcc55d74add13f5
+
+|测试 ID|环境|输入|实际输出|证据|结果|
+|---|---|---|---|---|---|
+|V-1.a|本地 macOS ARM64 / OpenJDK 17 / Gradle 9.9.4 / Android SDK|在 `apps/android` 执行 `gradle :core-anime:compileDebugKotlinAndroid :core-anime:compileKotlinDesktop :core-anime:compileKotlinIosArm64 :core-anime:compileKotlinIosSimulatorArm64 :core-anime:desktopTest :core-anime:testDebugUnitTest --no-daemon`|6 个任务全部退出码 0，`BUILD SUCCESSFUL`；`:core-anime:desktopTest` 19 套件 74 用例全绿，`:core-anime:testDebugUnitTest` 19 套件 74 用例全绿|`apps/android/core-anime/build/test-results/desktopTest/TEST-*.xml`、`apps/android/core-anime/build/test-results/testDebugUnitTest/TEST-*.xml`|PASS|
+|V-1.b|本地 macOS ARM64 / Android SDK|执行 `:app:assembleRelease -PKIRASTREAM_API_URL=https://api.example.com/ --no-daemon` 并检查产物与构建配置|产出 `apps/android/app/build/outputs/apk/release/app-release.apk`（3,720,047 bytes），`:app` 路径与 `applicationId` 不变，`:core-anime` 声明 `android.namespace = "io.github.red060324.kirastream.core.anime"`|`apps/android/app/build/outputs/apk/release/app-release.apk`、`apps/android/core-anime/build.gradle.kts`|PASS|
+|V-2.a|本地 Python 全量静态扫描|扫描 `apps/android/core-anime/src/commonMain/**/*.kt`（46 个文件）正则匹配禁入 `import` 与 JVM-only API|0 命中 `^import\s+(android\|androidx\|java\|javax\|okhttp3\|retrofit2\|org\.jsoup)\.`，0 命中 `String\.format`、`@Synchronized`、`kotlin\.jvm\.Volatile`、`Locale\.ROOT`|`apps/android/core-anime/src/commonMain/`（46 文件全量扫描退出码 0）|PASS|
+|V-3.a|本地 JVM（Desktop + Android UnitTest）|运行迁入 `:core-anime` 的 `CatalogModelsTest`、`KazumiRuleEngineTest`、`SearchAliasesTest`、`ResolutionCoreTest`、`RecommendedKazumiRulesTest`、`AntiCrawlerVerificationTest`、`MediaFingerprintCalculatorTest`、`MediaFingerprintCalculatorJvmTest`、`ResolvedEpisodeTest`|全部 PASS；`formatRating` 全矩阵、`sameQueryPage` 默认端口/大小写/畸形 IPv6、`M3u8LocalRewriter` 含空格/中文路径 `file:///` URI、`InputStream` 不关闭调用方流与 MD5/SHA-256/XPath 全等价|`apps/android/core-anime/src/commonTest/`、`apps/android/core-anime/src/jvmCommonTest/`|PASS|
+|V-3.b|本地 JVM（Ktor `MockEngine`）|运行 `RuleFailureTest`（覆盖 `KazumiRuleEngine.search`、`fetchChapterRoads`、`fetchRawTextWithFallback`）|PASS；不发送 `Connection` 受限头、不抛 `UnsafeHeaderException`，携带 `User-Agent`/`Referer`/`Accept-Language`/表单体，`fetchRawTextWithFallback` 验证多镜像回退、BOM 剥离与 SHA-256 失配拒绝|`apps/android/core-anime/src/jvmCommonTest/kotlin/io/github/red060324/kirastream/data/rule/RuleFailureTest.kt`|PASS|
+|V-4.a|本地 JVM（Ktor `MockEngine`）|运行 `CatalogRepositoryTest`（穿透真实 Ktor 4 API + 4 Repository）与 `RuleFailureTest` 双搜索超时用例|PASS；验证 4 API 路径/可空 Query 不传 `"null"`/`Content-Type: application/json`/`deviceName`、400/404/500/`kotlinx.io.IOException` 归一化与 `CancellationException` 重抛；HTML 与 API 双搜索路径均为 `requestTimeoutMillis=20_000L` & `socketTimeoutMillis=20_000L`，`fetchChapterRoads` 保持非 20s|`apps/android/core-anime/src/commonTest/kotlin/io/github/red060324/kirastream/CatalogRepositoryTest.kt`、`apps/android/core-anime/src/jvmCommonTest/kotlin/io/github/red060324/kirastream/data/rule/RuleFailureTest.kt`|PASS|
+|V-4.b|本地 JVM（真实 OkHttp 引擎 + 回环 `ServerSocket`）|运行 `WebSocketClientsTest`（真实 `HTTP/1.1 404`/`503` 回环桩、`OkHttpConfig` 心跳、HTTP `createRoom`/`fetchRoom`、幂等关闭）|PASS；真实 404 握手失败后 2.2s 内总连接次数 1、`connectedRoomCode=null`、`isReconnecting=false`；503 触发重连并在 `disconnectRoom`/`shutdown` 后停止；两客户端 OkHttp `pingIntervalMillis == 30_000`；重复关闭与关闭后发送均幂等不抛异常|`apps/android/core-anime/src/jvmCommonTest/kotlin/io/github/red060324/kirastream/data/remote/WebSocketClientsTest.kt`|PASS|
+|V-5.a|本地 Kotlin/Native 编译 + 源码静查（无 Xcode）|执行 `:core-anime:compileKotlinIosArm64 :core-anime:compileKotlinIosSimulatorArm64` 并核查 `PlatformHtml.ios.kt`|两 iOS 目标编译均退出码 0、无 `org.jsoup.*` 依赖；`PlatformHtml.ios.kt` 对 XPath 解析显式抛出 `UnsupportedOperationException`|`apps/android/core-anime/src/iosMain/kotlin/io/github/red060324/kirastream/core/PlatformHtml.ios.kt`|PASS|
+|V-6.a|本地 JVM（假 `PlatformCookieStore` + `MockEngine`）|运行 `RuleFailureTest.perHopCookiesCrossDomainRedirectIsolationAndFourLevelUaPriority`、`CatalogRepositoryTest`（`LoadTimings.lines`）与 `DiagnosticTimelineTest`|PASS；同域 `Set-Cookie` 回写生效且跨域名 302 不泄漏旧域 Cookie；UA 严格遵循 4 级优先级；`LoadTimings.lines` 记录含 `目录` 的完成/失败/取消条目；`DiagnosticTimeline` 脱敏且有界 40 条|`apps/android/core-anime/src/jvmCommonTest/kotlin/io/github/red060324/kirastream/data/rule/RuleFailureTest.kt`、`apps/android/core-anime/src/commonTest/kotlin/io/github/red060324/kirastream/data/rule/DiagnosticTimelineTest.kt`|PASS|
+|V-7.a|本地 JVM|运行 `RuleUpdatesTest`、`RuleFailureTest` 与 `KazumiRuleStoreCoreTest`（基于 `FakeRuleSnapshotStorage` 与 v1.5.14 `RuleSnapshot` JSON）|PASS；来源冲突、`addOnly`、旧快照 `serial`、`saveManual(expectedSerial)` 与 `readOnly=true` 写操作全部被拒绝，原规则列表与版本保持不变，`legacyHash` SHA-256 一致|`apps/android/core-anime/src/commonTest/kotlin/io/github/red060324/kirastream/data/rule/KazumiRuleStoreCoreTest.kt`、`RuleUpdatesTest.kt`|PASS|
+|V-8.a|本地纯 JVM（无 Robolectric）|运行 `LocalLibraryStoreTest`（含 v1.5.14 黄金 JSON、连续二次写、损坏 JSON 回退）、`CatalogTtlCacheTest`（含 `popular_726563656e745fe799bee59088.json`、`detail_400602.json`、`CoverUrlNormalizer`）、`DeviceSettingsStoreTest`（全部 25 持久键 + `PREFS_NAME` + `defaultApiBaseUrl`）、`SettingsValidatorTest`、`WebViewCookieJarTest`、`AppContainerTest`|全部 PASS；所有既有数据路径、编码文件名、25 持久设置键 + `PREFS_NAME`、默认 URL 注入、`WebViewCookieJar` 大小写域名归一化与 `AppContainer.close()` 幂等均验证通过（真 Android `SQLiteOpenHelper`/`SharedPreferences` 驱动范围说明见下文）|`apps/android/core-anime/src/commonTest/kotlin/io/github/red060324/kirastream/data/local/`、`apps/android/app/src/test/java/io/github/red060324/kirastream/data/rule/WebViewCookieJarTest.kt`、`AppContainerTest.kt`|PASS|
+|V-8.b|本地 JVM + `git diff --stat`|统计 `(:core-anime:testDebugUnitTest + :app:testDebugUnitTest)` JUnit XML 非重复 `@Test` 数，核查 `:app` 拆分留存单测与 `ui/**` 改动面|`:core-anime:testDebugUnitTest` 19 套件 74 用例 + `:app:testDebugUnitTest` 21 套件 52 用例，非重复合计 **126** 用例（>= 109 基线，全部执行且 0 失败）；`ui/**` 仅 `RuleOnboardingScreen.kt` 异常分支 4 行变更，其余 32 页面及 `ui/player/` Media3 文件零改动|`apps/android/app/build/test-results/testDebugUnitTest/TEST-*.xml`、`apps/android/core-anime/build/test-results/testDebugUnitTest/TEST-*.xml`|PASS|
+|V-9.a|本地 Release R8 构建 + APK DEX 扫描|执行 `:app:assembleRelease -PKIRASTREAM_API_URL=https://api.example.com/ --no-daemon`，扫描 `mapping/release/{usage,mapping,seeds}.txt` 与 APK 内 `classes*.dex`|退出码 0；7 个关键 `@Serializable` `$$serializer` 类均未裁剪且全部命中 `seeds.txt`/`mapping.txt`；`KiraSniffJsBridge` 类、构造与 `@JavascriptInterface` 方法保留在 `seeds.txt`；`classes.dex` 含 `https://api.example.com/` 字节串|`apps/android/app/build/outputs/apk/release/app-release.apk`、`apps/android/app/build/outputs/mapping/release/{seeds,mapping,usage}.txt`|PASS|
+|V-9.b|仓库根目录全量门禁|执行 `make pre-merge && make test-agent-check`|全部退出码 0：`compliance-scan` 零违规、Go `vet` + `go test -race` 6 包全绿、TS `typecheck`（`shared-types`/`admin`/`desktop`）与 Vitest（`admin` 2 + `desktop` 4）全绿、`test-agent-check` 47 用例全绿|本地 `make pre-merge && make test-agent-check` 完整输出|PASS|
+|V-10.a|本地预演（CI 原始环境 Gradle 8.10.2 待 PR CI 闭环）|核对 `.github/workflows/ci.yml` `android-gate`（被 `release-android.yml` `publish.needs` 依赖）并在本地执行一致命令序列|`.github/workflows/ci.yml` 显式执行 `:core-anime:desktopTest :core-anime:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease` 且不含 iOS 编译任务；本地预演全部退出码 0|`.github/workflows/ci.yml`、本地完整 Gradle 预演输出|PASS|
+
+|门禁|证据|结果|
+|---|---|---|
+|规格对齐|对照 `make spec-diff CHANGE=20261222-kmp-core-migration` 与 `spec.md` `I-1`~`I-6`/`AC-1`~`AC-5`：新增 `:core-anime` 四端 KMP 模块并保留 `:app` 与发版产物路径不变；零新功能、零 UI/交互改动（`ui/**` 仅 `RuleOnboardingScreen.kt` 4 行异常识别适配）、零老用户数据格式破坏；无后端/Electron/OpenAPI 越界改动|PASS|
+|合入任务|`tasks.md` 全部 8 项 `[PRE_MERGE]` 任务（`T-1`~`T-8`）均已落实并勾选完成，且与 `git diff` 一一对应|PASS|
+|需求追踪|5 项验收 `AC-1`~`AC-5` 分别映射 `V-1.a`~`V-10.a` 全部 15 条必测，无遗漏；独立复核意见 `REV-1`~`REV-19`（含非阻塞 `WatchPartyClient.shutdown()`、`AppContainer.close()` 幂等单测与 25 持久设置键精确核对）均已闭环|PASS|
+|合规与资源|`compliance_scan.sh` 零违规（无 `test-only` 分支、硬编码 Mock、`//nolint`、`@ts-ignore` 或盗版站点）；`AppContainer.close()` 在 `reloadContainer()` 释放共享 Ktor `HttpClient`；`DanmakuSocketClient` 与 `WatchPartyClient` 均使用有界出站 `Channel`、引擎层 30s 心跳、404 断重连与非阻塞幂等关闭；4 个 Repository 显式重抛 `CancellationException`；`KazumiRuleEngine` 逐跳清旧 `Cookie` 防跨域 302 泄漏|PASS|
+|验证执行|本地 15 条必测（`V-1.a`~`V-10.a`）全部实跑通过（126 非重复单测全绿、四端编译全绿、Release R8 + DEX URL 校验全绿、`make pre-merge` 与 `make test-agent-check` 全绿），未测边界已在下方如实列出|PASS|
+
+## 模拟器 R8 Release APK 实机冒烟记录
+
+- **环境**：本机 Android 模拟器 `medium_phone`（`sdk_gphone64_arm64` / `emulator-5554`），安装带正式公开 API 地址（`-PKIRASTREAM_API_URL=http://121.41.28.41:8080/`）构建的 R8 混淆版 `app-release.apk`。
+- **实测链路与结果**：
+  1. 首次安装冷启动 668 ms，正常触发版本检查弹窗，全程 `logcat` 零崩溃（无 `FATAL EXCEPTION` / `NoClassDefFoundError` / `NoSuchMethodError` / `SerializationException` / `SQLiteException`）；
+  2. 首次引导页通过 Ktor 成功拉取在线规则目录（8 个来源），SHA-256 校验并安装 6 条规则入真实 Android SQLite `installed-rules.db`，`我的 -> 规则设置` 显示“已安装 6 条番剧来源规则”；
+  3. 推荐页（`超辉夜姬！`、`葬送的芙莉莲 第二季` 等）、番剧详情页（`Bangumi #515759`、剧情简介、10 话章节、并发预检片源 `0/6`）、时间表页（`2026年 秋季`）与我的页均正常加载渲染；
+  4. `am force-stop` 强杀后冷重启（217 ms）直接进入主目录（不重复引导），证实真实 Android `SharedPreferences`（`kirastream_device_settings`）与 SQLite 持久化生效。
+
+## 自动化未覆盖边界与残余风险
+
+1. **iOS 运行时与模拟器测试未运行**：本机未安装完整 Xcode，本次仅验证 `:core-anime:compileKotlinIosArm64` 与 `:core-anime:compileKotlinIosSimulatorArm64` 编译通过及 `PlatformHtml.ios.kt` 源码显式抛 `UnsupportedOperationException`，未运行 `iosSimulatorArm64Test` 与 iOS 实机测试；iOS 端 XPath 运行时及原生正则实测留待具备 Xcode 的 Stage 3。
+2. **真机老版本覆盖升级与 WebView 站点验证人工链路未自动执行**：本次已在 Android 模拟器验证全新安装 R8 Release APK 的 SQLite/SharedPreferences 读写与冷重启，但尚未覆盖 v1.5.14 真机旧包原位覆盖升级与带反爬验证站点的手工 WebView 交互冒烟。
+3. **CI 原始环境差异**：本机运行在 macOS Apple Silicon + Gradle 9.9.4，而 GitHub Actions `android-gate` 运行在 `ubuntu-latest` + Temurin JDK 17 + Gradle 8.10.2（`-Xmx2048m`）；且本机未安装 `actionlint`。Gradle 8.10.2 兼容性、Workflow 静态检查与 `-Xmx2048m` 堆内存余量将在 PR 提交后的 GitHub Actions `android-gate` 中最终闭环。
+
+## 回退方案与后续步骤
+
+- **回退方案**：本次为纯内部重构且保持所有老用户本地数据格式（`kirastream_library_v1.json`、`kirastream_catalog_ttl`、`SharedPreferences` 25 持久键、`installed-rules.db`）100% 向后兼容；若真机或 PR CI 发现阻塞问题，可直接整批回滚至基线提交 `abd0389787fac9ee4b45601a057aece631d8710a`，不会造成任何老用户数据损坏。
+- **后续步骤**：
+  1. 待用户确认后按需执行真机 Release APK 冒烟，并在获得明确授权后再执行 Spec 归档（`make spec-archive CHANGE=20261222-kmp-core-migration APPLY=1`）及推送/PR；
+  2. 本次 `:core-anime` 底座稳定后，即可按原规划推进桌面端（macOS/Windows）壳或音乐核心模块扩展。

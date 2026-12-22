@@ -1,0 +1,59 @@
+# Baseline Environment & Android Coupling Audit (Sanitized)
+Date: 2026-12-22
+Base commit: abd0389787fac9ee4b45601a057aece631d8710a (origin/main)
+Branch: chore/kmp-core-migration
+
+## 1. Local Toolchain (Alternative Environment) vs CI (Original Environment)
+- Local (alternative): macOS Apple Silicon, OpenJDK 17.0.21.1, Gradle 9.9.4 on PATH, Android SDK at $HOME/Library/Android/sdk, NO Xcode (/Library/Developer/CommandLineTools only)
+- CI (original): ubuntu-latest, Temurin JDK 17, Gradle 8.10.2 (.github/workflows/ci.yml & release-android.yml)
+
+## 2. Baseline Android Unit Test Run
+Command: ANDROID_HOME="$HOME/Library/Android/sdk" gradle -p apps/android :app:testDebugUnitTest --no-daemon
+Result: BUILD SUCCESSFUL in 26s (24 actionable tasks executed, exit code 0)
+Baseline JUnit XML inventory: 32 test suites (32 .kt files), 109 total @Test cases (no Robolectric configured in :app)
+
+## 3. Production Kotlin File & Framework Coupling Audit (78 files, 15,774 lines)
+- root (2 files, 220L): KiraStreamApp.kt (reloadContainer() replaces AppContainer), MainActivity.kt (stays in :app)
+- domain/model (3 files, 185L): pure Kotlin EXCEPT CatalogModels.kt#L69 uses JVM-only String.format("%.1f", score)
+- domain/repository (4 files, 98L): pure Kotlin
+- data/media (1 file, 30L): MediaFingerprintCalculator.kt exposes java.io.InputStream (does NOT close caller stream), uses MessageDigest(MD5) & String.format("%02x")
+- data/remote (10 files, 1,103L):
+  - 4 REST APIs (CatalogApi, DanmakuApi, SyncApi, AiApi): Retrofit + OkHttp; CatalogApi.kt#L43 binds HttpTiming("目录") to LoadTimings (displayed in SettingsScreen.kt#L723)
+  - 2 WebSocket clients:
+    - DanmakuSocketClient: 30s OkHttp pingInterval, non-suspend sendSyncControl/close
+    - WatchPartyClient: 30s OkHttp pingInterval, HTTP 404 handshake stops reconnect, non-suspend sendChat/sendSync/disconnectRoom/shutdown, companion sharedHttp for createRoom/fetchRoom, URLEncoder, @Volatile
+    - Ktor 3.1.0 bytecode note (verified via javap on cached ktor-client-okhttp-jvm-3.1.0.jar): OkHttpWebsocketSession drops HTTP 404 Response (throws ProtocolException) and skips WebSockets plugin pingIntervalMillis; must configure OkHttp engine pingInterval explicitly and normalize 404 ProtocolException
+  - CoverFallbackInterceptor.kt: pure URL extraction/preview + OkHttp Interceptor (Interceptor stays in :app)
+  - LoadTimings.kt: LoadTimings StateFlow (migratable) + OkHttp HttpTiming & Coil PosterTiming (Coil listener stays in :app)
+- data/repository (4 files, 360L):
+  - CatalogRepositoryImpl & DanmakuRepositoryImpl catch retrofit2.HttpException (400/404/5xx) and java.io.IOException (using e.localizedMessage)
+  - AiRepositoryImpl catches java.io.IOException
+  - SyncRepositoryImpl uses android.os.Build for deviceName
+  - Note: all 4 repositories catch broad Exception/runCatching and must explicitly rethrow CancellationException
+- data/rule (17 files, 2,553L):
+  - 14 files (1,837L) have zero android.* imports, but use:
+    - org.jsoup.Jsoup + selectXpath (KazumiHtmlExtractor.kt, Challenge.kt)
+    - okhttp3 (KazumiRuleEngine.kt sets Connection: keep-alive + 20s timeout on BOTH HTML search L81 and API search L198, default 10s on fetchChapterRoads; QueryPage.kt uses toHttpUrlOrNull)
+    - java.security.MessageDigest / javax.crypto.Mac / SecureRandom / String.format (DiagnosticTimeline.kt, M3u8LocalRewriter.kt, RuleUpdates.kt)
+    - java.text.Normalizer + Locale.ROOT + Regex Unicode \p{L}\p{Nd} & lookbehind (TitleTarget.kt)
+    - java.net.URI / URLEncoder / File + toURI() (ApiRuleConfig.kt, KazumiHtmlExtractor.kt, KazumiRuleCatalog.kt, M3u8LocalRewriter.kt)
+    - java.util.Base64 (KazumiRule.kt)
+    - SimpleDateFormat / System.currentTimeMillis / @Synchronized (DiagnosticTimeline.kt, KazumiRuleEngine.kt, M3u8LocalRewriter.kt)
+  - 3 files (716L) depend on Android frameworks: KazumiRuleStore.kt (SQLiteOpenHelper + Context + assets/SharedPreferences migration + readOnly fallback), WebViewCookieJar.kt (CookieManager + verified UA companion map), WebViewStreamSniffer.kt (WebView + CookieManager + defines SniffedMediaStream)
+  - Cross-module internal symbols used by :app: TitleTarget, VerificationRequired, SearchResult, rankedSearch, searchAliases, sameQueryPage, resolveUserAgentFor, sourceId, ByteArray.sha256, KazumiRuleStore.snapshots, RuleSnapshot, StoredRule, saveManual, saveDownloaded, RuleDirectory, directory(), versionOrder(), RuleDirectory.download(), DiagnosticEvent, DiagnosticTimeline, KazumiRuleEngine.diagnostics, requiresVerification
+- data/local (3 files, 863L):
+  - CatalogTtlCache.kt (334L): primary constructor takes java.io.File; uses URLDecoder (CoverUrlNormalizer), System.currentTimeMillis, synchronized, toByteArray/String.format
+  - LocalLibraryStore.kt (209L): primary constructor takes java.io.File; atomic rename fallback overwrite; System.currentTimeMillis, synchronized
+  - DeviceSettingsStore.kt (317L): 26 persisted keys (including inline "dm_scale", "dm_speed", "dm_modes") in SharedPreferences + java.util.UUID + BuildConfig.API_BASE_URL (required in :app DEX by release.py#L214-L216)
+- data/update (1 file, 160L): Android APK updater + BuildConfig (stays in :app)
+- ui/** (33 files, 9,675L): unchanged in this stage (RuleOnboardingScreen#L96-105 catches SocketTimeoutException/SQLException and must also recognize Ktor timeout/storage exceptions)
+
+## 4. Existing 32 Unit Tests (109 @Test cases) Exact Split Plan
+- Migrate to :core-anime (commonTest / jvmCommonTest):
+  - CatalogModelsTest, CatalogRepositoryTest (plus real Ktor MockEngine API tests), KazumiRuleEngineTest, SearchTests, RecommendedKazumiRulesTest, AntiCrawlerVerificationTest, DiagnosticTimelineTest, RuleUpdatesTest, RuleFailureTest, CatalogTtlCacheTest, SettingsValidatorTest, MediaFingerprintCalculatorTest, ResolvedEpisodeTest
+  - Split from ResolutionTest.kt: 3 core candidate/order tests -> :core-anime; callbacksCannotMoveFromOldPageToNewSelection (ActiveSniffSession/KiraSniffJsBridge) -> stays in :app (WebViewSnifferSessionTest)
+  - Split from LocalLibraryAndUpdaterTest.kt (4 tests): LocalLibraryStore, KazumiHtmlExtractor, M3u8LocalRewriter -> :core-anime; AppUpdater -> stays in :app (AppUpdaterTest)
+- Retain in :app (testDebugUnitTest) + new Android adapter tests:
+  - AppUpdaterTest, WebViewSnifferSessionTest, CoverFallbackInterceptorTest, CalendarViewModelTest, PopularViewModelTest, PosterSessionTest, UpdateNotesTest, SourceOrderTest, SourceTimelineTest, SourceTimingTest, DanmakuTrackSchedulerTest, WatchPartySyncControllerTest, Playback/PlayerControls/Range/Prefetch/SpeedPicker tests
+  - New :app adapter test: WebViewCookieJarTest (PlatformCookieStore + host normalization)
+  - New :core-anime tests: DeviceSettingsStoreTest (all 26 keys + defaultApiBaseUrl), KazumiRuleStoreCoreTest (saveDownloaded/saveManual/readOnly/legacyHash), WatchPartyClient/DanmakuSocketClient Ktor tests (including real OkHttp loopback 404/503 stub)

@@ -95,10 +95,10 @@ fun RuleOnboardingScreen(
                     ruleStore.saveDownloaded(fresh, catalog.origin, before, addOnly = true)
                 } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
                 catch (e: Exception) {
-                    failed[item.name] = when (e) {
-                        is java.net.SocketTimeoutException -> "下载超时，请重试"
-                        is java.io.IOException -> "下载失败，请重试"
-                        is android.database.SQLException -> "保存失败"
+                    failed[item.name] = when {
+                        io.github.red060324.kirastream.core.isNetworkTimeoutException(e) -> "下载超时，请重试"
+                        e is java.io.IOException || e is kotlinx.io.IOException -> "下载失败，请重试"
+                        e is android.database.SQLException || e is io.github.red060324.kirastream.core.RuleStorageException -> "保存失败"
                         else -> "内容校验失败或已有同名来源"
                     }
                 }

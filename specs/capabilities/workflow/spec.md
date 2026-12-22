@@ -76,3 +76,13 @@ Hook 分阶段只提醒。显式命令核对来源、必要性字段、独立范
 开发规范、Skill 和非阻塞 Hook 指向同一新任务入口。只读问答、继续原任务不自动清理，保留原有人工核对方式。
 - 正常 | 有或没有 Hook | 助手开始开发 | 两种路径都调用统一入口，规范与提示一致，用户无需额外清理命令
 - 保留 | 只读咨询、继续原任务或人工预览 | 运行对应入口 | 不自动删分支，手工预览和指定提交清理能力保留
+
+### workflow.kmp-module-boundary
+`apps/android` 在保留 `:app` 目录位置、包名与 APK 输出路径不变的前提下配置为 KMP 多模块 Gradle 工程并新增 `:core-anime`（独立 `android.namespace` 与 `JVM_17`），同时声明 `androidTarget`、`jvm("desktop")`、`iosArm64` 与 `iosSimulatorArm64` 四个目标，由 `:app` 依赖 `:core-anime`，且 `:core-anime` 在 macOS 本地可独立通过四端编译检查、在 Android 与 Desktop JVM 上独立运行单测
+- 正常 | `apps/android` 已新增 `:core-anime` KMP 模块并由 `:app` 依赖 | 在 macOS 本地执行 `:core-anime` Android/Desktop/iOS 四端编译与 Android/Desktop 单测，并检查 `:app` 构建 | 四端编译任务与 Android/Desktop 单测均成功，`:app` 产出路径保持 `apps/android/app/build/outputs/apk/release/app-release.apk`
+- 边界 | 某开发者在 `:core-anime/src/commonMain` 中误引入 `android.*`、`androidx.*`、`java.*`、`javax.*`、`retrofit2.*`、`okhttp3.*` 或 `org.jsoup.*` | 执行 `commonMain` 多目标编译（含 Desktop / iOS）与静态边界扫描 | 编译器与静态扫描立即报错阻止合入，确保共享层隔离边界不可被静默穿透
+
+### workflow.ci-release-and-r8-gates
+保持既有 Android 自动发版与 OTA 产物路径（`apps/android/app/build/outputs/apk/release/app-release.apk`）及 `make pre-merge`（含现有 `apps/desktop` Electron）零退化；`proguard-rules.pro` 补齐 Ktor/`slf4j`/`kotlinx.io`/`kotlin.Metadata` 与全部迁移后 DTO 保护规则，使 `:app:assembleRelease` R8 混淆构建成功、R8 映射核验关键序列化器与 `KiraSniffJsBridge` 留存、且 Release APK 的 `classes*.dex` 仍包含注入的生产 API URL；`.github/workflows/ci.yml` 的 `android-gate`（由 `release-android.yml` `publish.needs` 依赖）在 Ubuntu 宿主机增量运行 `:core-anime:desktopTest :core-anime:testDebugUnitTest` 与既有 `:app` 任务
+- 正常 | 传入带正式域名 `-PKIRASTREAM_API_URL=https://api.example.com/` 执行 `:app:assembleRelease` 并运行 `make pre-merge` | 检查 Release APK 构建、R8 `usage.txt`/`mapping.txt`、`classes*.dex` 与 `make pre-merge` | R8 混淆构建成功且关键 DTO 序列化器与 `KiraSniffJsBridge` 留存，`classes*.dex` 包含 `https://api.example.com/`，`make pre-merge` 全绿
+- 保留 | 在 Ubuntu Linux CI（`android-gate`）环境下执行 `.github/workflows/ci.yml` 配置的 Gradle 任务集合 | 核查 `ci.yml` 任务配置并在本地预演相同命令序列 | `:core-anime:desktopTest`、`:core-anime:testDebugUnitTest`、`:app:testDebugUnitTest`、`:app:assembleDebug`、`:app:assembleRelease` 全部执行且不在 Linux 强跑 iOS 编译任务
