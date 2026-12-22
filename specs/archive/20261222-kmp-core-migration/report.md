@@ -28,10 +28,19 @@ Digest: 2b0fcbbd073a9659238f9859895844e977c79b79216e66979bcc55d74add13f5
 |合规与资源|`compliance_scan.sh` 零违规（无 `test-only` 分支、硬编码 Mock、`//nolint`、`@ts-ignore` 或盗版站点）；`AppContainer.close()` 在 `reloadContainer()` 释放共享 Ktor `HttpClient`；`DanmakuSocketClient` 与 `WatchPartyClient` 均使用有界出站 `Channel`、引擎层 30s 心跳、404 断重连与非阻塞幂等关闭；4 个 Repository 显式重抛 `CancellationException`；`KazumiRuleEngine` 逐跳清旧 `Cookie` 防跨域 302 泄漏|PASS|
 |验证执行|本地 15 条必测（`V-1.a`~`V-10.a`）全部实跑通过（126 非重复单测全绿、四端编译全绿、Release R8 + DEX URL 校验全绿、`make pre-merge` 与 `make test-agent-check` 全绿），未测边界已在下方如实列出|PASS|
 
+## 模拟器 R8 Release APK 实机冒烟记录
+
+- **环境**：本机 Android 模拟器 `medium_phone`（`sdk_gphone64_arm64` / `emulator-5554`），安装带正式公开 API 地址（`-PKIRASTREAM_API_URL=http://121.41.28.41:8080/`）构建的 R8 混淆版 `app-release.apk`。
+- **实测链路与结果**：
+  1. 首次安装冷启动 668 ms，正常触发版本检查弹窗，全程 `logcat` 零崩溃（无 `FATAL EXCEPTION` / `NoClassDefFoundError` / `NoSuchMethodError` / `SerializationException` / `SQLiteException`）；
+  2. 首次引导页通过 Ktor 成功拉取在线规则目录（8 个来源），SHA-256 校验并安装 6 条规则入真实 Android SQLite `installed-rules.db`，`我的 -> 规则设置` 显示“已安装 6 条番剧来源规则”；
+  3. 推荐页（`超辉夜姬！`、`葬送的芙莉莲 第二季` 等）、番剧详情页（`Bangumi #515759`、剧情简介、10 话章节、并发预检片源 `0/6`）、时间表页（`2026年 秋季`）与我的页均正常加载渲染；
+  4. `am force-stop` 强杀后冷重启（217 ms）直接进入主目录（不重复引导），证实真实 Android `SharedPreferences`（`kirastream_device_settings`）与 SQLite 持久化生效。
+
 ## 自动化未覆盖边界与残余风险
 
 1. **iOS 运行时与模拟器测试未运行**：本机未安装完整 Xcode，本次仅验证 `:core-anime:compileKotlinIosArm64` 与 `:core-anime:compileKotlinIosSimulatorArm64` 编译通过及 `PlatformHtml.ios.kt` 源码显式抛 `UnsupportedOperationException`，未运行 `iosSimulatorArm64Test` 与 iOS 实机测试；iOS 端 XPath 运行时及原生正则实测留待具备 Xcode 的 Stage 3。
-2. **Android 真实系统驱动与真机 Release 冒烟未自动执行**：`:app` 未引入 Robolectric 且当前无自动连接真机，纯 JVM 单测无法替代真实 Android `SQLiteOpenHelper`（`installed-rules.db`）/ `SharedPreferences` 驱动、WebView 验证页 Cookie 回写交接及 R8 混淆后 `app-release.apk` 真机冷启冒烟；建议在合入或发布前进行 3 分钟真机/模拟器安装冒烟（冷启、推荐/详情页、换源搜索与站点验证、弹幕/一起看、重装覆盖保留历史设置）。
+2. **真机老版本覆盖升级与 WebView 站点验证人工链路未自动执行**：本次已在 Android 模拟器验证全新安装 R8 Release APK 的 SQLite/SharedPreferences 读写与冷重启，但尚未覆盖 v1.5.14 真机旧包原位覆盖升级与带反爬验证站点的手工 WebView 交互冒烟。
 3. **CI 原始环境差异**：本机运行在 macOS Apple Silicon + Gradle 9.9.4，而 GitHub Actions `android-gate` 运行在 `ubuntu-latest` + Temurin JDK 17 + Gradle 8.10.2（`-Xmx2048m`）；且本机未安装 `actionlint`。Gradle 8.10.2 兼容性、Workflow 静态检查与 `-Xmx2048m` 堆内存余量将在 PR 提交后的 GitHub Actions `android-gate` 中最终闭环。
 
 ## 回退方案与后续步骤

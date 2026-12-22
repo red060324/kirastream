@@ -76,3 +76,18 @@
 - 边界 | 重复打开、同名规则替换、改词或离开详情 | 收到本轮或旧轮完成信号 | 仅保留当前有效任务，过期任务不写结果或验证标记
 - 失败 | 原词重搜已触发 | 分别返回挑战、空列表和网络错误 | 明确显示仍需验证、未找到、重试，均不提示成功
 - 边界 | 同站另一关键词也有合法条目 | 旧页面先完成，原词后完成 | 异词不提交，本词有效结果无需再次点击即可恢复
+
+### resolution.core-anime-commonmain
+核心领域与数据层（`domain/`、`data/remote/` 4 个 REST API 与 2 个 WebSocket 客户端、`data/repository/`、`data/rule/` 核心逻辑、`data/local/` 核心逻辑与 `data/media/` 指纹计算）迁入 `:core-anime` 的 `commonMain`，不引用任何 `android.*`、`androidx.*`、`java.*`、`javax.*`、`retrofit2.*`、`okhttp3.*` 或 `org.jsoup.*`；网络层以 Ktor 3 替代（保留 400/404/5xx/断网错误归一化且重抛 `CancellationException`、HTML/API 双路径 20s `request+socket` 搜索超时、双 WebSocket 引擎层 30s 心跳与跨引擎 404 断重连、有序出站通道与释放、不发受限头 `Connection`），文件/哈希/编码、严格 URL 与格式化以 `Okio` 和纯 Kotlin 替代，HTML/XPath 评估通过 `commonMain` 抽象在 Android/Desktop 保留 `Jsoup`、在 `iosMain` 提供编译级占位；`:app` 中既有的 `Media3`/`Coil`/`CoverFallbackInterceptor`/`AppUpdater` 保持不动
+- 正常 | Ktor 3 REST 与规则引擎客户端接管 `CatalogApi`/`DanmakuApi`/`SyncApi`/`AiApi`、`WatchPartyClient` HTTP 及 `KazumiRuleEngine` | 使用 `ktor-client-mock` 穿透真实 Ktor 实现测试目录/弹幕/同步/AI/一起看房间、HTML XPath 搜索与选集、API 规则、`fetchRawTextWithFallback` 及 Okio 缓存与指纹计算 | 所有路径/查询/响应解析、`formatRating` 边界、MD5/SHA-256/HMAC、RFC 8089 `file:///` 与 XPath 提取均与基线等价，不携带受限头 `Connection`
+- 失败 | Ktor 3 客户端遭遇 HTTP 400、404、500、网络 `IOException`、协程取消、HTML/API 搜索慢响应（>10s 但 <20s）或真实 OkHttp 引擎 `WatchPartyClient` 握手返回 HTTP 404 / 503 | 调用 4 个 Repository、`KazumiRuleEngine`、`WatchPartyClient` 与 `DanmakuSocketClient` | 400/404/5xx/断网准确归一化且协程取消不被吞掉；HTML 与 API 双搜索路径均配置 20s `request+socket` 超时；真实 OkHttp WS 收到 404 握手失败立即停止重连、收到 503 正常重连并在 `disconnectRoom`/`shutdown` 后释放
+- 边界 | `iosMain` 仅提供 `HtmlXpathEngine` 编译级占位 | 在 `commonMain` 下编译 `iosArm64` 与 `iosSimulatorArm64` 目标并核查 `iosMain` 源码 | iOS 目标编译通过且不依赖 `org.jsoup.*`；未就绪的 iOS XPath 入口显式抛出 `UnsupportedOperationException` 而非静默返回伪成功
+
+### resolution.platform-adapters
+跨模块边界通过显式接口与受控公开 API 解耦：`SniffedMediaStream` 上提至 `:core-anime` `commonMain`；逐跳 Cookie 读写（含 `Set-Cookie` 持久化与防跨域重定向泄漏）及已验证 User-Agent 复用经 `PlatformCookieStore` 由 Android `WebViewCookieJar` 注入；设置、规则快照存储（含失败只读降级）与轻量平台原语经注入边界桥接；`:app` UI 与诊断所需的既有规则、快照与时间线能力通过受控公开 API 暴露且不削弱 `KazumiRuleStore` 原子写保护与 `DiagnosticTimeline` 脱敏/有界不变量；`:app` 显式注入 `BuildConfig.API_BASE_URL`、`KiraStreamApp.reloadContainer()` 释放旧容器资源并保留 `CatalogApi` 目录耗时写入 `LoadTimings`
+- 正常 | Android 端站点验证页写入新的 Cookie 与已验证 User-Agent，存在 302 跨域名重定向与 `Set-Cookie` 响应，同时目录请求完成 | 触发 `KazumiRuleEngine` 搜索与设置页读取 `LoadTimings` 并验证 `DiagnosticTimeline` | `KazumiRuleEngine` 经 `HttpSend` 逐跳读写 Cookie（不跨域泄漏）并按优先级复用已验证 UA；`LoadTimings` 记录目录耗时与失败/取消；`DiagnosticTimeline` 仅输出脱敏进程别名与 40 条有界记录
+- 失败 | 规则批量更新、手动导入或只读模式遇到版本降级、来源冲突、`addOnly` 冲突、旧快照 `serial` 冲突或损坏正文 | 通过受控公开 API 调用 `KazumiRuleStore` 与 `RuleDirectory` | 既有原子快照写保护与 `readOnly` 禁写全部生效，拒绝冲突或旧版本覆盖，不损坏已安装规则与历史关联
+
+### resolution.android-parity-and-data
+重构迁移后 Android 客户端零新增功能、零 UI 与交互变更，保留 Media3 播放与并发加速及 `WebViewStreamSniffer` 核心不变；既有本地数据路径与格式（`filesDir/kirastream_library_v1.json`、`cacheDir/kirastream_catalog_ttl`、`SharedPreferences` 全部 26 键、`installed-rules.db` SQLite 及旧版规则迁移/只读回退路径）保持 100% 兼容不丢失；原有 32 个单测套件（109 个 `@Test` 用例）对应的全部覆盖点（迁移至 `:core-anime` 与留存 `:app` 的总和）全部通过且无静默删减
+- 保留 | 磁盘上已存在由 v1.5.14 写出的 `kirastream_library_v1.json`、`kirastream_catalog_ttl` 缓存（含编码文件名）、26 个设置键值与 `RuleSnapshot` 黄金样本 | 初始化迁移后的 `LocalLibraryStore`、`CatalogTtlCache`、`DeviceSettingsStore`、`KazumiRuleStore` 并执行连续二次覆盖写入与全量单测 | 全部既有数据无损读出并可连续写回原格式，Media3/播放与 UI 行为零变更，32 套基线测试（>=109 非重复用例）覆盖点全部通过
