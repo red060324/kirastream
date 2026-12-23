@@ -410,3 +410,96 @@ func TestBangumiClient_FetchAnimeDetailFetchesSubjectAndEpisodesConcurrently(t *
 		t.Fatalf("unexpected detail: rank=%d episodes=%d", detail.Anime.Rank, len(detail.Episodes))
 	}
 }
+
+func TestBangumiClient_DefaultTransportDisablesHTTP2AndKeepAlives(t *testing.T) {
+	tr := repository.NewDefaultBangumiTransport()
+	if tr.ForceAttemptHTTP2 {
+		t.Fatalf("expected ForceAttemptHTTP2=false to prevent cross-border HTTP/2 head-of-line stalls")
+	}
+	if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
+		t.Fatalf("expected non-nil empty TLSNextProto to strictly disable HTTP/2 ALPN")
+	}
+	if !tr.DisableKeepAlives {
+		t.Fatalf("expected DisableKeepAlives=true to avoid reusing half-closed cross-border sockets")
+	}
+	if tr.ResponseHeaderTimeout <= 0 || tr.ResponseHeaderTimeout > 3500*time.Millisecond {
+		t.Fatalf("expected short ResponseHeaderTimeout, got %v", tr.ResponseHeaderTimeout)
+	}
+}
+
+func TestBangumiClient_RetriesTransientTimeoutAnd502WithoutRetrying404(t *testing.T) {
+	var mu sync.Mutex
+	counts := map[string]int{}
+	var lastSearchBody string
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		counts[r.URL.Path]++
+		n := counts[r.URL.Path]
+		mu.Unlock()
+
+		switch r.URL.Path {
+		case "/v0/subjects/3001/subjects":
+			if n == 1 {
+				// Simulate stalled proxy headers exceeding short client timeout
+				time.Sleep(250 * time.Millisecond)
+				return
+			}
+			_, _ = w.Write([]byte(`[{"id":9001,"type":2,"name":"Seq","name_cn":"续作","relation":"续集"}]`))
+		case "/v0/subjects/3001/characters":
+			if n == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte(`[{"id":1,"name":"主角A","relation":"主角"}]`))
+		case "/v0/search/subjects":
+			raw, _ := io.ReadAll(r.Body)
+			if n == 1 {
+				w.WriteHeader(522) // Cloudflare connection timed out
+				return
+			}
+			mu.Lock()
+			lastSearchBody = string(raw)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"total":1,"data":[{"id":701,"name":"Orig","name_cn":"原创番","rank":10}]}`))
+		case "/v0/subjects/404/subjects":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	shortClient := &http.Client{Timeout: 100 * time.Millisecond}
+	bgm := repository.NewBangumiClient(ts.URL, "", shortClient)
+
+	rels, err := bgm.FetchRelations(context.Background(), 3001)
+	if err != nil || len(rels) != 1 || rels[0].BgmID != 9001 {
+		t.Fatalf("expected FetchRelations retry after timeout to succeed, got rels=%+v err=%v", rels, err)
+	}
+	chars, err := bgm.FetchCharacters(context.Background(), 3001)
+	if err != nil || len(chars) != 1 || chars[0].Name != "主角A" {
+		t.Fatalf("expected FetchCharacters retry after 502 to succeed, got chars=%+v err=%v", chars, err)
+	}
+	items, err := bgm.SearchAnimesByTag(context.Background(), "", "原创", 5)
+	if err != nil || len(items) != 1 || items[0].BgmID != 701 {
+		t.Fatalf("expected SearchAnimesByTag POST retry after 522 to succeed, got items=%+v err=%v", items, err)
+	}
+	mu.Lock()
+	bodySeen := lastSearchBody
+	notFoundCount := counts["/v0/subjects/404/subjects"]
+	mu.Unlock()
+	if !strings.Contains(bodySeen, "原创") {
+		t.Fatalf("expected POST JSON body preserved on retry, got %q", bodySeen)
+	}
+
+	if _, err := bgm.FetchRelations(context.Background(), 404); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on 404, got %v", err)
+	}
+	mu.Lock()
+	notFoundCount = counts["/v0/subjects/404/subjects"]
+	mu.Unlock()
+	if notFoundCount != 1 {
+		t.Fatalf("expected 404 NOT to be retried, got %d calls", notFoundCount)
+	}
+}
