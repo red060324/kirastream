@@ -227,8 +227,17 @@ fun PlayerScreen(
     val loadedBuckets = remember(activeEpisodeId) { mutableSetOf<Int>() }
     var heatmap by remember(activeEpisodeId) { mutableStateOf<DanmakuHeatmap?>(null) }
     var danmakuVisible by remember { mutableStateOf(initialDanmakuEnabled) }
-    val store = (context.applicationContext as io.github.red060324.kirastream.KiraStreamApp).settingsStore
+    val app = context.applicationContext as? io.github.red060324.kirastream.KiraStreamApp
+    val store = app!!.settingsStore
     val dm by store.settingsFlow.collectAsStateWithLifecycle()
+    var activeOfflinePayload by remember(payload, selectedRoadIndex, selectedEpisodeIndex, resolveNonce) {
+        mutableStateOf<io.github.red060324.kirastream.domain.model.AnimeOfflinePayload?>(null)
+    }
+    val isPureOfflineSession = activeOfflinePayload != null || payload.isOfflinePlayback
+    DisposableEffect(app) {
+        app.mediaFocusCoordinator.requestExclusiveForeground("anime_player")
+        onDispose { app.mediaFocusCoordinator.release("anime_player") }
+    }
     var showPanel by remember { mutableStateOf(false) }
     var composeMessage by remember { mutableStateOf(false) }
     val sources = buildSet {
@@ -410,7 +419,38 @@ fun PlayerScreen(
         exoPlayer.playWhenReady = true
     }
 
-    // Kazumi-style in-player episode resolution: sniffing runs right here so episode/road switching is seamless
+    fun loadPureOffline(offlinePayload: io.github.red060324.kirastream.domain.model.AnimeOfflinePayload) {
+        activeOfflinePayload = offlinePayload
+        playerErrorMsg = null
+        isSniffing = false
+        isAutoRetrying = false
+        isBuffering = true
+        activeStreamHeaders = emptyMap()
+        activeStreamUseHls = false // Disable online HlsParallelPrefetcher in pure offline mode.
+        resolvedStreamUrl = offlinePayload.requestUri
+        resolvedIsHls = offlinePayload.isHls
+        hlsPrefetcher.stop()
+
+        val tag = Any()
+        val dataSourceFactory = OfflinePlaybackPolicy.buildPureOfflineDataSourceFactory(app.offlineAnimeCache)
+        val mediaItem = OfflinePlaybackPolicy.buildPureOfflineMediaItem(offlinePayload, tag)
+        val mediaSource = if (offlinePayload.isHls) {
+            HlsMediaSource.Factory(dataSourceFactory)
+                .setAllowChunklessPreparation(true)
+                .createMediaSource(mediaItem)
+        } else {
+            DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(mediaItem)
+        }
+        val opening = progress.open(activeEpisodeId, tag)
+        exoPlayer.stop()
+        exoPlayer.observeFrames(opening)
+        exoPlayer.setMediaSource(mediaSource)
+        exoPlayer.setPlaybackSpeed(playbackSpeed)
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
+    }
+
+    // Kazumi-style in-player episode resolution: prioritize completed offline downloads BEFORE sniffing
     LaunchedEffect(payload, selectedRoadIndex, selectedEpisodeIndex, resolveNonce) {
         progress.invalidate(activeEpisodeId)
         val operation = initialOperation ?: ruleEngine?.diagnostics?.begin()
@@ -418,55 +458,86 @@ fun PlayerScreen(
         playbackLog?.select(rule?.name.orEmpty(), operation)
         autoFallbackStep = 0
         isAutoRetrying = false
+        activeOfflinePayload = null
         val ep = activeEpisodeObj
-        if (rule != null && ep != null) {
-            isSniffing = true
-            isBuffering = false
-            playerErrorMsg = null
-            sniffingHint = "正在解析「${ep.title}」视频流..."
-            hlsPrefetcher.stop()
-            exoPlayer.stop()
 
-            val candidate = WebViewStreamSniffer.sniff(
-                context = context,
-                episodePageUrl = ep.url,
-                rule = rule,
-                adBlockerEnabled = adBlockerEnabled,
-                ruleEngine = ruleEngine,
-                operation = operation,
-            )
-            if (!stillSelected()) return@LaunchedEffect
-            isSniffing = false
-            if (candidate is CandidateResult.Found) {
-                val sniffed = candidate.media
-                resolvedStreamUrl = sniffed.streamUrl
-                resolvedReferer = sniffed.referer
-                resolvedUserAgent = sniffed.userAgent
-                resolvedCookie = sniffed.cookie
-                resolvedIsHls = sniffed.isHls
+        val lookupEpisodeKey = payload.offlineEpisodeId.ifBlank { activeEpisodeId.toString() }
+        val completedOffline = if (payload.bgmId > 0L) {
+            runCatching {
+                app.animeOfflineManager.findCompletedEpisode(payload.bgmId, lookupEpisodeKey)
+                    ?: payload.offlineDownloadId?.let { id ->
+                        app.offlineDownloadStore.findById(id)
+                            ?.takeIf { it.state == io.github.red060324.kirastream.core.domain.model.DownloadState.COMPLETED }
+                    }
+            }.getOrNull()
+        } else {
+            null
+        }
+
+        when (val route = OfflinePlaybackPolicy.resolveRoute(payload, rule != null && ep != null, completedOffline)) {
+            is PlaybackExecutionRoute.PureOffline -> {
+                if (!stillSelected()) return@LaunchedEffect
+                loadPureOffline(route.payload)
+            }
+            PlaybackExecutionRoute.OnlineRuleSniff -> {
+                val activeRule = rule ?: return@LaunchedEffect
+                val activeEp = ep ?: return@LaunchedEffect
+                isSniffing = true
+                isBuffering = false
+                playerErrorMsg = null
+                sniffingHint = "正在解析「${activeEp.title}」视频流..."
+                hlsPrefetcher.stop()
+                exoPlayer.stop()
+
+                val candidate = app.sniffPriorityCoordinator.runForeground {
+                    WebViewStreamSniffer.sniff(
+                        context = context,
+                        episodePageUrl = activeEp.url,
+                        rule = activeRule,
+                        adBlockerEnabled = adBlockerEnabled,
+                        ruleEngine = ruleEngine,
+                        operation = operation,
+                    )
+                }
+                if (!stillSelected()) return@LaunchedEffect
+                isSniffing = false
+                if (candidate is CandidateResult.Found) {
+                    val sniffed = candidate.media
+                    resolvedStreamUrl = sniffed.streamUrl
+                    resolvedReferer = sniffed.referer
+                    resolvedUserAgent = sniffed.userAgent
+                    resolvedCookie = sniffed.cookie
+                    resolvedIsHls = sniffed.isHls
+                    loadStreamWithMode(
+                        url = sniffed.streamUrl,
+                        referer = sniffed.referer,
+                        ua = sniffed.userAgent,
+                        cookie = sniffed.cookie,
+                        isHlsHint = sniffed.isHls,
+                        mode = PlaybackRetryMode.DEFAULT,
+                    )
+                } else {
+                    resolvedStreamUrl = ""
+                    playerErrorMsg = "${candidate.message}，可尝试切换下方线路或重试"
+                }
+            }
+            PlaybackExecutionRoute.OnlineDirectStream -> {
                 loadStreamWithMode(
-                    url = sniffed.streamUrl,
-                    referer = sniffed.referer,
-                    ua = sniffed.userAgent,
-                    cookie = sniffed.cookie,
-                    isHlsHint = sniffed.isHls,
+                    url = payload.streamUrl,
+                    referer = payload.referer.orEmpty(),
+                    ua = payload.userAgent.orEmpty(),
+                    cookie = payload.cookie,
+                    isHlsHint = payload.isHls,
                     mode = PlaybackRetryMode.DEFAULT,
                 )
-            } else {
-                resolvedStreamUrl = ""
-                playerErrorMsg = "${candidate.message}，可尝试切换下方线路或重试"
             }
-        } else if (payload.streamUrl.isNotBlank()) {
-            loadStreamWithMode(
-                url = payload.streamUrl,
-                referer = payload.referer.orEmpty(),
-                ua = payload.userAgent.orEmpty(),
-                cookie = payload.cookie,
-                isHlsHint = payload.isHls,
-                mode = PlaybackRetryMode.DEFAULT,
-            )
-        } else {
-            playerErrorMsg = "未获取到有效播放资源"
+            PlaybackExecutionRoute.Unavailable -> {
+                playerErrorMsg = if (payload.isOfflinePlayback) {
+                    OfflinePlaybackPolicy.OFFLINE_PLAYBACK_ERROR_MESSAGE
+                } else {
+                    "未获取到有效播放资源"
+                }
+            }
         }
     }
 
@@ -611,8 +682,8 @@ fun PlayerScreen(
                     watchPartySyncController.onPlaybackReady(System.currentTimeMillis())
                     isAutoRetrying = false
                     playerErrorMsg = null
-                    // Start 3-way parallel HLS prefetch ONLY after first frame is ready so it never steals startup bandwidth.
-                    if (activeStreamUseHls && resolvedStreamUrl.isNotBlank()) {
+                    // Start 3-way parallel HLS prefetch ONLY for online playback after first frame is ready.
+                    if (!isPureOfflineSession && activeStreamUseHls && resolvedStreamUrl.isNotBlank()) {
                         if (meteredPrefetchSaverEnabled && !hasShownMeteredHint && KiraMediaCache.isMeteredNetwork(context)) {
                             hasShownMeteredHint = true
                             gestureHudText = "移动数据已启用省流预取，可在播放设置中关闭"
@@ -649,6 +720,11 @@ fun PlayerScreen(
                 progress.invalidate()
                 isBuffering = false
                 PlaybackTrace.finish(error.errorCodeName)
+                if (isPureOfflineSession) {
+                    isAutoRetrying = false
+                    playerErrorMsg = OfflinePlaybackPolicy.OFFLINE_PLAYBACK_ERROR_MESSAGE
+                    return
+                }
                 val cause = error.cause
                 val rangeFailure = generateSequence(cause) { it.cause }.filterIsInstance<RangeFailure>().firstOrNull()
                 val httpCode = rangeFailure?.code ?: generateSequence(cause) { it.cause }
@@ -760,11 +836,12 @@ fun PlayerScreen(
         }
     }
 
-    // Connect real-time episode danmaku WebSocket, pull full Redis ZSET episode danmakus, & load heatmap
-    LaunchedEffect(activeEpisodeId, profileId) {
+    // Connect real-time episode danmaku WebSocket & load heatmap (skipped in pure offline mode)
+    LaunchedEffect(activeEpisodeId, profileId, isPureOfflineSession) {
         heatmap = null
         scheduledDanmakus.clear()
         loadedBuckets.clear()
+        if (isPureOfflineSession) return@LaunchedEffect
         socketClient.connect()
         if (payload.watchRoomCode.isNullOrBlank()) {
             val savedProgress = syncRepository.getProgress(activeEpisodeId, profileId)
@@ -799,12 +876,18 @@ fun PlayerScreen(
         val pos = positionForSave() ?: return
         val dur = exoPlayer.duration.coerceAtLeast(0L)
         if (pos > 1_000L || payload.bgmId > 0L) {
+            val (epIdx, epTitle) = OfflinePlaybackPolicy.resolveWatchHistoryEpisode(
+                activeOfflinePayload = activeOfflinePayload,
+                launchPayload = payload,
+                selectedEpisodeIndex = selectedEpisodeIndex,
+                activeRoadEpisodeTitle = activeEpisodeObj?.title,
+            )
             libraryStore?.recordWatchProgress(
                 bgmId = payload.bgmId,
                 title = payload.title,
                 coverUrl = payload.coverUrl,
-                episodeIndex = selectedEpisodeIndex,
-                episodeTitle = activeEpisodeObj?.title ?: "第 ${selectedEpisodeIndex + 1} 话",
+                episodeIndex = epIdx,
+                episodeTitle = epTitle,
                 positionMs = pos,
                 durationMs = dur,
                 ruleName = rule?.name.orEmpty(),
@@ -814,14 +897,14 @@ fun PlayerScreen(
         }
     }
 
-    // Periodic 5-second local persistence + 10-second cloud progress sync
-    LaunchedEffect(exoPlayer, progress, activeEpisodeId, profileId, episode, roadIndex, attempt) {
+    // Periodic 5-second local persistence + 10-second cloud progress sync (cloud skipped in pure offline mode)
+    LaunchedEffect(exoPlayer, progress, activeEpisodeId, profileId, episode, roadIndex, attempt, isPureOfflineSession) {
         var tick = 0
         while (true) {
             delay(5_000L)
             tick++
             persistLocalWatchSnapshot()
-            if (tick % 2 == 0) {
+            if (!isPureOfflineSession && tick % 2 == 0) {
                 val pos = positionForSave() ?: continue
                 val dur = exoPlayer.duration.coerceAtLeast(0L)
                 if (pos > 0L) {
@@ -840,18 +923,20 @@ fun PlayerScreen(
         }
     }
 
-    // 60/120Hz position clock + sharded bucket pre-fetching.
-    LaunchedEffect(exoPlayer, activeEpisodeId) {
+    // 60/120Hz position clock + sharded bucket pre-fetching (skipped in pure offline mode).
+    LaunchedEffect(exoPlayer, activeEpisodeId, isPureOfflineSession) {
         while (true) {
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
             currentPositionMs = pos
-            val bucket = DanmakuConstants.bucketForPosition(pos)
-            if (loadedBuckets.add(bucket)) {
-                launch {
-                    val res = danmakuRepository.getBucket(activeEpisodeId, bucket, null)
-                    if (res is CatalogResult.Success) {
-                        res.data.forEach { item ->
-                            scheduler.scheduleOne(item)?.let { scheduledDanmakus.add(it) }
+            if (!isPureOfflineSession) {
+                val bucket = DanmakuConstants.bucketForPosition(pos)
+                if (loadedBuckets.add(bucket)) {
+                    launch {
+                        val res = danmakuRepository.getBucket(activeEpisodeId, bucket, null)
+                        if (res is CatalogResult.Success) {
+                            res.data.forEach { item ->
+                                scheduler.scheduleOne(item)?.let { scheduledDanmakus.add(it) }
+                            }
                         }
                     }
                 }

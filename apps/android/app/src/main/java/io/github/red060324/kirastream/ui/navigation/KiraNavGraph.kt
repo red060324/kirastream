@@ -4,19 +4,16 @@ package io.github.red060324.kirastream.ui.navigation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CalendarMonth
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.CollectionsBookmark
+import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.outlined.CalendarMonth
-import androidx.compose.material.icons.outlined.FavoriteBorder
-import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.CollectionsBookmark
+import androidx.compose.material.icons.outlined.LibraryMusic
+import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -25,16 +22,20 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.CompositionLocalProvider
-import io.github.red060324.kirastream.ui.designsystem.*
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -44,6 +45,8 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import io.github.red060324.kirastream.KiraStreamApp
+import io.github.red060324.kirastream.core.domain.model.DomainId
 import io.github.red060324.kirastream.data.local.CatalogTtlCache
 import io.github.red060324.kirastream.data.local.DeviceSettingsStore
 import io.github.red060324.kirastream.data.local.LocalLibraryStore
@@ -51,21 +54,29 @@ import io.github.red060324.kirastream.data.remote.WatchPartyClient
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.data.update.AppUpdater
+import io.github.red060324.kirastream.domain.model.AnimeDomainId
 import io.github.red060324.kirastream.domain.repository.AiRepository
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
 import io.github.red060324.kirastream.domain.repository.DanmakuRepository
 import io.github.red060324.kirastream.domain.repository.SyncRepository
-import io.github.red060324.kirastream.ui.calendar.CalendarScreen
+import io.github.red060324.kirastream.ui.anime.AnimeHubScreen
 import io.github.red060324.kirastream.ui.calendar.CalendarViewModel
 import io.github.red060324.kirastream.ui.calendar.TimelineSortMode
 import io.github.red060324.kirastream.ui.designsystem.KiraOtaUpdateDialog
+import io.github.red060324.kirastream.ui.designsystem.LocalDomainImageLoader
+import io.github.red060324.kirastream.ui.designsystem.LocalMotion
+import io.github.red060324.kirastream.ui.designsystem.LocalPosters
+import io.github.red060324.kirastream.ui.designsystem.PosterSeed
+import io.github.red060324.kirastream.ui.designsystem.PosterSession
 import io.github.red060324.kirastream.ui.detail.DetailScreen
 import io.github.red060324.kirastream.ui.detail.DetailViewModel
-import io.github.red060324.kirastream.ui.favorites.FavoritesScreen
 import io.github.red060324.kirastream.ui.history.HistoryScreen
+import io.github.red060324.kirastream.ui.library.LibraryContextPolicy
+import io.github.red060324.kirastream.ui.library.LibraryHubScreen
+import io.github.red060324.kirastream.ui.library.LibrarySegment
+import io.github.red060324.kirastream.ui.music.MusicPlaceholderScreen
 import io.github.red060324.kirastream.ui.onboarding.RuleOnboardingScreen
 import io.github.red060324.kirastream.ui.player.PlayerScreen
-import io.github.red060324.kirastream.ui.popular.PopularScreen
 import io.github.red060324.kirastream.ui.popular.PopularViewModel
 import io.github.red060324.kirastream.ui.rules.RuleManagerScreen
 import io.github.red060324.kirastream.ui.search.SearchMode
@@ -101,20 +112,26 @@ fun KiraNavGraph(
     val historyRecords by libraryStore.historyFlow.collectAsStateWithLifecycle()
     val updateState by appUpdater.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val app = context.applicationContext as? KiraStreamApp
     val scope = rememberCoroutineScope()
 
     var joinRoomError by remember { mutableStateOf<String?>(null) }
     var pendingAiSearchPrompt by remember { mutableStateOf<String?>(null) }
+    var pendingKeywordSearchQuery by remember { mutableStateOf<String?>(null) }
+
+    // Context memory for 「收藏」tab: tracks whether user came from Anime or Music
+    var lastMediaDomain by remember { mutableStateOf<DomainId>(AnimeDomainId) }
+    var libraryInitialSegment by remember { mutableStateOf(LibrarySegment.WATCHLIST) }
+    var librarySegmentSyncNonce by remember { mutableIntStateOf(0) }
 
     val startDestination = remember {
         if (!settingsStore.isOnboardingCompleted() && ruleStore.getRules().isEmpty()) {
             "onboarding"
         } else {
-            "popular"
+            "anime"
         }
     }
 
-    // Silent OTA update check on startup so users get a 1-tap upgrade prompt whenever a new release ships
     LaunchedEffect(apiBaseUrl) {
         appUpdater.checkForUpdates(apiBaseUrl, silentIfUpToDate = true)
     }
@@ -134,17 +151,28 @@ fun KiraNavGraph(
         onDismiss = { appUpdater.dismiss() },
     )
 
-    val showBottomBar = currentRoute == "popular" ||
-        currentRoute == "calendar" ||
-        currentRoute == "favorites" ||
-        currentRoute == "settings"
+    val showBottomBar = currentRoute == "anime" ||
+        currentRoute == "music" ||
+        currentRoute == "library" ||
+        currentRoute == "profile"
 
     val launchPlayback: (PlaybackLaunchPayload) -> Unit = { payload ->
         val sessionId = PlaybackSessionStore.put(payload)
         navController.navigate("player/$sessionId")
     }
 
-    fun selectTopLevelTab(route: String) {
+    fun selectTopLevelTab(route: String, explicitLibrarySegment: LibrarySegment? = null) {
+        when (route) {
+            "anime" -> lastMediaDomain = AnimeDomainId
+            "music" -> lastMediaDomain = KiraStreamApp.MUSIC_DOMAIN_ID
+            "library" -> {
+                libraryInitialSegment = LibraryContextPolicy.defaultSegmentFor(
+                    lastMediaDomain = lastMediaDomain,
+                    explicitOverride = explicitLibrarySegment,
+                )
+                librarySegmentSyncNonce++
+            }
+        }
         navController.navigate(route) {
             popUpTo(navController.graph.findStartDestination().id) {
                 saveState = true
@@ -185,59 +213,63 @@ fun KiraNavGraph(
         }
     }
 
-    // Keep the host stationary. An outgoing tab must keep its own insets
-    // until disposal, even after the destination has hidden the bottom bar.
     val density = LocalDensity.current
     var barHeight by remember(density) { mutableStateOf(0.dp) }
     Scaffold(
         bottomBar = {
             if (showBottomBar) {
-                NavigationBar(modifier = Modifier.onSizeChanged {
-                    barHeight = with(density) { it.height.toDp() }
-                }) {
+                NavigationBar(
+                    modifier = Modifier.onSizeChanged {
+                        barHeight = with(density) { it.height.toDp() }
+                    },
+                ) {
                     NavigationBarItem(
-                        selected = currentRoute == "popular",
-                        onClick = { selectTopLevelTab("popular") },
+                        selected = currentRoute == "anime",
+                        onClick = { selectTopLevelTab("anime") },
                         icon = {
                             Icon(
-                                if (currentRoute == "popular") Icons.Filled.Home else Icons.Outlined.Home,
-                                contentDescription = "推荐",
+                                if (currentRoute == "anime") Icons.Filled.Movie else Icons.Outlined.Movie,
+                                contentDescription = "番剧",
                             )
                         },
-                        label = { Text("推荐") },
+                        label = { Text("番剧") },
+                        modifier = Modifier.testTag("nav_tab_anime"),
                     )
                     NavigationBarItem(
-                        selected = currentRoute == "calendar",
-                        onClick = { selectTopLevelTab("calendar") },
+                        selected = currentRoute == "music",
+                        onClick = { selectTopLevelTab("music") },
                         icon = {
                             Icon(
-                                if (currentRoute == "calendar") Icons.Filled.CalendarMonth else Icons.Outlined.CalendarMonth,
-                                contentDescription = "时间表",
+                                if (currentRoute == "music") Icons.Filled.LibraryMusic else Icons.Outlined.LibraryMusic,
+                                contentDescription = "音乐",
                             )
                         },
-                        label = { Text("时间表") },
+                        label = { Text("音乐") },
+                        modifier = Modifier.testTag("nav_tab_music"),
                     )
                     NavigationBarItem(
-                        selected = currentRoute == "favorites",
-                        onClick = { selectTopLevelTab("favorites") },
+                        selected = currentRoute == "library",
+                        onClick = { selectTopLevelTab("library") },
                         icon = {
                             Icon(
-                                if (currentRoute == "favorites") Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
-                                contentDescription = "追番",
+                                if (currentRoute == "library") Icons.Filled.CollectionsBookmark else Icons.Outlined.CollectionsBookmark,
+                                contentDescription = "收藏",
                             )
                         },
-                        label = { Text("追番") },
+                        label = { Text("收藏") },
+                        modifier = Modifier.testTag("nav_tab_library"),
                     )
                     NavigationBarItem(
-                        selected = currentRoute == "settings",
-                        onClick = { selectTopLevelTab("settings") },
+                        selected = currentRoute == "profile",
+                        onClick = { selectTopLevelTab("profile") },
                         icon = {
                             Icon(
-                                if (currentRoute == "settings") Icons.Filled.Person else Icons.Outlined.Person,
+                                if (currentRoute == "profile") Icons.Filled.Person else Icons.Outlined.Person,
                                 contentDescription = "我的",
                             )
                         },
                         label = { Text("我的") },
+                        modifier = Modifier.testTag("nav_tab_profile"),
                     )
                 }
             }
@@ -250,205 +282,226 @@ fun KiraNavGraph(
         fun openDetail(id: Long) {
             val source = posters.take(id)
             navController.navigate("detail/$id")
-            // Bind before composition: two taps may enqueue two distinct entries.
             navController.currentBackStackEntry?.savedStateHandle?.set("posterSource", source)
         }
         androidx.compose.animation.SharedTransitionLayout {
-        val motion = this
-        CompositionLocalProvider(LocalPosters provides posters) {
-        NavHost(
-            navController = navController,
-            startDestination = startDestination,
-        ) {
-            composable("onboarding") {
-                RuleOnboardingScreen(
-                    settingsStore = settingsStore,
-                    ruleStore = ruleStore,
-                    ruleEngine = ruleEngine,
-                    onCompleted = {
-                        navController.navigate("popular") {
-                            popUpTo("onboarding") { inclusive = true }
-                            launchSingleTop = true
+            val motion = this
+            CompositionLocalProvider(LocalPosters provides posters) {
+                NavHost(
+                    navController = navController,
+                    startDestination = startDestination,
+                ) {
+                    composable("onboarding") {
+                        RuleOnboardingScreen(
+                            settingsStore = settingsStore,
+                            ruleStore = ruleStore,
+                            ruleEngine = ruleEngine,
+                            onCompleted = {
+                                navController.navigate("anime") {
+                                    popUpTo("onboarding") { inclusive = true }
+                                    launchSingleTop = true
+                                }
+                            },
+                            onOpenRuleManager = {
+                                navController.navigate("anime") {
+                                    popUpTo("onboarding") { inclusive = true }
+                                    launchSingleTop = true
+                                }
+                                navController.navigate("rules") { launchSingleTop = true }
+                            },
+                        )
+                    }
+                    composable("anime") {
+                        val popVm: PopularViewModel = viewModel(factory = PopularViewModel.factory(catalogRepository))
+                        val calVm: CalendarViewModel = viewModel(
+                            factory = CalendarViewModel.factory(
+                                repository = catalogRepository,
+                                initialSortMode = TimelineSortMode.fromKey(settings.timelineSortMode),
+                                onPersistSortMode = { mode -> settingsStore.setTimelineSortMode(mode.key) },
+                            ),
+                        )
+                        CompositionLocalProvider(
+                            LocalMotion provides (motion to this),
+                            LocalDomainImageLoader provides app?.animeImageLoader,
+                        ) {
+                            Box(tabModifier) {
+                                AnimeHubScreen(
+                                    popularViewModel = popVm,
+                                    calendarViewModel = calVm,
+                                    installedRulesCount = installedRules.size,
+                                    recentHistory = historyRecords,
+                                    joinRoomError = joinRoomError,
+                                    onDismissJoinRoomError = { joinRoomError = null },
+                                    onJoinWatchParty = { code -> joinWatchPartyByCode(code) },
+                                    onOpenOnboarding = { navController.navigate("onboarding") { launchSingleTop = true } },
+                                    onOpenKeywordSearch = { navController.navigate("search/keyword") { launchSingleTop = true } },
+                                    onOpenAiSearch = { navController.navigate("search/ai") { launchSingleTop = true } },
+                                    onAnimeClick = { bgmId -> openDetail(bgmId) },
+                                )
+                            }
                         }
-                    },
-                    onOpenRuleManager = {
-                        navController.navigate("popular") {
-                            popUpTo("onboarding") { inclusive = true }
-                            launchSingleTop = true
+                    }
+                    composable("music") {
+                        CompositionLocalProvider(LocalDomainImageLoader provides app?.musicImageLoader) {
+                            Box(tabModifier) {
+                                MusicPlaceholderScreen()
+                            }
                         }
-                        navController.navigate("rules") { launchSingleTop = true }
-                    },
-                )
-            }
-            composable("popular") {
-                val vm: PopularViewModel = viewModel(factory = PopularViewModel.factory(catalogRepository))
-                CompositionLocalProvider(LocalMotion provides (motion to this)) {
-                Box(tabModifier) {
-                    PopularScreen(
-                        viewModel = vm,
-                        installedRulesCount = installedRules.size,
-                        recentHistory = historyRecords,
-                        onOpenOnboarding = { navController.navigate("onboarding") { launchSingleTop = true } },
-                        onOpenKeywordSearch = { navController.navigate("search/keyword") { launchSingleTop = true } },
-                        onOpenAiSearch = { navController.navigate("search/ai") { launchSingleTop = true } },
-                        onAnimeClick = { bgmId -> openDetail(bgmId) },
-                    )
+                    }
+                    composable("library") {
+                        CompositionLocalProvider(
+                            LocalMotion provides (motion to this),
+                            LocalDomainImageLoader provides app?.animeImageLoader,
+                        ) {
+                            Box(tabModifier) {
+                                LibraryHubScreen(
+                                    libraryStore = libraryStore,
+                                    offlineManager = app?.animeOfflineManager,
+                                    initialSegment = libraryInitialSegment,
+                                    segmentSyncNonce = librarySegmentSyncNonce,
+                                    onOpenAnime = { bgmId -> openDetail(bgmId) },
+                                    onLaunchOfflinePlayback = { payload -> launchPlayback(payload) },
+                                )
+                            }
+                        }
+                    }
+                    composable("profile") {
+                        Box(tabModifier) {
+                            SettingsScreen(
+                                settingsStore = settingsStore,
+                                ruleStore = ruleStore,
+                                libraryStore = libraryStore,
+                                appUpdater = appUpdater,
+                                onOpenRuleManager = { navController.navigate("rules") { launchSingleTop = true } },
+                                onOpenHistory = { navController.navigate("history") { launchSingleTop = true } },
+                                onOpenSubSettings = { sub ->
+                                    navController.navigate("settings_sub/${sub.routeKey}") { launchSingleTop = true }
+                                },
+                            )
+                        }
+                    }
+                    composable(
+                        route = "search/{mode}",
+                        arguments = listOf(navArgument("mode") { type = NavType.StringType }),
+                    ) { entry ->
+                        val rawMode = entry.arguments?.getString("mode").orEmpty()
+                        val startMode = if (rawMode == "keyword") SearchMode.KEYWORD else SearchMode.AI_SEMANTIC
+                        val vm: SearchViewModel = viewModel(
+                            factory = SearchViewModel.factory(catalogRepository, aiRepository),
+                        )
+                        CompositionLocalProvider(LocalMotion provides (motion to this)) {
+                            SearchScreen(
+                                viewModel = vm,
+                                initialMode = startMode,
+                                prefillAiPrompt = pendingAiSearchPrompt,
+                                onConsumePrefillPrompt = { pendingAiSearchPrompt = null },
+                                prefillKeywordQuery = pendingKeywordSearchQuery,
+                                onConsumePrefillKeywordQuery = { pendingKeywordSearchQuery = null },
+                                onBack = { navController.popBackStack() },
+                                onAnimeClick = { bgmId -> openDetail(bgmId) },
+                            )
+                        }
+                    }
+                    composable("history") {
+                        CompositionLocalProvider(LocalMotion provides (motion to this)) {
+                            HistoryScreen(
+                                libraryStore = libraryStore,
+                                onOpenAnime = { bgmId -> openDetail(bgmId) },
+                                onBack = { navController.popBackStack() },
+                            )
+                        }
+                    }
+                    composable(
+                        route = "settings_sub/{section}",
+                        arguments = listOf(navArgument("section") { type = NavType.StringType }),
+                    ) { entry ->
+                        val key = entry.arguments?.getString("section").orEmpty()
+                        val sub = SettingsSubRoute.entries.firstOrNull { it.routeKey == key } ?: SettingsSubRoute.PLAYER
+                        SettingsDetailSubScreen(
+                            subRoute = sub,
+                            settingsStore = settingsStore,
+                            catalogTtlCache = catalogTtlCache,
+                            ruleEngine = ruleEngine,
+                            appUpdater = appUpdater,
+                            onApiBaseUrlChanged = onApiBaseUrlChanged,
+                            onOpenOfflineDownloads = {
+                                navController.popBackStack()
+                                selectTopLevelTab("library", explicitLibrarySegment = LibrarySegment.OFFLINE)
+                            },
+                            onBack = { navController.popBackStack() },
+                        )
+                    }
+                    composable("rules") {
+                        RuleManagerScreen(
+                            settingsStore = settingsStore,
+                            ruleStore = ruleStore,
+                            ruleEngine = ruleEngine,
+                            onBack = { navController.popBackStack() },
+                        )
+                    }
+                    composable(
+                        route = "detail/{bgmId}",
+                        arguments = listOf(navArgument("bgmId") { type = NavType.LongType }),
+                    ) { entry ->
+                        val bgmId = entry.arguments?.getLong("bgmId") ?: 0L
+                        val vm: DetailViewModel = viewModel(
+                            key = "detail-$bgmId",
+                            factory = DetailViewModel.factory(bgmId, catalogRepository),
+                        )
+                        CompositionLocalProvider(LocalMotion provides (motion to this)) {
+                            DetailScreen(
+                                seed = entry.savedStateHandle.get<PosterSeed>("posterSource")?.takeIf { it.id == bgmId },
+                                viewModel = vm,
+                                ruleStore = ruleStore,
+                                ruleEngine = ruleEngine,
+                                libraryStore = libraryStore,
+                                offlineManager = app?.animeOfflineManager,
+                                onBack = { navController.popBackStack() },
+                                onLaunchPlayback = { payload -> launchPlayback(payload) },
+                                onNavigateToRuleManager = {
+                                    navController.navigate("rules") { launchSingleTop = true }
+                                },
+                                onFindSimilarWithAi = { aiPrompt ->
+                                    pendingAiSearchPrompt = aiPrompt
+                                    navController.navigate("search/ai") { launchSingleTop = true }
+                                },
+                                onSearchByTag = { tag ->
+                                    pendingKeywordSearchQuery = io.github.red060324.kirastream.domain.policy.AnimeSearchQuery.formatTagQuery(tag)
+                                    navController.navigate("search/keyword") { launchSingleTop = true }
+                                },
+                                onOpenRelatedAnime = { targetBgmId ->
+                                    openDetail(targetBgmId)
+                                },
+                            )
+                        }
+                    }
+                    composable(
+                        route = "player/{sessionId}",
+                        arguments = listOf(
+                            navArgument("sessionId") { type = NavType.StringType },
+                        ),
+                    ) { entry ->
+                        val sessionId = entry.arguments?.getString("sessionId").orEmpty()
+                        val payload = remember(sessionId) { PlaybackSessionStore.get(sessionId) ?: PlaybackLaunchPayload() }
+                        PlayerScreen(
+                            payload = payload,
+                            adBlockerEnabled = settings.adBlockerEnabled,
+                            meteredPrefetchSaverEnabled = settings.meteredPrefetchSaverEnabled,
+                            defaultPlaybackSpeed = settings.defaultPlaybackSpeed,
+                            autoPlayNext = settings.autoPlayNext,
+                            initialDanmakuEnabled = settings.danmakuEnabled,
+                            apiBaseUrl = apiBaseUrl,
+                            profileId = settings.profileId,
+                            danmakuRepository = danmakuRepository,
+                            syncRepository = syncRepository,
+                            libraryStore = libraryStore,
+                            ruleEngine = ruleEngine,
+                            onJoinAnotherRoom = { newCode -> joinWatchPartyByCode(newCode) },
+                            onBack = { navController.popBackStack() },
+                        )
+                    }
                 }
-                }
             }
-            composable("calendar") {
-                val vm: CalendarViewModel = viewModel(
-                    factory = CalendarViewModel.factory(
-                        repository = catalogRepository,
-                        initialSortMode = TimelineSortMode.fromKey(settings.timelineSortMode),
-                        onPersistSortMode = { mode -> settingsStore.setTimelineSortMode(mode.key) },
-                    ),
-                )
-                CompositionLocalProvider(LocalMotion provides (motion to this)) {
-                Box(tabModifier) {
-                    CalendarScreen(
-                        viewModel = vm,
-                        onJoinWatchParty = { code -> joinWatchPartyByCode(code) },
-                        joinRoomError = joinRoomError,
-                        onDismissJoinRoomError = { joinRoomError = null },
-                        onAnimeClick = { bgmId -> openDetail(bgmId) },
-                    )
-                }
-                }
-            }
-            composable(
-                route = "search/{mode}",
-                arguments = listOf(navArgument("mode") { type = NavType.StringType }),
-            ) { entry ->
-                val rawMode = entry.arguments?.getString("mode").orEmpty()
-                val startMode = if (rawMode == "keyword") SearchMode.KEYWORD else SearchMode.AI_SEMANTIC
-                val vm: SearchViewModel = viewModel(
-                    factory = SearchViewModel.factory(catalogRepository, aiRepository),
-                )
-                CompositionLocalProvider(LocalMotion provides (motion to this)) {
-                SearchScreen(
-                    viewModel = vm,
-                    initialMode = startMode,
-                    prefillAiPrompt = pendingAiSearchPrompt,
-                    onConsumePrefillPrompt = { pendingAiSearchPrompt = null },
-                    onBack = { navController.popBackStack() },
-                    onAnimeClick = { bgmId -> openDetail(bgmId) },
-                )
-                }
-            }
-            composable("favorites") {
-                CompositionLocalProvider(LocalMotion provides (motion to this)) {
-                Box(tabModifier) {
-                    FavoritesScreen(
-                        libraryStore = libraryStore,
-                        onOpenAnime = { bgmId -> openDetail(bgmId) },
-                    )
-                }
-                }
-            }
-            composable("history") {
-                CompositionLocalProvider(LocalMotion provides (motion to this)) {
-                HistoryScreen(
-                    libraryStore = libraryStore,
-                    onOpenAnime = { bgmId -> openDetail(bgmId) },
-                    onBack = { navController.popBackStack() },
-                )
-                }
-            }
-            composable("settings") {
-                Box(tabModifier) {
-                    SettingsScreen(
-                        settingsStore = settingsStore,
-                        ruleStore = ruleStore,
-                        libraryStore = libraryStore,
-                        appUpdater = appUpdater,
-                        onOpenRuleManager = { navController.navigate("rules") { launchSingleTop = true } },
-                        onOpenHistory = { navController.navigate("history") { launchSingleTop = true } },
-                        onOpenSubSettings = { sub ->
-                            navController.navigate("settings_sub/${sub.routeKey}") { launchSingleTop = true }
-                        },
-                    )
-                }
-            }
-            composable(
-                route = "settings_sub/{section}",
-                arguments = listOf(navArgument("section") { type = NavType.StringType }),
-            ) { entry ->
-                val key = entry.arguments?.getString("section").orEmpty()
-                val sub = SettingsSubRoute.entries.firstOrNull { it.routeKey == key } ?: SettingsSubRoute.PLAYER
-                SettingsDetailSubScreen(
-                    subRoute = sub,
-                    settingsStore = settingsStore,
-                    catalogTtlCache = catalogTtlCache,
-                    ruleEngine = ruleEngine,
-                    appUpdater = appUpdater,
-                    onApiBaseUrlChanged = onApiBaseUrlChanged,
-                    onBack = { navController.popBackStack() },
-                )
-            }
-            composable("rules") {
-                RuleManagerScreen(
-                    settingsStore = settingsStore,
-                    ruleStore = ruleStore,
-                    ruleEngine = ruleEngine,
-                    onBack = { navController.popBackStack() },
-                )
-            }
-            composable(
-                route = "detail/{bgmId}",
-                arguments = listOf(navArgument("bgmId") { type = NavType.LongType }),
-            ) { entry ->
-                val bgmId = entry.arguments?.getLong("bgmId") ?: 0L
-                val vm: DetailViewModel = viewModel(
-                    key = "detail-$bgmId",
-                    factory = DetailViewModel.factory(bgmId, catalogRepository),
-                )
-                CompositionLocalProvider(LocalMotion provides (motion to this)) {
-                DetailScreen(
-                    seed = entry.savedStateHandle.get<PosterSeed>("posterSource")?.takeIf { it.id == bgmId },
-                    viewModel = vm,
-                    ruleStore = ruleStore,
-                    ruleEngine = ruleEngine,
-                    libraryStore = libraryStore,
-                    onBack = { navController.popBackStack() },
-                    onLaunchPlayback = { payload -> launchPlayback(payload) },
-                    onNavigateToRuleManager = {
-                        navController.navigate("rules") { launchSingleTop = true }
-                    },
-                    onFindSimilarWithAi = { aiPrompt ->
-                        pendingAiSearchPrompt = aiPrompt
-                        navController.navigate("search/ai") { launchSingleTop = true }
-                    },
-                )
-                }
-            }
-            composable(
-                route = "player/{sessionId}",
-                arguments = listOf(
-                    navArgument("sessionId") { type = NavType.StringType },
-                ),
-            ) { entry ->
-                val sessionId = entry.arguments?.getString("sessionId").orEmpty()
-                val payload = remember(sessionId) { PlaybackSessionStore.get(sessionId) ?: PlaybackLaunchPayload() }
-                PlayerScreen(
-                    payload = payload,
-                    adBlockerEnabled = settings.adBlockerEnabled,
-                    meteredPrefetchSaverEnabled = settings.meteredPrefetchSaverEnabled,
-                    defaultPlaybackSpeed = settings.defaultPlaybackSpeed,
-                    autoPlayNext = settings.autoPlayNext,
-                    initialDanmakuEnabled = settings.danmakuEnabled,
-                    apiBaseUrl = apiBaseUrl,
-                    profileId = settings.profileId,
-                    danmakuRepository = danmakuRepository,
-                    syncRepository = syncRepository,
-                    libraryStore = libraryStore,
-                    ruleEngine = ruleEngine,
-                    onJoinAnotherRoom = { newCode -> joinWatchPartyByCode(newCode) },
-                    onBack = { navController.popBackStack() },
-                )
-            }
-        }
-    }
         }
     }
 }

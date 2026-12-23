@@ -37,13 +37,7 @@ kotlin {
     sourceSets {
         val commonMain = getByName("commonMain") {
             dependencies {
-                api(libs.kotlinx.coroutines.core)
-                api(libs.kotlinx.serialization.json)
-                api(libs.okio)
-                api(libs.ktor.client.core)
-                implementation(libs.ktor.client.content.negotiation)
-                implementation(libs.ktor.client.websockets)
-                implementation(libs.ktor.serialization.kotlinx.json)
+                api(project(":core-common"))
             }
         }
 
@@ -58,7 +52,6 @@ kotlin {
         val jvmCommonMain = create("jvmCommonMain") {
             dependsOn(commonMain)
             dependencies {
-                implementation(libs.ktor.client.okhttp)
                 implementation(libs.jsoup)
             }
         }
@@ -88,7 +81,6 @@ kotlin {
 
         named("iosMain") {
             dependencies {
-                implementation(libs.ktor.client.darwin)
             }
         }
     }

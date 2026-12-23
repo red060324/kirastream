@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Subtitles
@@ -105,7 +106,7 @@ enum class SettingsSubRoute(val routeKey: String, val title: String) {
     PLAYER("player", "播放设置"),
     DANMAKU("danmaku", "弹幕设置"),
     APPEARANCE("appearance", "外观设置"),
-    STORAGE("storage", "存储管理"),
+    STORAGE("storage", "存储与离线管理"),
     NETWORK("network", "高级网络与诊断"),
     ABOUT("about", "关于 KiraStream"),
 }
@@ -132,6 +133,7 @@ fun SettingsScreen(
     val stats by libraryStore.statsFlow.collectAsStateWithLifecycle()
     val updateState by appUpdater.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    var showMusicSourceGuidance by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -154,7 +156,7 @@ fun SettingsScreen(
             ) {
                 Column(modifier = Modifier.padding(horizontal = 22.dp, vertical = 18.dp)) {
                     Text(
-                        text = "观看足迹",
+                        text = "影音足迹",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -230,13 +232,64 @@ fun SettingsScreen(
             }
 
             // 3. Single-surface Material 3 grouped settings (no nested outlined cards!)
-            KiraPreferenceGroupHeader(title = "内容与偏好")
+            KiraPreferenceGroupHeader(title = "内容来源")
             KiraPreferenceRow(
                 icon = Icons.Rounded.Extension,
-                title = "规则设置",
+                title = "番剧规则",
                 subtitle = if (installedRules.isEmpty()) "管理番剧来源（尚未安装规则）" else "已安装 ${installedRules.size} 条番剧来源规则",
                 onClick = onOpenRuleManager,
             )
+            KiraPreferenceRow(
+                icon = Icons.Rounded.LibraryMusic,
+                title = "音乐音源与音质",
+                subtitle = "M2 阶段开放洛雪音源脚本与无损音质设置",
+                onClick = { showMusicSourceGuidance = true },
+            )
+            if (showMusicSourceGuidance) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "音乐音源与音质配置将于下一阶段（M2）上线，当前已为您预留独立音乐存储与歌单入口。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { showMusicSourceGuidance = false }) {
+                            Text("知道了")
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+            )
+
+            KiraPreferenceGroupHeader(title = "存储与离线")
+            KiraPreferenceRow(
+                icon = Icons.Rounded.CleaningServices,
+                title = "存储与离线管理",
+                subtitle = "对称管理番剧与音乐离线下载、流缓存上限及临时缓存",
+                onClick = { onOpenSubSettings(SettingsSubRoute.STORAGE) },
+            )
+
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+            )
+
+            KiraPreferenceGroupHeader(title = "播放与外观")
             KiraPreferenceRow(
                 icon = Icons.Rounded.PlayCircle,
                 title = "播放设置",
@@ -272,13 +325,7 @@ fun SettingsScreen(
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
             )
 
-            KiraPreferenceGroupHeader(title = "数据与应用")
-            KiraPreferenceRow(
-                icon = Icons.Rounded.CleaningServices,
-                title = "存储管理",
-                subtitle = "清理图片与番剧临时缓存（保留本地历史与追番）",
-                onClick = { onOpenSubSettings(SettingsSubRoute.STORAGE) },
-            )
+            KiraPreferenceGroupHeader(title = "网络与关于")
             KiraPreferenceRow(
                 icon = Icons.Rounded.Language,
                 title = "高级网络与诊断",
@@ -381,6 +428,7 @@ fun SettingsDetailSubScreen(
     ruleEngine: KazumiRuleEngine,
     appUpdater: AppUpdater,
     onApiBaseUrlChanged: () -> Unit,
+    onOpenOfflineDownloads: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -388,6 +436,7 @@ fun SettingsDetailSubScreen(
     val diagnostics by ruleEngine.diagnosticsFlow.collectAsStateWithLifecycle()
     val updateState by appUpdater.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    var showMusicSourceGuidance by remember { mutableStateOf(false) }
 
     var apiUrlInput by remember(settings.apiBaseUrl) { mutableStateOf(settings.apiBaseUrl) }
     var apiUrlStatus by remember { mutableStateOf<String?>(null) }
@@ -671,43 +720,53 @@ fun SettingsDetailSubScreen(
             }
 
             SettingsSubRoute.STORAGE -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                        .verticalScroll(rememberScrollState()),
-                ) {
-                    KiraPreferenceGroupHeader("临时缓存")
-                    val kb = cacheBytes / 1024
-                    KiraPreferenceRow(
-                        title = "清理番剧目录与图片缓存",
-                        subtitle = "目录及图片磁盘缓存约 ${kb} KB · 清理不会影响本地观看历史、追番收藏和已安装规则",
-                        showChevron = false,
-                        trailing = {
-                            OutlinedButton(
-                                onClick = {
-                                    context.imageLoader.memoryCache?.clear()
-                                    scope.launch {
-                                        cacheBytes = withContext(Dispatchers.IO) {
-                                            catalogTtlCache.clear()
-                                            context.imageLoader.diskCache?.clear()
-                                            catalogTtlCache.cacheSizeBytes() + (context.imageLoader.diskCache?.size ?: 0L)
-                                        }
-                                    }
-                                    cacheClearedHint = "已清理临时缓存，本地观看记录与追番完好保留"
-                                },
-                            ) {
-                                Text("立即清理")
-                            }
-                        },
+                val app = context.applicationContext as? io.github.red060324.kirastream.KiraStreamApp
+                if (app != null) {
+                    StorageSettingsContent(
+                        storageManager = app.domainStorageManager,
+                        innerPadding = innerPadding,
+                        onOpenOfflineDownloads = { onOpenOfflineDownloads() },
+                        onClearMemoryCache = { app.sharedImageMemoryCache.clear() },
                     )
-                    cacheClearedHint?.let { msg ->
-                        Text(
-                            text = msg,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        KiraPreferenceGroupHeader("临时缓存")
+                        val kb = cacheBytes / 1024
+                        KiraPreferenceRow(
+                            title = "清理番剧目录与图片缓存",
+                            subtitle = "目录及图片磁盘缓存约 ${kb} KB · 清理不会影响本地观看历史、追番收藏和已安装规则",
+                            showChevron = false,
+                            trailing = {
+                                OutlinedButton(
+                                    onClick = {
+                                        context.imageLoader.memoryCache?.clear()
+                                        scope.launch {
+                                            cacheBytes = withContext(Dispatchers.IO) {
+                                                catalogTtlCache.clear()
+                                                context.imageLoader.diskCache?.clear()
+                                                catalogTtlCache.cacheSizeBytes() + (context.imageLoader.diskCache?.size ?: 0L)
+                                            }
+                                        }
+                                        cacheClearedHint = "已清理临时缓存，本地观看记录与追番完好保留"
+                                    },
+                                ) {
+                                    Text("立即清理")
+                                }
+                            },
                         )
+                        cacheClearedHint?.let { msg ->
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                            )
+                        }
                     }
                 }
             }

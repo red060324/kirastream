@@ -1,0 +1,48 @@
+# M1 Baseline & Bytecode Audit (Base: a80b79fba8b881af972a5b98f5ae9b175f23890f)
+
+## 1. Local Alternative Environment
+- OS: macOS Apple Silicon (no full Xcode / no iOS Simulator runtime; no Robolectric; no physical Android device attached)
+- JDK: OpenJDK 17.0.21.1 (Homebrew)
+- Gradle: 9.9.4 (CI original environment: Ubuntu `ubuntu-latest`, Temurin JDK 17, Gradle 8.10.2)
+- Android SDK: `$HOME/Library/Android/sdk` (passed via `ANDROID_HOME`)
+
+## 2. Baseline Verification Results
+- `bash .agents/skills/kirastream-test-guard/scripts/compliance_scan.sh`: PASS (0 violations)
+- `cd services/api && go vet ./... && go test -race -ldflags="-linkmode=external" -count=1 ./...`: PASS
+  - `acfilter`: ok (2.096s)
+  - `rag`: ok (3.284s)
+  - `spoiler`: ok (2.615s)
+  - `repository`: ok (3.438s)
+  - `service`: ok (4.034s)
+  - `transport`: ok (5.370s)
+- `npm run typecheck`: exited 127 (`tsc: command not found`) because this freshly created git worktree has not yet run `npm ci` (recorded as local workspace prerequisite, not a code defect).
+- `ANDROID_HOME="$HOME/Library/Android/sdk" gradle -p apps/android :core-anime:desktopTest :core-anime:testDebugUnitTest :app:testDebugUnitTest --no-daemon`:
+  - Result: `BUILD SUCCESSFUL in 36s` (47 actionable tasks)
+  - `:core-anime:desktopTest`: 19 suites, 74 tests, 0 failures
+  - `:core-anime:testDebugUnitTest`: 19 suites, 74 tests, 0 failures
+  - `:app:testDebugUnitTest`: 21 suites, 52 tests, 0 failures
+
+## 3. `:core-anime` Core Package & ProGuard Extraction Audit
+References to `io.github.red060324.kirastream.core.*` and `data.remote.KtorApiSupport` across `:core-anime` and `:app`:
+- Domain-agnostic primitives moving to `:core-common`:
+  - Package `io.github.red060324.kirastream.core`: `PlatformHttp.kt` (`RemoteHttpException`, `createPlatformHttpClient`, `isWebSocketHandshakeNotFound`, `isNetworkTimeoutException`, internal helpers `isCommonWebSocketNotFound`/`isCommonTimeoutException`), `PlatformStorage.kt` (`KeyValueStore`, `PlatformCookieStore`, `NoOpPlatformCookieStore`), `PlatformPrimitives.kt` (`currentTimeMillis`, `monotonicTimeMillis`, `formatClockTime`, `normalizeNfkc`, `randomUuid`, `randomBytes`, `PlatformLock`), `UrlUtils.kt` (`ParsedHttpUrl`, `UrlUtils`).
+  - Package `io.github.red060324.kirastream.data.remote` (kept in original package to avoid import churn across `CatalogApi`/`DanmakuApi`/`SyncApi`/`AiApi`): `KtorApiSupport.kt` (`KtorApiJson`, `createSharedApiHttpClient`, `decodeBodyOrThrow` promoted from `internal` to `public`).
+- Symbols staying in `:core-anime` / `:app`:
+  - `PlatformHtml.kt` (`HtmlNode`, `HtmlXpathEngine` + Jsoup in `jvmCommonMain`) — only referenced by `KazumiHtmlExtractor.kt` and `Challenge.kt`.
+  - `RuleStorageException` — only referenced by `AndroidRuleSnapshotStorage.kt` and `RuleOnboardingScreen.kt`.
+  - `LoadTimings.kt` split stays unchanged (`:core-anime` `data.remote.LoadTimings` + `:app` `data.remote.HttpTiming`/`PosterTiming`).
+- R8 / ProGuard gap audited:
+  - `apps/android/app/proguard-rules.pro#L6-L14` and `apps/android/core-anime/consumer-rules.pro#L6-L13` only keep `io.github.red060324.kirastream.data.**` serializers/companions, NOT `io.github.red060324.kirastream.core.**`.
+  - `:core-common` MUST ship `consumer-rules.pro` covering `io.github.red060324.kirastream.core.**$$serializer`, `Companion`, `serializer(...)` and enums (`MediaDomain`, `DownloadState`).
+
+## 4. Media3 1.5.1 Offline, FGS & Cache Bytecode Inspection (`javap` on local Gradle AAR cache)
+Checked artifacts already declared in `apps/android/gradle/libs.versions.toml`:
+- `media3-exoplayer:1.5.1`: contains `androidx.media3.exoplayer.offline.*` (52 classes), including `DownloadService`, `DownloadManager`, `DownloadRequest` (fields: `id`, `uri`, `mimeType`, `streamKeys`, `customCacheKey`, `byte[] data`), `DefaultDownloadIndex`, `DefaultDownloaderFactory`, `ProgressiveDownloader`.
+- `media3-exoplayer-hls:1.5.1`: contains `androidx.media3.exoplayer.hls.offline.HlsDownloader`.
+- `media3-datasource:1.5.1`: contains `androidx.media3.datasource.cache.NoOpCacheEvictor`, `SimpleCache` (`isCacheFolderLocked(File)`, `getKeys()`, `removeResource(String)`, `getCacheSpace()`, `release()`), and public interface `CacheEvictor` (`requiresCacheSpanTouches`, `onCacheInitialized`, `onStartFile`, `onSpanAdded`, `onSpanRemoved`, `onSpanTouched`).
+- `media3-database:1.5.1`: `StandaloneDatabaseProvider` extends `SQLiteOpenHelper` and opens fixed database `"exoplayer_internal.db"`.
+- Key bytecode findings:
+  1. `DownloadService$ForegroundNotificationUpdater.update()` invokes `Util.setForegroundServiceNotification(service, notificationId, notification, 1, "dataSync")` (`FOREGROUND_SERVICE_TYPE_DATA_SYNC`). Under `targetSdk = 35` (`apps/android/app/build.gradle.kts#L13`), `AndroidManifest.xml` MUST declare `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `POST_NOTIFICATIONS`, and `<service android:foregroundServiceType="dataSync" />`, and handle Android 15 `dataSync` 6h timeout / `ForegroundServiceStartNotAllowedException`.
+  2. `DefaultDownloaderFactory` holds a single static `CacheDataSource.Factory` and instantiates `HlsDownloader` via reflection (`createDownloaderConstructors()`). Implementing a custom `DownloaderFactory` (passed to `DownloadManager(Context, WritableDownloadIndex, DownloaderFactory)`) that decodes per-episode `Referer`/`User-Agent`/`Cookie` from `DownloadRequest.data`, wraps `OkHttpDataSource.Factory` inside `DefaultDataSource.Factory(context, okHttpFactory)` (so `file:///` local manifests remain readable), and directly constructs `HlsDownloader` / `ProgressiveDownloader` eliminates both header and R8 reflection issues.
+  3. `LeastRecentlyUsedCacheEvictor(long maxBytes)` fixes `maxBytes` as `private final long`, and `SimpleCache` enforces exclusive folder locking (`isCacheFolderLocked`). Implementing `CacheEvictor` directly (`DynamicLruCacheEvictor`) allows live cap updates and immediate LRU eviction without reopening `SimpleCache`.
+  4. `StandaloneDatabaseProvider` always targets `exoplayer_internal.db`; online `SimpleCache`, offline `SimpleCache`, and `DefaultDownloadIndex` must share a single `StandaloneDatabaseProvider` instance to avoid multi-helper SQLite lock contention.

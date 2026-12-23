@@ -9,12 +9,12 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.serialization.json.Json
 
-internal val KtorApiJson = Json {
+val KtorApiJson: Json = Json {
     ignoreUnknownKeys = true
     coerceInputValues = true
 }
 
-internal fun createSharedApiHttpClient(
+fun createSharedApiHttpClient(
     connectTimeoutMs: Long = 10_000L,
     socketTimeoutMs: Long = 15_000L,
 ): HttpClient = createPlatformHttpClient(
@@ -26,7 +26,7 @@ internal fun createSharedApiHttpClient(
     }
 }
 
-internal suspend inline fun <reified T> HttpResponse.decodeBodyOrThrow(): T {
+suspend inline fun <reified T> HttpResponse.decodeBodyOrThrow(): T {
     val code = status.value
     if (code !in 200..299) {
         throw RemoteHttpException(statusCode = code, message = "HTTP $code")

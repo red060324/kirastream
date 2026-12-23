@@ -21,9 +21,14 @@ interface CatalogApi {
 
     suspend fun getAnimeDetail(bgmId: Long): AnimeDetailResponseDto
 
+    suspend fun getAnimeRelations(bgmId: Long): RelationsResponseDto
+
+    suspend fun getAnimeCharacters(bgmId: Long): CharactersResponseDto
+
     suspend fun searchAnimes(
         query: String,
         limit: Int = 20,
+        tag: String = "",
     ): SearchResponseDto
 
     companion object {
@@ -85,9 +90,16 @@ internal class KtorCatalogApi(
     override suspend fun getAnimeDetail(bgmId: Long): AnimeDetailResponseDto =
         timedGet("api/v1/catalog/animes/$bgmId")
 
-    override suspend fun searchAnimes(query: String, limit: Int): SearchResponseDto =
+    override suspend fun getAnimeRelations(bgmId: Long): RelationsResponseDto =
+        timedGet("api/v1/catalog/animes/$bgmId/relations")
+
+    override suspend fun getAnimeCharacters(bgmId: Long): CharactersResponseDto =
+        timedGet("api/v1/catalog/animes/$bgmId/characters")
+
+    override suspend fun searchAnimes(query: String, limit: Int, tag: String): SearchResponseDto =
         timedGet("api/v1/catalog/search") {
-            parameter("q", query)
+            if (query.isNotBlank()) parameter("q", query)
+            if (tag.isNotBlank()) parameter("tag", tag)
             parameter("limit", limit)
         }
 }

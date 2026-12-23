@@ -55,6 +55,7 @@ type bgmImages struct {
 type bgmRating struct {
 	Score float64 `json:"score"`
 	Total int     `json:"total"`
+	Rank  int     `json:"rank"`
 }
 
 type bgmCalendarSubject struct {
@@ -63,6 +64,7 @@ type bgmCalendarSubject struct {
 	NameCn     string     `json:"name_cn"`
 	AirDate    string     `json:"air_date"`
 	AirWeekday int        `json:"air_weekday"`
+	Rank       int        `json:"rank"`
 	Rating     *bgmRating `json:"rating"`
 	Images     *bgmImages `json:"images"`
 }
@@ -81,6 +83,7 @@ type bgmSubjectDetail struct {
 	NameCn  string     `json:"name_cn"`
 	Summary string     `json:"summary"`
 	Date    string     `json:"date"`
+	Rank    int        `json:"rank"`
 	Images  *bgmImages `json:"images"`
 	Rating  *bgmRating `json:"rating"`
 	Tags    []struct {
@@ -119,8 +122,45 @@ type bgmV0SearchSubject struct {
 	Date   string     `json:"date"`
 	Image  string     `json:"image"`
 	Images *bgmImages `json:"images"`
+	Rank   int        `json:"rank"`
 	Rating *bgmRating `json:"rating"`
 	Score  float64    `json:"score"`
+}
+
+type bgmRelatedSubject struct {
+	ID       int64      `json:"id"`
+	Type     int        `json:"type"`
+	Name     string     `json:"name"`
+	NameCn   string     `json:"name_cn"`
+	Relation string     `json:"relation"`
+	Images   *bgmImages `json:"images"`
+}
+
+type bgmCharacterItem struct {
+	ID       int64      `json:"id"`
+	Name     string     `json:"name"`
+	Relation string     `json:"relation"`
+	Images   *bgmImages `json:"images"`
+	Actors   []struct {
+		ID   int64  `json:"id"`
+		Name string `json:"name"`
+	} `json:"actors"`
+}
+
+const maxAnimeCharacters = 30
+
+func pickPositiveRank(topLevel int, rating *bgmRating) int {
+	if topLevel > 0 {
+		return topLevel
+	}
+	if rating != nil && rating.Rank > 0 {
+		return rating.Rank
+	}
+	return 0
+}
+
+func (c *BangumiClient) IsDetailPrimaryProvider() bool {
+	return true
 }
 
 type bgmV0SearchResponse struct {
@@ -313,6 +353,7 @@ func toV0AnimeSummary(s bgmV0SearchSubject) domain.AnimeSummary {
 		AirDate:     strings.TrimSpace(s.Date),
 		Rating:      score,
 		RatingCount: total,
+		Rank:        pickPositiveRank(s.Rank, s.Rating),
 	}
 }
 
@@ -381,6 +422,7 @@ func (c *BangumiClient) FetchAnimeDetail(ctx context.Context, bgmID int64) (*dom
 			AirDate:     subj.Date,
 			Rating:      score,
 			RatingCount: total,
+			Rank:        pickPositiveRank(subj.Rank, subj.Rating),
 		},
 		Aliases:  aliases,
 		Summary:  strings.TrimSpace(subj.Summary),
@@ -508,6 +550,108 @@ func (c *BangumiClient) postJSON(ctx context.Context, path string, body any, out
 	return nil
 }
 
+func (c *BangumiClient) SearchAnimesByTag(ctx context.Context, keyword, tag string, limit int) ([]domain.AnimeSummary, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	cleanKeyword := strings.TrimSpace(keyword)
+	cleanTag := strings.TrimSpace(tag)
+	sortMode := "heat"
+	if cleanKeyword != "" {
+		sortMode = "match"
+	}
+	filter := map[string]any{
+		"type": []int{2},
+		"nsfw": false,
+	}
+	if cleanTag != "" {
+		filter["tag"] = []string{cleanTag}
+	}
+	payload := map[string]any{
+		"keyword": cleanKeyword,
+		"sort":    sortMode,
+		"filter":  filter,
+	}
+	var resp bgmV0SearchResponse
+	path := fmt.Sprintf("/v0/search/subjects?limit=%d&offset=0", limit)
+	if err := c.postJSON(ctx, path, payload, &resp); err != nil {
+		return nil, err
+	}
+	items := make([]domain.AnimeSummary, 0, len(resp.Data))
+	for _, s := range resp.Data {
+		items = append(items, toV0AnimeSummary(s))
+	}
+	return items, nil
+}
+
+func (c *BangumiClient) FetchRelations(ctx context.Context, bgmID int64) ([]domain.RelatedSubject, error) {
+	var raw []bgmRelatedSubject
+	if err := c.getJSON(ctx, fmt.Sprintf("/v0/subjects/%d/subjects", bgmID), &raw); err != nil {
+		return nil, err
+	}
+	items := make([]domain.RelatedSubject, 0, len(raw))
+	for _, entry := range raw {
+		var kind string
+		switch entry.Type {
+		case 2:
+			kind = "anime"
+		case 3:
+			kind = "music"
+		default:
+			continue
+		}
+		items = append(items, domain.RelatedSubject{
+			BgmID:    entry.ID,
+			Kind:     kind,
+			Relation: strings.TrimSpace(entry.Relation),
+			Title:    entry.Name,
+			TitleCn:  pickDisplayTitle(entry.NameCn, entry.Name),
+			CoverURL: pickCoverURL(entry.Images),
+		})
+	}
+	return items, nil
+}
+
+func (c *BangumiClient) FetchCharacters(ctx context.Context, bgmID int64) ([]domain.AnimeCharacter, error) {
+	var raw []bgmCharacterItem
+	if err := c.getJSON(ctx, fmt.Sprintf("/v0/subjects/%d/characters", bgmID), &raw); err != nil {
+		return nil, err
+	}
+	sort.SliceStable(raw, func(i, j int) bool {
+		return characterRelationPriority(raw[i].Relation) < characterRelationPriority(raw[j].Relation)
+	})
+	limit := len(raw)
+	if limit > maxAnimeCharacters {
+		limit = maxAnimeCharacters
+	}
+	items := make([]domain.AnimeCharacter, 0, limit)
+	for _, entry := range raw[:limit] {
+		cvName := ""
+		if len(entry.Actors) > 0 {
+			cvName = strings.TrimSpace(entry.Actors[0].Name)
+		}
+		items = append(items, domain.AnimeCharacter{
+			ID:        entry.ID,
+			Name:      strings.TrimSpace(entry.Name),
+			Relation:  strings.TrimSpace(entry.Relation),
+			AvatarURL: pickCoverURL(entry.Images),
+			CvName:    cvName,
+		})
+	}
+	return items, nil
+}
+
+func characterRelationPriority(rel string) int {
+	switch strings.TrimSpace(rel) {
+	case "主角":
+		return 0
+	case "配角":
+		return 1
+	default:
+		return 2
+	}
+}
+
 func toAnimeSummary(item bgmCalendarSubject, weekday int) domain.AnimeSummary {
 	var score float64
 	var total int
@@ -524,6 +668,7 @@ func toAnimeSummary(item bgmCalendarSubject, weekday int) domain.AnimeSummary {
 		AirDate:     item.AirDate,
 		Rating:      score,
 		RatingCount: total,
+		Rank:        pickPositiveRank(item.Rank, item.Rating),
 	}
 }
 

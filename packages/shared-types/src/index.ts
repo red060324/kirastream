@@ -23,6 +23,36 @@ export interface AnimeSummary {
   airDate: string;
   rating: number;
   ratingCount: number;
+  rank?: number;
+}
+
+export type RelatedSubjectKind = 'anime' | 'music';
+
+export interface RelatedSubject {
+  bgmId: number;
+  kind: RelatedSubjectKind;
+  relation: string;
+  title: string;
+  titleCn: string;
+  coverUrl: string;
+}
+
+export interface RelationsResponse {
+  bgmId: number;
+  items: RelatedSubject[];
+}
+
+export interface AnimeCharacter {
+  id: number;
+  name: string;
+  relation: string;
+  avatarUrl: string;
+  cvName: string;
+}
+
+export interface CharactersResponse {
+  bgmId: number;
+  items: AnimeCharacter[];
 }
 
 export interface CalendarDay {
@@ -64,6 +94,7 @@ export interface AnimeDetailResponse {
 
 export interface SearchResponse {
   query: string;
+  tag?: string;
   items: AnimeSummary[];
   total: number;
 }

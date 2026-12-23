@@ -1,10 +1,13 @@
 package io.github.red060324.kirastream.data.remote
 
+import io.github.red060324.kirastream.domain.model.AnimeCharacter
 import io.github.red060324.kirastream.domain.model.AnimeDetail
 import io.github.red060324.kirastream.domain.model.AnimeSummary
 import io.github.red060324.kirastream.domain.model.CalendarDay
 import io.github.red060324.kirastream.domain.model.EpisodeItem
 import io.github.red060324.kirastream.domain.model.OfficialSiteLink
+import io.github.red060324.kirastream.domain.model.RelatedSubject
+import io.github.red060324.kirastream.domain.model.RelatedSubjectKind
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -17,6 +20,38 @@ data class AnimeSummaryDto(
     val airDate: String = "",
     val rating: Double = 0.0,
     val ratingCount: Int = 0,
+    val rank: Int = 0,
+)
+
+@Serializable
+data class RelatedSubjectDto(
+    val bgmId: Long,
+    val kind: String = "anime",
+    val relation: String = "",
+    val title: String = "",
+    val titleCn: String = "",
+    val coverUrl: String = "",
+)
+
+@Serializable
+data class RelationsResponseDto(
+    val bgmId: Long = 0L,
+    val items: List<RelatedSubjectDto> = emptyList(),
+)
+
+@Serializable
+data class AnimeCharacterDto(
+    val id: Long,
+    val name: String = "",
+    val relation: String = "",
+    val avatarUrl: String = "",
+    val cvName: String = "",
+)
+
+@Serializable
+data class CharactersResponseDto(
+    val bgmId: Long = 0L,
+    val items: List<AnimeCharacterDto> = emptyList(),
 )
 
 @Serializable
@@ -65,6 +100,7 @@ data class AnimeDetailResponseDto(
 @Serializable
 data class SearchResponseDto(
     val query: String = "",
+    val tag: String = "",
     val items: List<AnimeSummaryDto> = emptyList(),
     val total: Int = 0,
 )
@@ -88,6 +124,31 @@ fun AnimeSummaryDto.toDomain(): AnimeSummary = AnimeSummary(
     airDate = airDate,
     rating = rating,
     ratingCount = ratingCount,
+    rank = rank,
+)
+
+fun RelatedSubjectDto.toDomain(): RelatedSubject? {
+    val mappedKind = when (kind.lowercase()) {
+        "anime" -> RelatedSubjectKind.ANIME
+        "music" -> RelatedSubjectKind.MUSIC
+        else -> return null
+    }
+    return RelatedSubject(
+        bgmId = bgmId,
+        kind = mappedKind,
+        relation = relation,
+        title = title,
+        titleCn = titleCn,
+        coverUrl = coverUrl,
+    )
+}
+
+fun AnimeCharacterDto.toDomain(): AnimeCharacter = AnimeCharacter(
+    id = id,
+    name = name,
+    relation = relation,
+    avatarUrl = avatarUrl,
+    cvName = cvName,
 )
 
 fun CalendarDayDto.toDomain(): CalendarDay = CalendarDay(

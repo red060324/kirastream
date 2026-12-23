@@ -1,9 +1,11 @@
 package io.github.red060324.kirastream.domain.repository
 
+import io.github.red060324.kirastream.domain.model.AnimeCharacter
 import io.github.red060324.kirastream.domain.model.AnimeDetail
 import io.github.red060324.kirastream.domain.model.AnimeSummary
 import io.github.red060324.kirastream.domain.model.CalendarDay
 import io.github.red060324.kirastream.domain.model.CatalogResult
+import io.github.red060324.kirastream.domain.model.RelatedSubject
 
 data class PopularPage(
     val items: List<AnimeSummary>,
@@ -28,5 +30,17 @@ interface CatalogRepository {
         forceRefresh: Boolean = false,
     ): CatalogResult<PopularPage> = CatalogResult.Success(PopularPage(emptyList(), false))
     suspend fun getAnimeDetail(bgmId: Long, forceRefresh: Boolean = false): CatalogResult<AnimeDetail>
-    suspend fun searchAnimes(query: String, limit: Int = 20): CatalogResult<List<AnimeSummary>>
+    suspend fun getAnimeRelations(
+        bgmId: Long,
+        forceRefresh: Boolean = false,
+    ): CatalogResult<List<RelatedSubject>> = CatalogResult.Success(emptyList())
+    suspend fun getAnimeCharacters(
+        bgmId: Long,
+        forceRefresh: Boolean = false,
+    ): CatalogResult<List<AnimeCharacter>> = CatalogResult.Success(emptyList())
+    suspend fun searchAnimes(
+        query: String,
+        limit: Int = 20,
+        tag: String = "",
+    ): CatalogResult<List<AnimeSummary>>
 }

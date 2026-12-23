@@ -5,11 +5,13 @@ import io.github.red060324.kirastream.data.local.CatalogTtlCache
 import io.github.red060324.kirastream.data.local.CoverUrlNormalizer
 import io.github.red060324.kirastream.data.remote.CatalogApi
 import io.github.red060324.kirastream.data.remote.toDomain
+import io.github.red060324.kirastream.domain.model.AnimeCharacter
 import io.github.red060324.kirastream.domain.model.AnimeDetail
 import io.github.red060324.kirastream.domain.model.AnimeSummary
 import io.github.red060324.kirastream.domain.model.CalendarDay
 import io.github.red060324.kirastream.domain.model.CatalogError
 import io.github.red060324.kirastream.domain.model.CatalogResult
+import io.github.red060324.kirastream.domain.model.RelatedSubject
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
 import io.github.red060324.kirastream.domain.repository.PopularPage
 import kotlinx.coroutines.CancellationException
@@ -152,13 +154,76 @@ class CatalogRepositoryImpl(
         }
     }
 
-    override suspend fun searchAnimes(query: String, limit: Int): CatalogResult<List<AnimeSummary>> {
-        val trimmed = query.trim()
-        if (trimmed.isEmpty()) {
+    override suspend fun getAnimeRelations(
+        bgmId: Long,
+        forceRefresh: Boolean,
+    ): CatalogResult<List<RelatedSubject>> {
+        if (bgmId <= 0L) {
+            return CatalogResult.Failure(CatalogError.InvalidQuery("无效的番剧 ID"))
+        }
+        if (!forceRefresh) {
+            withContext(Dispatchers.IO) { ttlCache?.getRelations(bgmId, allowStale = false) }?.let { cached ->
+                return CatalogResult.Success(cached)
+            }
+        }
+        val remote = runNormalized {
+            api.getAnimeRelations(bgmId).items.mapNotNull { dto ->
+                dto.toDomain()?.copy(coverUrl = CoverUrlNormalizer.normalize(dto.coverUrl))
+            }
+        }
+        return when (remote) {
+            is CatalogResult.Success -> {
+                withContext(Dispatchers.IO) { ttlCache?.putRelations(bgmId, remote.data) }
+                remote
+            }
+            is CatalogResult.Failure -> {
+                val stale = withContext(Dispatchers.IO) { ttlCache?.getRelations(bgmId, allowStale = true) }
+                if (stale != null) CatalogResult.Success(stale) else remote
+            }
+        }
+    }
+
+    override suspend fun getAnimeCharacters(
+        bgmId: Long,
+        forceRefresh: Boolean,
+    ): CatalogResult<List<AnimeCharacter>> {
+        if (bgmId <= 0L) {
+            return CatalogResult.Failure(CatalogError.InvalidQuery("无效的番剧 ID"))
+        }
+        if (!forceRefresh) {
+            withContext(Dispatchers.IO) { ttlCache?.getCharacters(bgmId, allowStale = false) }?.let { cached ->
+                return CatalogResult.Success(cached)
+            }
+        }
+        val remote = runNormalized {
+            api.getAnimeCharacters(bgmId).items.map { dto ->
+                dto.toDomain().copy(avatarUrl = CoverUrlNormalizer.normalize(dto.avatarUrl))
+            }
+        }
+        return when (remote) {
+            is CatalogResult.Success -> {
+                withContext(Dispatchers.IO) { ttlCache?.putCharacters(bgmId, remote.data) }
+                remote
+            }
+            is CatalogResult.Failure -> {
+                val stale = withContext(Dispatchers.IO) { ttlCache?.getCharacters(bgmId, allowStale = true) }
+                if (stale != null) CatalogResult.Success(stale) else remote
+            }
+        }
+    }
+
+    override suspend fun searchAnimes(
+        query: String,
+        limit: Int,
+        tag: String,
+    ): CatalogResult<List<AnimeSummary>> {
+        val trimmedQuery = query.trim()
+        val trimmedTag = tag.trim()
+        if (trimmedQuery.isEmpty() && trimmedTag.isEmpty()) {
             return CatalogResult.Failure(CatalogError.InvalidQuery())
         }
         return runNormalized {
-            api.searchAnimes(trimmed, limit.coerceIn(1, 50)).items.map {
+            api.searchAnimes(trimmedQuery, limit.coerceIn(1, 50), trimmedTag).items.map {
                 it.toDomain().withAcceleratedCover()
             }
         }

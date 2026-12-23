@@ -24,6 +24,12 @@ data class PlaybackLaunchPayload(
     val initialPositionMs: Long = 0L,
     val watchRoomCode: String? = null,
     val diagnosticOperation: io.github.red060324.kirastream.data.rule.DiagnosticOperation? = null,
+    val isOfflinePlayback: Boolean = false,
+    val offlineDownloadId: String? = null,
+    val offlineCacheKey: String = "",
+    val offlineEpisodeId: String = "",
+    val offlineEpisodeIndex: Int? = null,
+    val offlineEpisodeTitle: String? = null,
 )
 
 /**

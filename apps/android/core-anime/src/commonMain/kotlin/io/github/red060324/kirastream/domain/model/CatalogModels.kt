@@ -11,10 +11,36 @@ data class AnimeSummary(
     val airDate: String,
     val rating: Double,
     val ratingCount: Int,
+    val rank: Int = 0,
 ) {
     val displayTitle: String
         get() = titleCn.ifBlank { title }
 }
+
+enum class RelatedSubjectKind {
+    ANIME,
+    MUSIC,
+}
+
+data class RelatedSubject(
+    val bgmId: Long,
+    val kind: RelatedSubjectKind,
+    val relation: String,
+    val title: String,
+    val titleCn: String,
+    val coverUrl: String,
+) {
+    val displayTitle: String
+        get() = titleCn.ifBlank { title }
+}
+
+data class AnimeCharacter(
+    val id: Long,
+    val name: String,
+    val relation: String,
+    val avatarUrl: String,
+    val cvName: String,
+)
 
 data class CalendarDay(
     val weekday: Int,

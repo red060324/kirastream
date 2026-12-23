@@ -36,6 +36,7 @@ import io.github.red060324.kirastream.ui.designsystem.KiraStateView
 fun FavoritesScreen(
     libraryStore: LocalLibraryStore,
     onOpenAnime: (Long) -> Unit,
+    showHeader: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val allFavorites by libraryStore.favoritesFlow.collectAsStateWithLifecycle()
@@ -50,12 +51,14 @@ fun FavoritesScreen(
             .fillMaxSize()
             .padding(horizontal = 16.dp),
     ) {
-        Text(
-            text = "我的追番",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(top = 12.dp, bottom = 8.dp),
-        )
+        if (showHeader) {
+            Text(
+                text = "我的追番",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(top = 12.dp, bottom = 8.dp),
+            )
+        }
 
         Row(
             modifier = Modifier.fillMaxWidth(),

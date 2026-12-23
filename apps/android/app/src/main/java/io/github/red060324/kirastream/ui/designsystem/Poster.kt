@@ -23,6 +23,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.geometry.Offset
+import coil3.ImageLoader
 import coil3.compose.AsyncImage
 import coil3.imageLoader
 import coil3.request.ImageRequest
@@ -36,12 +37,14 @@ data class PosterSeed(val id: Long, val title: String, val url: String, val rati
 
 // A card belongs to its own saveable entry and lazy item. Two tabs may
 // display the same anime without ever sharing the same transition key.
-internal fun posterKey(id: Long, card: String) = "poster:$id:$card"
+internal fun posterKey(id: Long, card: String, scope: String = "") =
+    if (scope.isBlank()) "poster:$id:$card" else "poster:$scope:$id:$card"
 
 @Composable
-internal fun rememberPosterKey(id: Long): String {
-    val card = rememberSaveable { UUID.randomUUID().toString() }
-    return posterKey(id, card)
+internal fun rememberPosterKey(id: Long, scope: String = ""): String {
+    val effectiveScope = scope.ifBlank { LocalPosterScope.current }
+    val card = rememberSaveable(effectiveScope, id) { UUID.randomUUID().toString() }
+    return posterKey(id, card, effectiveScope)
 }
 
 class PosterSession {
@@ -56,6 +59,8 @@ class PosterSession {
 
 val LocalPosters = staticCompositionLocalOf { PosterSession() }
 val LocalMotion = staticCompositionLocalOf<Pair<SharedTransitionScope, AnimatedVisibilityScope>?> { null }
+val LocalDomainImageLoader = staticCompositionLocalOf<ImageLoader?> { null }
+val LocalPosterScope = staticCompositionLocalOf { "" }
 
 @Composable
 fun previewUrl(raw: String) = CoverFallbackInterceptor.preview(raw, LocalConfiguration.current.screenWidthDp >= 600)
@@ -72,9 +77,10 @@ fun Poster(raw: String, label: String?, key: String, modifier: Modifier) {
         )
     }
     val context = LocalContext.current
+    val loader = LocalDomainImageLoader.current ?: context.imageLoader
     val url = previewUrl(raw)
     val request = remember(url, context) { ImageRequest.Builder(context).data(url).crossfade(false).build() }
-    AsyncImage(request, label, animated.clip(shape), contentScale = ContentScale.Crop)
+    AsyncImage(request, label, loader, animated.clip(shape), contentScale = ContentScale.Crop)
 }
 
 @Composable
@@ -92,9 +98,10 @@ fun PosterZoom(url: String, dismiss: () -> Unit) {
                     shift = Offset((shift.x + pan.x).coerceIn(-dx, dx), (shift.y + pan.y).coerceIn(-dy, dy))
                 }
             }) {
+            val loader = LocalDomainImageLoader.current ?: LocalContext.current.imageLoader
             Box(Modifier.fillMaxSize().graphicsLayer(scaleX = scale, scaleY = scale, translationX = shift.x, translationY = shift.y)) {
-                AsyncImage(previewUrl(url), null, Modifier.fillMaxSize())
-                AsyncImage(url, "原图", Modifier.fillMaxSize())
+                AsyncImage(previewUrl(url), null, loader, Modifier.fillMaxSize())
+                AsyncImage(url, "原图", loader, Modifier.fillMaxSize())
             }
         }
     }
@@ -103,8 +110,9 @@ fun PosterZoom(url: String, dismiss: () -> Unit) {
 @Composable
 fun PreloadPosters(grid: LazyGridState, urls: List<String>) {
     val context = LocalContext.current
+    val loader = LocalDomainImageLoader.current ?: context.imageLoader
     val wide = LocalConfiguration.current.screenWidthDp >= 600
-    LaunchedEffect(grid, urls, wide) {
+    LaunchedEffect(grid, urls, wide, loader) {
         snapshotFlow {
             val layout = grid.layoutInfo
             val last = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
@@ -114,7 +122,7 @@ fun PreloadPosters(grid: LazyGridState, urls: List<String>) {
             delay(350)
             for (raw in upcoming.distinct().filter { it.isNotBlank() }) {
                 val url = CoverFallbackInterceptor.preview(raw, wide)
-                context.imageLoader.execute(ImageRequest.Builder(context).data(url).size(1, 1)
+                loader.execute(ImageRequest.Builder(context).data(url).size(1, 1)
                     .memoryCachePolicy(coil3.request.CachePolicy.DISABLED).build())
             }
         }

@@ -80,9 +80,12 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
+      - name: Check KMP Architecture Boundaries
+        run: bash .agents/skills/kirastream-kmp-architecture/scripts/check_kmp_boundaries.sh
+
       - name: Run Android & Shared Core Unit Tests and Build Debug/Release APKs
         working-directory: apps/android
-        run: gradle :core-anime:desktopTest :core-anime:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
+        run: gradle :core-common:desktopTest :core-common:testDebugUnitTest :core-anime:desktopTest :core-anime:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
 
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

@@ -92,6 +92,8 @@ fun SearchScreen(
     initialMode: SearchMode? = null,
     prefillAiPrompt: String? = null,
     onConsumePrefillPrompt: () -> Unit = {},
+    prefillKeywordQuery: String? = null,
+    onConsumePrefillKeywordQuery: () -> Unit = {},
     onBack: (() -> Unit)? = null,
     onAnimeClick: (Long) -> Unit,
     modifier: Modifier = Modifier,
@@ -115,6 +117,14 @@ fun SearchScreen(
         if (!p.isNullOrEmpty()) {
             onConsumePrefillPrompt()
             viewModel.runAiPrompt(p)
+        }
+    }
+
+    LaunchedEffect(prefillKeywordQuery) {
+        val q = prefillKeywordQuery?.trim()
+        if (!q.isNullOrEmpty()) {
+            onConsumePrefillKeywordQuery()
+            viewModel.runKeywordQuery(q)
         }
     }
 
@@ -187,7 +197,7 @@ fun SearchScreen(
                     if (state.mode == SearchMode.AI_SEMANTIC) {
                         "描述想看的剧情、氛围或排雷条件..."
                     } else {
-                        "输入番剧中文或日文名..."
+                        "输入番名，或 tag:标签（如 tag:科幻）..."
                     },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

@@ -83,7 +83,7 @@ class PopularViewModelTest {
             override suspend fun getAnimeDetail(bgmId: Long, forceRefresh: Boolean): CatalogResult<AnimeDetail> =
                 CatalogResult.Failure(CatalogError.NotFound())
 
-            override suspend fun searchAnimes(query: String, limit: Int): CatalogResult<List<AnimeSummary>> =
+            override suspend fun searchAnimes(query: String, limit: Int, tag: String): CatalogResult<List<AnimeSummary>> =
                 CatalogResult.Success(emptyList())
         }
 
