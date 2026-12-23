@@ -160,6 +160,29 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ota.render(result, "1.5.13", "a\nOTHER=1")
 
+    def test_deploy_backend_ssh_script_env_and_syntax(self):
+        import re
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/deploy-backend.yml").read_text(encoding="utf-8")
+        envs_match = re.search(r"^\s*envs:\s*([A-Z0-9_,]+)\s*$", workflow, re.M)
+        self.assertIsNotNone(envs_match, "missing ssh-action envs whitelist")
+        passed_envs = {item.strip() for item in envs_match.group(1).split(",") if item.strip()}
+        script_match = re.search(r"^\s*script:\s*\|\n((?:[ \t]+.*\n?)*)", workflow[envs_match.end():], re.M)
+        self.assertIsNotNone(script_match, "missing ssh-action script block")
+        raw_lines = script_match.group(1).splitlines()
+        indent = min((len(line) - len(line.lstrip()) for line in raw_lines if line.strip()), default=0)
+        script = "\n".join(line[indent:] for line in raw_lines) + "\n"
+        # 1. Verify bash syntax
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+        # 2. Verify every referenced $VAR / ${VAR...} is either passed via envs: or defined locally
+        no_single_quotes = re.sub(r"'[^']*'", "", script)
+        local_vars = set(re.findall(r"(?:^|[;\s])([A-Za-z_][A-Za-z0-9_]*)=", no_single_quotes))
+        local_vars |= set(re.findall(r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b", no_single_quotes))
+        referenced = set(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", no_single_quotes))
+        unbound = referenced - passed_envs - local_vars
+        self.assertEqual(unbound, set(), f"unbound vars in deploy-backend.yml SSH script: {sorted(unbound)}")
+        self.assertIn("${KIRASTREAM_IMAGE%%@*}:latest", script)
+        self.assertIn("chmod 600 /opt/kirastream/.env.tmp", script)
+
 
 if __name__ == "__main__":
     unittest.main()
