@@ -34,7 +34,8 @@ import io.github.red060324.kirastream.domain.repository.CatalogRepository
 import io.github.red060324.kirastream.ui.designsystem.posterKey
 import io.github.red060324.kirastream.ui.library.LibraryContextPolicy
 import io.github.red060324.kirastream.ui.library.LibrarySegment
-import io.github.red060324.kirastream.ui.music.MusicPlaceholderScreen
+import io.github.red060324.kirastream.music.catalog.MusicCatalogService
+import io.github.red060324.kirastream.ui.music.MusicHubScreen
 import io.github.red060324.kirastream.ui.search.SearchMode
 import io.github.red060324.kirastream.ui.search.SearchViewModel
 import io.github.red060324.kirastream.ui.settings.SettingsSubRoute
@@ -124,33 +125,37 @@ class DetailAndSearchUiTest {
     }
 
     /**
-     * V-8.a: M1 Music tab semantic tree has zero homescreen tool tiles and responds to every click
-     * with non-empty M2 guidance without crashing.
+     * V-4.a (upgraded in-place from M1 placeholder): MusicHubScreen has zero homescreen tool tiles,
+     * minimal top bar (`发现 | 榜单 + 搜索 + 配置`), and dispatches search/sources callbacks cleanly.
      */
     @Test
     fun musicPlaceholderScreen_noToolTiles_andInteractiveGuidance() {
+        var openedSearch = false
+        var openedSources = false
+        val emptyCatalog = MusicCatalogService(emptyList())
         composeRule.setContent {
             KiraStreamTheme {
-                MusicPlaceholderScreen()
+                MusicHubScreen(
+                    catalogService = emptyCatalog,
+                    onOpenSearch = { openedSearch = true },
+                    onOpenSources = { openedSources = true },
+                    onOpenDiscoverPlaylist = { _, _ -> },
+                    onOpenChart = { _, _ -> },
+                )
             }
         }
-        composeRule.onNodeWithTag("music_subtab_discover").assertIsDisplayed()
-        composeRule.onNodeWithTag("music_subtab_charts").assertIsDisplayed()
-        composeRule.onNodeWithTag("music_guidance_bar").assertIsDisplayed()
-        composeRule.onNodeWithText("音乐发现 · M2 即将上线").assertIsDisplayed()
+        composeRule.onNodeWithTag("music_hub_tab_discover").assertIsDisplayed()
+        composeRule.onNodeWithTag("music_hub_tab_charts").assertIsDisplayed()
 
-        // No homescreen tool tiles
+        // Zero homescreen tool tiles
         composeRule.onNodeWithText("本地扫描").assertDoesNotExist()
         composeRule.onNodeWithText("导入歌单").assertDoesNotExist()
 
-        composeRule.onNodeWithTag("music_subtab_charts").performClick()
-        composeRule.onNodeWithText("音乐榜单 · M2 即将上线").assertIsDisplayed()
-
-        composeRule.onNodeWithTag("music_search_btn").performClick()
-        composeRule.onNodeWithText("音乐多源搜索将于下一阶段（M2", substring = true).assertIsDisplayed()
-
-        composeRule.onNodeWithTag("music_config_gear").performClick()
-        composeRule.onNodeWithText("洛雪自定义音源导入与音质管理", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("music_hub_tab_charts").performClick()
+        composeRule.onNodeWithTag("music_hub_search_btn").performClick()
+        assertTrue(openedSearch)
+        composeRule.onNodeWithTag("music_hub_sources_btn").performClick()
+        assertTrue(openedSources)
     }
 
     /**
@@ -352,9 +357,10 @@ class DetailAndSearchUiTest {
         // 5. Has rules + no selected source -> OpenSourcePicker
         assertTrue(DetailFabPolicy.resolve(listOf(rule), null, null, emptyList()) is DetailFabAction.OpenSourcePicker)
 
-        // Compose semantic tree check: rank==0 hides badge, tag click fires, OST click shows M2 notice
+        // Compose semantic tree check: rank==0 hides badge, tag click fires, OST click fires preview callback
         var clickedTag: String? = null
         var clickedRelatedAnimeId: Long? = null
+        var clickedRelatedMusicId: Long? = null
         var retriedChars = false
         composeRule.setContent {
             KiraStreamTheme {
@@ -384,6 +390,7 @@ class DetailAndSearchUiTest {
                         ),
                         onRetry = {},
                         onOpenRelatedAnime = { clickedRelatedAnimeId = it },
+                        onPreviewRelatedMusic = { clickedRelatedMusicId = it.bgmId },
                     )
                     DetailCharactersTab(
                         state = SectionLoadState.Error("network error"),
@@ -407,9 +414,9 @@ class DetailAndSearchUiTest {
         composeRule.onNodeWithTag("detail_relation_anime_501").performScrollTo().performClick()
         assertEquals(501L, clickedRelatedAnimeId)
 
-        // OP/ED/OST click displays M2 notice without launching playback
+        // OP/ED/OST click routes to direct preview callback (upgraded from M1 placeholder notice)
         composeRule.onNodeWithTag("detail_relation_music_502").performScrollTo().performClick()
-        composeRule.onNodeWithTag("detail_ost_m2_notice").performScrollTo().assertIsDisplayed()
+        assertEquals(502L, clickedRelatedMusicId)
 
         // Characters error retry works
         composeRule.onNodeWithText("重试").performScrollTo().performClick()

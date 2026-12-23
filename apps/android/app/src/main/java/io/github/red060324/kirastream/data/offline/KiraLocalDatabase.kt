@@ -1,17 +1,28 @@
 package io.github.red060324.kirastream.data.offline
 
-import androidx.room.Database
+import android.content.Context
 import androidx.room.Dao
+import androidx.room.Database
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import androidx.room.Query
+import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Upsert
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import io.github.red060324.kirastream.core.domain.model.DomainId
 import io.github.red060324.kirastream.core.domain.model.DownloadState
 import io.github.red060324.kirastream.core.domain.model.OfflineDownloadItem
 import io.github.red060324.kirastream.core.domain.port.OfflineDownloadStore
+import io.github.red060324.kirastream.data.music.MusicLxScriptDao
+import io.github.red060324.kirastream.data.music.MusicLxScriptEntity
+import io.github.red060324.kirastream.data.music.MusicPlaylistDao
+import io.github.red060324.kirastream.data.music.MusicPlaylistEntity
+import io.github.red060324.kirastream.data.music.MusicPlaylistTrackEntity
+import io.github.red060324.kirastream.music.domain.PlaylistKind
+import io.github.red060324.kirastream.music.domain.PlaylistPolicy
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -98,15 +109,136 @@ interface OfflineDownloadDao {
 }
 
 @Database(
-    entities = [OfflineDownloadEntity::class],
-    version = 1,
+    entities = [
+        OfflineDownloadEntity::class,
+        MusicPlaylistEntity::class,
+        MusicPlaylistTrackEntity::class,
+        MusicLxScriptEntity::class,
+    ],
+    version = 2,
     exportSchema = true,
 )
 abstract class KiraLocalDatabase : RoomDatabase() {
     abstract fun offlineDownloadDao(): OfflineDownloadDao
+    abstract fun musicPlaylistDao(): MusicPlaylistDao
+    abstract fun musicLxScriptDao(): MusicLxScriptDao
 
     companion object {
         const val DB_NAME = "kira_local.db"
+
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `music_playlists` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `coverUrl` TEXT NOT NULL,
+                        `sourceCode` TEXT,
+                        `externalPlaylistId` TEXT,
+                        `externalUrl` TEXT,
+                        `lastSyncedAtEpochMs` INTEGER,
+                        `createdAtEpochMs` INTEGER NOT NULL,
+                        `updatedAtEpochMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `music_playlist_tracks` (
+                        `playlistId` TEXT NOT NULL,
+                        `trackKey` TEXT NOT NULL,
+                        `position` INTEGER NOT NULL,
+                        `providerId` TEXT NOT NULL,
+                        `sourceCode` TEXT NOT NULL,
+                        `trackId` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `artist` TEXT NOT NULL,
+                        `album` TEXT NOT NULL,
+                        `coverUrl` TEXT NOT NULL,
+                        `durationMs` INTEGER NOT NULL,
+                        `extraJson` TEXT NOT NULL,
+                        `addedAtEpochMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`playlistId`, `trackKey`),
+                        FOREIGN KEY(`playlistId`) REFERENCES `music_playlists`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    CREATE INDEX IF NOT EXISTS `index_music_playlist_tracks_playlistId_position`
+                    ON `music_playlist_tracks` (`playlistId`, `position`)
+                    """.trimIndent(),
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `music_lx_scripts` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `version` TEXT NOT NULL,
+                        `author` TEXT NOT NULL,
+                        `homepage` TEXT NOT NULL,
+                        `rawScript` TEXT NOT NULL,
+                        `supportedSourcesJson` TEXT NOT NULL,
+                        `isActive` INTEGER NOT NULL,
+                        `updatedAtEpochMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent(),
+                )
+                seedSystemFavorites(db)
+            }
+        }
+
+        private fun seedSystemFavorites(db: SupportSQLiteDatabase) {
+            val now = System.currentTimeMillis()
+            db.execSQL(
+                """
+                INSERT OR IGNORE INTO `music_playlists`
+                (`id`, `name`, `kind`, `coverUrl`, `sourceCode`, `externalPlaylistId`, `externalUrl`, `lastSyncedAtEpochMs`, `createdAtEpochMs`, `updatedAtEpochMs`)
+                VALUES (?, ?, ?, '', NULL, NULL, NULL, NULL, ?, ?)
+                """.trimIndent(),
+                arrayOf<Any>(
+                    PlaylistPolicy.SYSTEM_FAVORITES_ID,
+                    PlaylistPolicy.SYSTEM_FAVORITES_NAME,
+                    PlaylistKind.FAVORITES.name,
+                    now,
+                    now,
+                ),
+            )
+        }
+
+        /**
+         * Shared production Room builder used by [io.github.red060324.kirastream.KiraStreamApp]
+         * and exercised directly by migration tests (strictly non-destructive).
+         */
+        fun build(
+            context: Context,
+            dbName: String = DB_NAME,
+        ): KiraLocalDatabase = Room.databaseBuilder(
+            context.applicationContext,
+            KiraLocalDatabase::class.java,
+            dbName,
+        )
+            .addMigrations(MIGRATION_1_2)
+            .addCallback(
+                object : Callback() {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        super.onCreate(db)
+                        seedSystemFavorites(db)
+                    }
+
+                    override fun onOpen(db: SupportSQLiteDatabase) {
+                        super.onOpen(db)
+                        db.execSQL("PRAGMA foreign_keys=ON")
+                        seedSystemFavorites(db)
+                    }
+                },
+            )
+            .build()
     }
 }
 

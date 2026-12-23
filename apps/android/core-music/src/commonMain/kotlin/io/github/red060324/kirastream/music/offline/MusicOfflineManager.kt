@@ -1,0 +1,560 @@
+package io.github.red060324.kirastream.music.offline
+
+import io.github.red060324.kirastream.core.PlatformLock
+import io.github.red060324.kirastream.core.currentTimeMillis
+import io.github.red060324.kirastream.core.domain.model.DomainId
+import io.github.red060324.kirastream.core.domain.model.DownloadState
+import io.github.red060324.kirastream.core.domain.model.OfflineDownloadItem
+import io.github.red060324.kirastream.core.domain.policy.DownloadStatePolicy
+import io.github.red060324.kirastream.core.domain.port.OfflineDownloadEngine
+import io.github.red060324.kirastream.core.domain.port.OfflineDownloadStore
+import io.github.red060324.kirastream.music.domain.AudioQuality
+import io.github.red060324.kirastream.music.domain.AudioTrack
+import io.github.red060324.kirastream.music.domain.AudioTrackKey
+import io.github.red060324.kirastream.music.domain.MusicDomainException
+import io.github.red060324.kirastream.music.domain.MusicDomainId
+import io.github.red060324.kirastream.music.domain.MusicError
+import io.github.red060324.kirastream.music.domain.MusicOfflinePayload
+import io.github.red060324.kirastream.music.domain.MusicPlatform
+import io.github.red060324.kirastream.music.domain.ResolvedAudioStream
+import io.github.red060324.kirastream.music.port.AudioSourceProvider
+import io.github.red060324.kirastream.music.provider.MusicHttpGuard
+import io.github.red060324.kirastream.music.provider.Sha256
+import io.ktor.client.HttpClient
+import io.ktor.client.request.header
+import io.ktor.client.request.prepareGet
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.http.HttpHeaders
+import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+class MusicOfflineManager(
+    private val store: OfflineDownloadStore,
+    private val filePort: MusicOfflineFilePort,
+    private val sourceProvider: AudioSourceProvider,
+    private val httpClient: HttpClient,
+    private val scope: CoroutineScope,
+    private val onProgressCommitIntervalMs: Long = 350L,
+    private val maxConcurrentDownloads: Int = 2,
+) : OfflineDownloadEngine {
+
+    override val domainId: DomainId = MusicDomainId
+
+    private val json = Json { ignoreUnknownKeys = true }
+    private val reconcileMutex = Mutex()
+    private val downloadSemaphore = Semaphore(maxConcurrentDownloads.coerceAtLeast(1))
+    private val jobLock = PlatformLock()
+    private val activeJobs = mutableMapOf<String, Job>()
+    private val cancelledIds = mutableSetOf<String>()
+    private val pausedIds = mutableSetOf<String>()
+    private var reconciled = false
+
+    suspend fun ensureReconciled() {
+        if (reconciled) return
+        reconcileMutex.withLock {
+            if (reconciled) return
+            reconcileOnStartupLocked()
+            reconciled = true
+        }
+    }
+
+    private suspend fun reconcileOnStartupLocked() {
+        filePort.ensureTracksDir()
+        // Strictly filter ONLY domainId == MusicDomainId; never touch anime or other domains!
+        val musicItems = store.observeAll(MusicDomainId).first()
+        val expectedPartNames = mutableSetOf<String>()
+        for (item in musicItems) {
+            val payload = decodePayload(item.localRef)
+            val partName = payload?.let { partFileNameFor(it.localFilePath) }
+            if (partName != null && item.state != DownloadState.COMPLETED) {
+                expectedPartNames += partName
+            }
+            if (item.state == DownloadState.RESOLVING || item.state == DownloadState.DOWNLOADING) {
+                val partLen = partName?.let { filePort.partLength(it) } ?: item.downloadedBytes
+                store.upsert(
+                    item.copy(
+                        state = DownloadState.PAUSED,
+                        downloadedBytes = partLen,
+                        errorReason = null,
+                        updatedAtEpochMs = currentTimeMillis(),
+                    ),
+                )
+            }
+        }
+        // Clean orphan .part files with no matching music Room row
+        for (partFile in filePort.listPartFileNames()) {
+            if (partFile !in expectedPartNames) {
+                filePort.deletePart(partFile)
+            }
+        }
+    }
+
+    suspend fun enqueueTrack(
+        track: AudioTrack,
+        quality: AudioQuality,
+    ): Boolean {
+        val item = buildDownloadItem(track, quality)
+        return enqueue(item)
+    }
+
+    override suspend fun enqueue(item: OfflineDownloadItem): Boolean {
+        ensureReconciled()
+        require(item.domainId == MusicDomainId) { "MusicOfflineManager only handles music domain" }
+        val existing = store.findById(item.id)
+        if (existing != null && DownloadStatePolicy.isActiveOrFinishedForDedup(existing.state)) {
+            return false
+        }
+        val queued = item.copy(
+            state = DownloadState.QUEUED,
+            errorReason = null,
+            updatedAtEpochMs = currentTimeMillis(),
+        )
+        jobLock.withLock {
+            cancelledIds.remove(queued.id)
+            pausedIds.remove(queued.id)
+        }
+        store.upsert(queued)
+        launchDownloadJob(queued.id)
+        return true
+    }
+
+    override suspend fun pause(id: String) {
+        ensureReconciled()
+        val job = jobLock.withLock {
+            pausedIds.add(id)
+            activeJobs.remove(id)
+        }
+        job?.cancelAndJoin()
+        val current = store.findById(id) ?: return
+        if (current.domainId != MusicDomainId) return
+        if (current.state == DownloadState.COMPLETED || current.state == DownloadState.PAUSED) return
+        if (DownloadStatePolicy.canTransition(current.state, DownloadState.PAUSED)) {
+            val payload = decodePayload(current.localRef)
+            val partLen = payload?.let { filePort.partLength(partFileNameFor(it.localFilePath)) }
+                ?: current.downloadedBytes
+            store.upsert(
+                current.copy(
+                    state = DownloadState.PAUSED,
+                    downloadedBytes = partLen,
+                    errorReason = null,
+                    updatedAtEpochMs = currentTimeMillis(),
+                ),
+            )
+        }
+    }
+
+    override suspend fun resume(id: String) {
+        ensureReconciled()
+        val current = store.findById(id) ?: return
+        if (current.domainId != MusicDomainId) return
+        if (current.state != DownloadState.PAUSED && current.state != DownloadState.FAILED) return
+        jobLock.withLock {
+            cancelledIds.remove(id)
+            pausedIds.remove(id)
+        }
+        store.upsert(
+            current.copy(
+                state = DownloadState.QUEUED,
+                errorReason = null,
+                updatedAtEpochMs = currentTimeMillis(),
+            ),
+        )
+        launchDownloadJob(id)
+    }
+
+    override suspend fun retry(id: String) {
+        resume(id)
+    }
+
+    override suspend fun remove(id: String) {
+        ensureReconciled()
+        val job = jobLock.withLock {
+            cancelledIds.add(id)
+            pausedIds.remove(id)
+            activeJobs.remove(id)
+        }
+        job?.cancelAndJoin()
+
+        val existing = store.findById(id)
+        if (existing != null && existing.domainId == MusicDomainId) {
+            decodePayload(existing.localRef)?.let { payload ->
+                val finalName = finalFileNameFor(payload.localFilePath)
+                filePort.deletePart(partFileNameFor(payload.localFilePath))
+                filePort.deleteFinal(finalName)
+            }
+            store.deleteById(id)
+        }
+    }
+
+    /**
+     * Re-downloads a corrupted or missing completed item by removing it first (cleaning DB + disk)
+     * and re-enqueueing cleanly without mutating `:core-common` [DownloadStatePolicy].
+     */
+    suspend fun redownload(id: String): Boolean {
+        ensureReconciled()
+        val existing = store.findById(id) ?: return false
+        if (existing.domainId != MusicDomainId) return false
+        val payload = decodePayload(existing.localRef) ?: return false
+        remove(id)
+        return enqueueTrack(payload.track, payload.quality)
+    }
+
+    suspend fun findCompletedLocalFile(trackKey: AudioTrackKey): Pair<OfflineDownloadItem, String>? {
+        val id = itemIdFor(trackKey)
+        val item = store.findById(id) ?: return null
+        if (item.domainId != MusicDomainId || item.state != DownloadState.COMPLETED) return null
+        val payload = decodePayload(item.localRef) ?: return null
+        val finalName = finalFileNameFor(payload.localFilePath)
+        if (!filePort.finalExists(finalName)) return null
+        return item to filePort.absoluteFinalPath(finalName)
+    }
+
+    suspend fun findItemForTrack(trackKey: AudioTrackKey): OfflineDownloadItem? =
+        store.findById(itemIdFor(trackKey))
+
+    fun isLocalFileIntact(item: OfflineDownloadItem): Boolean {
+        if (item.domainId != MusicDomainId || item.state != DownloadState.COMPLETED) return false
+        val payload = decodePayload(item.localRef) ?: return false
+        val finalName = finalFileNameFor(payload.localFilePath)
+        if (!filePort.finalExists(finalName)) return false
+        if (item.totalBytes > 0L && filePort.finalLength(finalName) != item.totalBytes) return false
+        return true
+    }
+
+    fun decodePayload(localRef: String): MusicOfflinePayload? =
+        runCatching { json.decodeFromString<MusicOfflinePayload>(localRef) }.getOrNull()
+
+    fun buildDownloadItem(track: AudioTrack, quality: AudioQuality): OfflineDownloadItem {
+        val hash = Sha256.hex(track.key.serialized)
+        val relPath = "tracks/$hash.${quality.preferredExtension}"
+        val payload = MusicOfflinePayload(
+            track = track,
+            quality = quality,
+            localFilePath = relPath,
+            mimeType = if (quality.preferredExtension == "flac") "audio/flac" else "audio/mpeg",
+        )
+        val platformName = MusicPlatform.fromCode(track.key.sourceCode)?.displayName ?: track.key.sourceCode
+        return OfflineDownloadItem(
+            id = itemIdFor(track.key),
+            domainId = MusicDomainId,
+            groupId = track.key.sourceCode,
+            groupTitle = platformName,
+            itemKey = track.key.serialized,
+            title = track.title,
+            subtitle = track.displaySubtitle,
+            coverUrl = track.coverUrl,
+            state = DownloadState.QUEUED,
+            downloadedBytes = 0L,
+            totalBytes = 0L,
+            localRef = json.encodeToString(payload),
+            errorReason = null,
+            updatedAtEpochMs = currentTimeMillis(),
+        )
+    }
+
+    private fun launchDownloadJob(id: String) {
+        val job = scope.launch {
+            try {
+                downloadSemaphore.withPermit {
+                    runDownloadPipeline(id)
+                }
+            } finally {
+                jobLock.withLock {
+                    if (activeJobs[id] === coroutineContext[Job]) {
+                        activeJobs.remove(id)
+                    }
+                }
+            }
+        }
+        jobLock.withLock {
+            activeJobs[id]?.cancel()
+            activeJobs[id] = job
+        }
+    }
+
+    private suspend fun runDownloadPipeline(id: String) {
+        if (isCancelledOrPaused(id)) return
+        val initial = store.findById(id) ?: return
+        if (initial.state == DownloadState.COMPLETED) return
+        val payload = decodePayload(initial.localRef) ?: run {
+            markFailed(initial, "离线元数据损坏")
+            return
+        }
+
+        val finalName = finalFileNameFor(payload.localFilePath)
+        val partName = partFileNameFor(payload.localFilePath)
+
+        // Transition QUEUED -> RESOLVING
+        var current = initial.copy(
+            state = DownloadState.RESOLVING,
+            errorReason = null,
+            updatedAtEpochMs = currentTimeMillis(),
+        )
+        if (!commitIfNotCancelled(current)) return
+
+        // Resolve fresh stream URL via same-source provider (no cross-source substitution)
+        var resolved: ResolvedAudioStream = try {
+            sourceProvider.resolveStream(payload.track, payload.quality)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: MusicDomainException) {
+            markFailed(current, e.error.userMessage)
+            return
+        } catch (e: Throwable) {
+            markFailed(current, MusicHttpGuard.redactSecrets(e.message).ifBlank { "解析音频地址失败" })
+            return
+        }
+
+        if (isCancelledOrPaused(id)) return
+
+        // Try downloading; if first URL returns 403/404/410, re-resolve once from the same source
+        for (attempt in 0..1) {
+            val outcome = executeStreamingDownload(
+                item = current,
+                stream = resolved,
+                partName = partName,
+                finalName = finalName,
+            )
+            when (outcome) {
+                is DownloadAttemptOutcome.Completed -> return
+                is DownloadAttemptOutcome.Cancelled -> return
+                is DownloadAttemptOutcome.ExpiredUrl -> {
+                    if (attempt == 0 && !isCancelledOrPaused(id)) {
+                        resolved = try {
+                            sourceProvider.resolveStream(payload.track, payload.quality)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: MusicDomainException) {
+                            markFailed(current, e.error.userMessage)
+                            return
+                        } catch (e: Throwable) {
+                            markFailed(current, "刷新音频地址失败")
+                            return
+                        }
+                        current = store.findById(id) ?: return
+                        continue
+                    } else {
+                        markFailed(current, "音频链接已失效 (HTTP ${outcome.statusCode})")
+                        return
+                    }
+                }
+                is DownloadAttemptOutcome.NetworkPaused -> {
+                    if (!isCancelledOrPaused(id)) {
+                        val partLen = filePort.partLength(partName)
+                        val latest = store.findById(id) ?: current
+                        commitIfNotCancelled(
+                            latest.copy(
+                                state = DownloadState.PAUSED,
+                                downloadedBytes = partLen,
+                                errorReason = outcome.reason,
+                                updatedAtEpochMs = currentTimeMillis(),
+                            ),
+                        )
+                    }
+                    return
+                }
+                is DownloadAttemptOutcome.FatalFailed -> {
+                    markFailed(current, outcome.reason)
+                    return
+                }
+            }
+        }
+    }
+
+    private suspend fun executeStreamingDownload(
+        item: OfflineDownloadItem,
+        stream: ResolvedAudioStream,
+        partName: String,
+        finalName: String,
+    ): DownloadAttemptOutcome {
+        val validUrl = try {
+            MusicHttpGuard.validateResolvedStreamUrl(stream.url)
+        } catch (e: MusicDomainException) {
+            return DownloadAttemptOutcome.FatalFailed(e.error.userMessage)
+        }
+
+        filePort.ensureTracksDir()
+        var resumeOffset = filePort.partLength(partName)
+        var knownTotal = item.totalBytes
+
+        return try {
+            httpClient.prepareGet(validUrl) {
+                for ((k, v) in stream.headers) {
+                    if (!k.equals(HttpHeaders.Range, ignoreCase = true)) {
+                        header(k, v)
+                    }
+                }
+                if (resumeOffset > 0L) {
+                    header(HttpHeaders.Range, "bytes=$resumeOffset-")
+                }
+            }.execute { response ->
+                if (isCancelledOrPaused(item.id)) return@execute DownloadAttemptOutcome.Cancelled
+
+                val status = response.status.value
+                if (status == 403 || status == 404 || status == 410) {
+                    return@execute DownloadAttemptOutcome.ExpiredUrl(status)
+                }
+                if (status != 200 && status != 206) {
+                    return@execute DownloadAttemptOutcome.FatalFailed("下载失败 (HTTP $status)")
+                }
+
+                if (status == 206) {
+                    val contentRange = response.headers[HttpHeaders.ContentRange].orEmpty()
+                    val parsed = parseContentRange(contentRange)
+                        ?: return@execute DownloadAttemptOutcome.FatalFailed("服务端 206 响应缺少有效 Content-Range")
+                    if (parsed.start != resumeOffset) {
+                        return@execute DownloadAttemptOutcome.FatalFailed("断点续传偏移不匹配")
+                    }
+                    if (parsed.total > 0L) {
+                        if (knownTotal > 0L && knownTotal != parsed.total) {
+                            return@execute DownloadAttemptOutcome.FatalFailed("断点续传文件总长发生冲突")
+                        }
+                        knownTotal = parsed.total
+                    }
+                } else {
+                    // HTTP 200 OK: truncate existing .part and rewrite from byte 0
+                    if (resumeOffset > 0L) {
+                        filePort.truncatePart(partName)
+                        resumeOffset = 0L
+                    }
+                    val contentLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull() ?: 0L
+                    if (contentLength > 0L) {
+                        knownTotal = contentLength
+                    }
+                }
+
+                var written = resumeOffset
+                var latestItem = item.copy(
+                    state = DownloadState.DOWNLOADING,
+                    downloadedBytes = written,
+                    totalBytes = knownTotal,
+                    errorReason = null,
+                    updatedAtEpochMs = currentTimeMillis(),
+                )
+                if (!commitIfNotCancelled(latestItem)) return@execute DownloadAttemptOutcome.Cancelled
+
+                val channel = response.bodyAsChannel()
+                val buf = ByteArray(16 * 1024)
+                var lastCommitMs = currentTimeMillis()
+                while (true) {
+                    if (isCancelledOrPaused(item.id)) return@execute DownloadAttemptOutcome.Cancelled
+                    val read = channel.readAvailable(buf, 0, buf.size)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    if (isCancelledOrPaused(item.id)) return@execute DownloadAttemptOutcome.Cancelled
+
+                    filePort.appendPart(partName, buf, read)
+                    written += read
+                    val now = currentTimeMillis()
+                    if (now - lastCommitMs >= onProgressCommitIntervalMs) {
+                        latestItem = latestItem.copy(
+                            downloadedBytes = written,
+                            totalBytes = knownTotal,
+                            updatedAtEpochMs = now,
+                        )
+                        if (!commitIfNotCancelled(latestItem)) return@execute DownloadAttemptOutcome.Cancelled
+                        lastCommitMs = now
+                    }
+                }
+
+                if (isCancelledOrPaused(item.id)) return@execute DownloadAttemptOutcome.Cancelled
+
+                // Premature EOF guard before atomic rename
+                val actualPartLen = filePort.partLength(partName)
+                if (actualPartLen <= 0L) {
+                    return@execute DownloadAttemptOutcome.FatalFailed("下载内容为空")
+                }
+                if (knownTotal > 0L && actualPartLen != knownTotal) {
+                    return@execute DownloadAttemptOutcome.FatalFailed("音频流提前中断，校验未通过")
+                }
+
+                val moved = filePort.atomicMovePartToFinal(partName, finalName)
+                if (!moved) {
+                    return@execute DownloadAttemptOutcome.FatalFailed("写入本地离线文件失败")
+                }
+                val finalSize = filePort.finalLength(finalName).takeIf { it > 0L } ?: actualPartLen
+                val completed = latestItem.copy(
+                    state = DownloadState.COMPLETED,
+                    downloadedBytes = finalSize,
+                    totalBytes = if (knownTotal > 0L) knownTotal else finalSize,
+                    errorReason = null,
+                    updatedAtEpochMs = currentTimeMillis(),
+                )
+                if (!commitIfNotCancelled(completed)) {
+                    filePort.deleteFinal(finalName)
+                    return@execute DownloadAttemptOutcome.Cancelled
+                }
+                DownloadAttemptOutcome.Completed
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            val safe = MusicHttpGuard.redactSecrets(e.message).ifBlank { "网络连接中断" }
+            DownloadAttemptOutcome.NetworkPaused(safe)
+        }
+    }
+
+    private suspend fun markFailed(item: OfflineDownloadItem, reason: String) {
+        if (isCancelledOrPaused(item.id)) return
+        val latest = store.findById(item.id) ?: return
+        if (latest.state == DownloadState.COMPLETED) return
+        commitIfNotCancelled(
+            latest.copy(
+                state = DownloadState.FAILED,
+                errorReason = reason,
+                updatedAtEpochMs = currentTimeMillis(),
+            ),
+        )
+    }
+
+    private suspend fun commitIfNotCancelled(item: OfflineDownloadItem): Boolean {
+        if (isCancelledOrPaused(item.id)) return false
+        store.upsert(item)
+        return true
+    }
+
+    private fun isCancelledOrPaused(id: String): Boolean =
+        jobLock.withLock { id in cancelledIds || id in pausedIds }
+
+    private fun finalFileNameFor(relativePath: String): String =
+        relativePath.substringAfterLast('/')
+
+    private fun partFileNameFor(relativePath: String): String =
+        "${finalFileNameFor(relativePath)}.part"
+
+    private data class ParsedContentRange(val start: Long, val end: Long, val total: Long)
+
+    private fun parseContentRange(header: String): ParsedContentRange? {
+        val m = CONTENT_RANGE_REGEX.matchEntire(header.trim()) ?: return null
+        val start = m.groupValues[1].toLongOrNull() ?: return null
+        val end = m.groupValues[2].toLongOrNull() ?: return null
+        val total = m.groupValues[3].toLongOrNull() ?: 0L
+        return ParsedContentRange(start, end, total)
+    }
+
+    private sealed interface DownloadAttemptOutcome {
+        data object Completed : DownloadAttemptOutcome
+        data object Cancelled : DownloadAttemptOutcome
+        data class ExpiredUrl(val statusCode: Int) : DownloadAttemptOutcome
+        data class NetworkPaused(val reason: String) : DownloadAttemptOutcome
+        data class FatalFailed(val reason: String) : DownloadAttemptOutcome
+    }
+
+    companion object {
+        private val CONTENT_RANGE_REGEX = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
+
+        fun itemIdFor(trackKey: AudioTrackKey): String =
+            "music:${Sha256.hex(trackKey.serialized)}"
+    }
+}

@@ -46,6 +46,8 @@ class AndroidDomainStorageManager(
 
     fun hasOfflineEngine(domainId: DomainId): Boolean = bindings[domainId]?.offlineEngine != null
 
+    fun hasStreamCache(domainId: DomainId): Boolean = bindings[domainId]?.streamCache != null
+
     override suspend fun inspectUsage(domainId: DomainId): DomainStorageUsage = withContext(Dispatchers.IO) {
         val offlineBytes = directoryBytes(paths.offlineDir(domainId))
         val binding = bindings[domainId]
@@ -153,11 +155,25 @@ class AndroidDomainStorageManager(
         binding: DomainStorageBinding?,
     ): ClearCacheResult {
         val root = paths.metaCoverDir(domainId)
+        val coversDir = paths.coversCacheDir(domainId)
+        val hasManagedImageLoader = binding?.imageLoader?.diskCache != null
         val before = directoryBytes(root)
         binding?.catalogTtlCache?.clear()
         runCatching { binding?.imageLoader?.diskCache?.clear() }
-        val failed = deleteChildrenSafely(root)
-        val after = directoryBytes(root)
+        val failed = deleteChildrenSafely(
+            dir = root,
+            skipDir = if (hasManagedImageLoader) coversDir else null,
+        )
+        val remainingNonCoil = directoryBytesExcluding(
+            dir = root,
+            skipDir = if (hasManagedImageLoader) coversDir else null,
+        )
+        val remainingCoil = if (hasManagedImageLoader) {
+            runCatching { binding?.imageLoader?.diskCache?.size ?: 0L }.getOrDefault(0L)
+        } else {
+            0L
+        }
+        val after = (remainingNonCoil + remainingCoil).coerceAtLeast(0L)
         val freed = (before - after).coerceAtLeast(0L)
         return if (failed > 0 || after > 0L) {
             ClearCacheResult.PartialFailure(
@@ -186,13 +202,16 @@ class AndroidDomainStorageManager(
         }
     }
 
-    private fun deleteChildrenSafely(dir: File): Int {
+    private fun deleteChildrenSafely(dir: File, skipDir: File? = null): Int {
         if (!dir.exists() || !dir.isDirectory) return 0
         var failures = 0
         val children = dir.listFiles().orEmpty()
         for (child in children) {
+            if (skipDir != null && child.absolutePath == skipDir.absolutePath) {
+                continue
+            }
             if (child.isDirectory) {
-                failures += deleteChildrenSafely(child)
+                failures += deleteChildrenSafely(child, skipDir)
                 if (child.listFiles().isNullOrEmpty() && !child.delete()) {
                     failures++
                 }
@@ -201,6 +220,17 @@ class AndroidDomainStorageManager(
             }
         }
         return failures
+    }
+
+    private fun directoryBytesExcluding(dir: File, skipDir: File?): Long {
+        if (!dir.exists()) return 0L
+        if (skipDir != null && dir.absolutePath == skipDir.absolutePath) return 0L
+        if (dir.isFile) return dir.length().coerceAtLeast(0L)
+        var total = 0L
+        for (child in dir.listFiles().orEmpty()) {
+            total += directoryBytesExcluding(child, skipDir)
+        }
+        return total
     }
 
     private fun resultFreed(res: ClearCacheResult): Long = when (res) {

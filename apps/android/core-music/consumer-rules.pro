@@ -1,0 +1,20 @@
+# Keep Kotlinx Serialization generated serializers, metadata, and domain models in :core-music
+-keepattributes *Annotation*, InnerClasses, Signature, Exceptions, RuntimeVisibleAnnotations, RuntimeVisibleParameterAnnotations
+-keep class kotlin.Metadata { *; }
+-dontnote kotlinx.serialization.AnnotationsKt
+
+-keep,includedescriptorclasses class io.github.red060324.kirastream.music.**$$serializer { *; }
+-keep class io.github.red060324.kirastream.music.** {
+    *** Companion;
+}
+-keepclasseswithmembers class io.github.red060324.kirastream.music.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep class io.github.red060324.kirastream.music.domain.MusicPlatform { *; }
+-keep class io.github.red060324.kirastream.music.domain.AudioQuality { *; }
+-keep class io.github.red060324.kirastream.music.domain.PlaylistKind { *; }
+-keep class io.github.red060324.kirastream.music.domain.PlayMode { *; }
+
+# Keep quickjs-kt JNI entrypoints & callbacks
+-keep class com.dokar.quickjs.** { *; }
+-dontwarn com.dokar.quickjs.**
