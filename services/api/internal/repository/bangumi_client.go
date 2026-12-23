@@ -3,8 +3,11 @@ package repository
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,8 +22,32 @@ const (
 	DefaultBangumiBaseURL    = "https://api.bgm.tv"
 	DefaultBangumiImageProxy = "https://proxy.redverse.top/img"
 	DefaultBangumiUserAgent  = "red060324/kirastream/1.4.0 (https://github.com/red060324/kirastream)"
-	defaultHTTPTimeout       = 10 * time.Second
+	defaultHTTPTimeout       = 3500 * time.Millisecond
+	bangumiDialTimeout       = 2000 * time.Millisecond
+	bangumiTLSHandshakeLimit = 2000 * time.Millisecond
+	bangumiHeaderTimeout     = 2800 * time.Millisecond
+	bangumiMaxAttempts       = 3
+	bangumiRetryBackoff      = 120 * time.Millisecond
 )
+
+// NewDefaultBangumiTransport builds an HTTP/1.1 short-lived transport tuned for
+// cross-border Mainland China -> Cloudflare proxy requests so a single stalled
+// HTTP/2 keep-alive connection never blocks concurrent or follow-up requests.
+func NewDefaultBangumiTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   bangumiDialTimeout,
+			KeepAlive: -1,
+		}).DialContext,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   bangumiTLSHandshakeLimit,
+		ResponseHeaderTimeout: bangumiHeaderTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
 
 // BangumiClient fetches public anime metadata from api.bgm.tv with compliant UA headers.
 type BangumiClient struct {
@@ -37,7 +64,10 @@ func NewBangumiClient(baseURL, userAgent string, httpClient *http.Client) *Bangu
 		userAgent = DefaultBangumiUserAgent
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
+		httpClient = &http.Client{
+			Timeout:   defaultHTTPTimeout,
+			Transport: NewDefaultBangumiTransport(),
+		}
 	}
 	return &BangumiClient{
 		baseURL:    strings.TrimRight(baseURL, "/"),
@@ -515,33 +545,18 @@ func (c *BangumiClient) SearchAnimes(ctx context.Context, keyword string, limit 
 	return items, nil
 }
 
+func isRetryableBangumiStatus(code int) bool {
+	switch code {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout,
+		520, 522, 524:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *BangumiClient) getJSON(ctx context.Context, path string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
-	if err != nil {
-		return fmt.Errorf("%w: build request: %v", domain.ErrUpstreamUnavailable, err)
-	}
-	req.Header.Set("User-Agent", c.userAgent)
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrUpstreamUnavailable, err)
-	}
-	defer resp.Body.Close()
-
-	switch {
-	case resp.StatusCode == http.StatusNotFound:
-		return domain.ErrNotFound
-	case resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests:
-		return fmt.Errorf("%w: upstream status %d", domain.ErrUpstreamUnavailable, resp.StatusCode)
-	case resp.StatusCode < 200 || resp.StatusCode >= 300:
-		return fmt.Errorf("%w: unexpected status %d", domain.ErrUpstreamUnavailable, resp.StatusCode)
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("%w: decode response: %v", domain.ErrUpstreamUnavailable, err)
-	}
-	return nil
+	return c.doJSON(ctx, http.MethodGet, path, nil, out)
 }
 
 func (c *BangumiClient) postJSON(ctx context.Context, path string, body any, out any) error {
@@ -549,33 +564,90 @@ func (c *BangumiClient) postJSON(ctx context.Context, path string, body any, out
 	if err != nil {
 		return fmt.Errorf("%w: encode request: %v", domain.ErrUpstreamUnavailable, err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(rawBody))
-	if err != nil {
-		return fmt.Errorf("%w: build request: %v", domain.ErrUpstreamUnavailable, err)
-	}
-	req.Header.Set("User-Agent", c.userAgent)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
+	return c.doJSON(ctx, http.MethodPost, path, rawBody, out)
+}
 
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("%w: %v", domain.ErrUpstreamUnavailable, err)
-	}
-	defer resp.Body.Close()
+func (c *BangumiClient) doJSON(ctx context.Context, method, path string, rawBody []byte, out any) error {
+	var lastErr error
+	for attempt := 1; attempt <= bangumiMaxAttempts; attempt++ {
+		var bodyReader io.Reader
+		if rawBody != nil {
+			bodyReader = bytes.NewReader(rawBody)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
+		if err != nil {
+			return fmt.Errorf("%w: build request: %v", domain.ErrUpstreamUnavailable, err)
+		}
+		req.Header.Set("User-Agent", c.userAgent)
+		req.Header.Set("Accept", "application/json")
+		if rawBody != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
 
-	switch {
-	case resp.StatusCode == http.StatusNotFound:
-		return domain.ErrNotFound
-	case resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests:
-		return fmt.Errorf("%w: upstream status %d", domain.ErrUpstreamUnavailable, resp.StatusCode)
-	case resp.StatusCode < 200 || resp.StatusCode >= 300:
-		return fmt.Errorf("%w: unexpected status %d", domain.ErrUpstreamUnavailable, resp.StatusCode)
-	}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("%w: %v", domain.ErrUpstreamUnavailable, err)
+			if ctx.Err() != nil || attempt == bangumiMaxAttempts {
+				return lastErr
+			}
+			c.closeIdleConnections()
+			if err := sleepWithContext(ctx, bangumiRetryBackoff); err != nil {
+				return lastErr
+			}
+			continue
+		}
 
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("%w: decode response: %v", domain.ErrUpstreamUnavailable, err)
+		status := resp.StatusCode
+		if status >= 200 && status < 300 {
+			decodeErr := json.NewDecoder(resp.Body).Decode(out)
+			resp.Body.Close()
+			if decodeErr != nil {
+				return fmt.Errorf("%w: decode response: %v", domain.ErrUpstreamUnavailable, decodeErr)
+			}
+			return nil
+		}
+
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+
+		if status == http.StatusNotFound {
+			return domain.ErrNotFound
+		}
+		if status >= 500 || status == http.StatusTooManyRequests {
+			lastErr = fmt.Errorf("%w: upstream status %d", domain.ErrUpstreamUnavailable, status)
+		} else {
+			return fmt.Errorf("%w: unexpected status %d", domain.ErrUpstreamUnavailable, status)
+		}
+
+		if !isRetryableBangumiStatus(status) || ctx.Err() != nil || attempt == bangumiMaxAttempts {
+			return lastErr
+		}
+		c.closeIdleConnections()
+		if err := sleepWithContext(ctx, bangumiRetryBackoff); err != nil {
+			return lastErr
+		}
 	}
-	return nil
+	return lastErr
+}
+
+func (c *BangumiClient) closeIdleConnections() {
+	if c.httpClient == nil {
+		return
+	}
+	if closer, ok := c.httpClient.Transport.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (c *BangumiClient) SearchAnimesByTag(ctx context.Context, keyword, tag string, limit int) ([]domain.AnimeSummary, error) {
