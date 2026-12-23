@@ -26,14 +26,18 @@ class TitleTarget(primary: String, original: String, aliases: List<String>) {
         val seen = HashSet<String>()
         val out = ArrayList<String>(3)
         fun addWord(s: String) {
-            val clean = collapseWs(s)
+            val clean = stripTrailingPunctuation(collapseWs(s))
             if (clean.isEmpty() || out.size >= 3) return
             val key = keepCoreChars(normalizeNfkc(clean).lowercase()).ifEmpty { clean }
             if (seen.add(key)) out.add(clean)
         }
+        val (chineseMetas, otherMetas) = preciseMetas.partition {
+            RecommendedKazumiRules.isChineseCandidate(it.raw)
+        }
         addWord(primary)
-        preciseMetas.forEach { addWord(it.raw) }
+        chineseMetas.forEach { addWord(it.raw) }
         addWord(stripBroad(primary))
+        otherMetas.forEach { addWord(it.raw) }
         words = out
     }
 
@@ -120,6 +124,12 @@ class TitleTarget(primary: String, original: String, aliases: List<String>) {
             for (ch in s) if (ch.isWhitespace()) { if (!sp) { append(' '); sp = true } } else { append(ch); sp = false }
         }.trimEnd()
 
-        fun stripBroad(s: String): String = collapseWs(EMPTY_BRACKET.replace((STRIP_ALL + NOISE).fold(collapseWs(s)) { acc, re -> re.replace(acc, " ") }, " ")).trim { it.isWhitespace() || it in ":-_/|·・~～()（）[]【】" }
+        fun stripTrailingPunctuation(s: String): String =
+            s.trimEnd('!', '！', '?', '？', '.', '。', '♪', '☆', '★', '~', '～').trim()
+
+        fun stripBroad(s: String): String = stripTrailingPunctuation(
+            collapseWs(EMPTY_BRACKET.replace((STRIP_ALL + NOISE).fold(collapseWs(s)) { acc, re -> re.replace(acc, " ") }, " "))
+                .trim { it.isWhitespace() || it in ":-_/|·・~～()（）[]【】" },
+        )
     }
 }

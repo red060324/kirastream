@@ -996,8 +996,31 @@ fun PlayerScreen(
     val hasNextEpisode = activeRoad != null && selectedEpisodeIndex + 1 < activeRoad.episodes.size
 
     var isInPipMode by remember(activity) { mutableStateOf(activity?.isInPictureInPictureMode == true) }
+    var isExitingPlayer by remember { mutableStateOf(false) }
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    val handleExitBack: () -> Unit = {
+        if (!isExitingPlayer) {
+            isExitingPlayer = true
+            runCatching {
+                exoPlayer.pause()
+                exoPlayer.clearVideoSurface()
+            }
+            playerViewRef?.let { view ->
+                view.player = null
+                view.visibility = android.view.View.GONE
+            }
+            onBack()
+        }
+    }
     PlayerWindow(activity, exoPlayer, isFullscreen, isInPipMode) { isInPipMode = it }
     BackHandler(enabled = isFullscreen && !isInPipMode) { toggleFullscreen() }
+    BackHandler(enabled = !isFullscreen && !isInPipMode) {
+        if (showPanel) {
+            showPanel = false
+        } else {
+            handleExitBack()
+        }
+    }
     val videoOnly = isFullscreen || isInPipMode
     val enterPip: () -> Unit = {
         if (activity?.enterPlayerPip(exoPlayer) == true) {
@@ -1040,7 +1063,7 @@ fun PlayerScreen(
                         }
                     },
                     navigationIcon = {
-                        IconButton(onClick = onBack) {
+                        IconButton(onClick = handleExitBack) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                         }
                     },
@@ -1106,21 +1129,25 @@ fun PlayerScreen(
                         }
                     },
             ) {
-                AndroidView(
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            player = exoPlayer
-                            useController = false
-                            setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-                        }
-                    },
-                    update = { view ->
-                        if (view.player !== exoPlayer) {
-                            view.player = exoPlayer
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
+                if (!isExitingPlayer) {
+                    AndroidView(
+                        factory = { ctx ->
+                            PlayerView(ctx).apply {
+                                player = exoPlayer
+                                useController = false
+                                setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                                playerViewRef = this
+                            }
+                        },
+                        update = { view ->
+                            playerViewRef = view
+                            if (view.player !== exoPlayer) {
+                                view.player = exoPlayer
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
                 if (!isInPipMode) {
                     DanmakuOverlay(
                         scheduled = scheduledDanmakus,

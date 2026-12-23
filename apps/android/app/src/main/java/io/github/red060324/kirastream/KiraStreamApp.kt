@@ -263,7 +263,7 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
                     ruleEngine = ruleEngine,
                 )
             },
-            gateway = RealMedia3DownloadGateway(animeDownloadManager),
+            gateway = RealMedia3DownloadGateway { animeDownloadManager },
             onStartService = { KiraAnimeDownloadService.startSafely(applicationContext) },
             scope = appScope,
         )
@@ -354,6 +354,8 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
 
         appScope.launch {
             LegacyCacheCleaner.cleanOnceIfNeeded(cacheDir = cacheDir, prefs = keyValueStore)
+            // Warm heavy disk-backed facilities off the main thread so first navigation never janks.
+            runCatching { animeImageLoader }
         }
     }
 

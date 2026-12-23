@@ -124,6 +124,14 @@ jobs:
             export KIRASTREAM_IMAGE
             docker compose -f docker-compose.ecs.yml pull api
             expected=$(docker image inspect --format '{{.Id}}' "$KIRASTREAM_IMAGE")
+            docker tag "$KIRASTREAM_IMAGE" "${ACR_VPC_REGISTRY}/${ACR_REPO}:latest" || true
+            if [ -f /opt/kirastream/.env ]; then
+              grep -v '^KIRASTREAM_IMAGE=' /opt/kirastream/.env > /opt/kirastream/.env.tmp || true
+            else
+              : > /opt/kirastream/.env.tmp
+            fi
+            printf 'KIRASTREAM_IMAGE=%s\n' "$KIRASTREAM_IMAGE" >> /opt/kirastream/.env.tmp
+            mv /opt/kirastream/.env.tmp /opt/kirastream/.env
             docker compose -f docker-compose.ecs.yml up -d --no-deps api
             for i in $(seq 1 15); do
               if curl -fsS http://127.0.0.1:8080/healthz; then

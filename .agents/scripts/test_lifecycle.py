@@ -139,11 +139,15 @@ class ReleaseTests(unittest.TestCase):
 
     def test_failed_ota_restores_original(self):
         old = "KIRASTREAM_LATEST_APP_VERSION=1.5.11\n"
+        pinned = "crpi-example/red-1/kirastream-api@sha256:" + "a" * 64
         with patch.object(Path, "read_text", return_value=old), patch.object(ota, "replace") as replace, patch.object(
-                ota.subprocess, "check_call", side_effect=[RuntimeError("failure"), None]):
+                ota, "current_api_image", return_value=pinned), patch.object(
+                ota.subprocess, "check_call", side_effect=[RuntimeError("failure"), None]) as call:
             with self.assertRaises(RuntimeError):
                 ota.apply("1.5.12", "说明")
             self.assertEqual(replace.call_args.args[1], old)
+            for c in call.call_args_list:
+                self.assertEqual(c.kwargs["env"].get("KIRASTREAM_IMAGE"), pinned)
 
     def test_ota(self):
         old = "KIRASTREAM_LATEST_APP_VERSION=1.5.11\nKEEP=yes\n"

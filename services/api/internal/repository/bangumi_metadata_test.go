@@ -361,3 +361,41 @@ func TestBangumiMetadataAndMultiProviderRouting(t *testing.T) {
 		t.Fatalf("expected calendar rank=45, got cal=%+v err=%v", cal, err)
 	}
 }
+
+func TestBangumiClient_FetchAnimeDetailFetchesSubjectAndEpisodesConcurrently(t *testing.T) {
+	// Barrier proves /v0/subjects/{id} and /v0/episodes page 0 are in-flight simultaneously.
+	arrived := make(chan string, 2)
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0/subjects/2001":
+			arrived <- "subject"
+			<-release
+			_, _ = w.Write([]byte(`{"id":2001,"name":"Parallel","name_cn":"并行详情番","date":"2026-01-01","rating":{"score":8.8,"total":500,"rank":15}}`))
+		case "/v0/episodes":
+			arrived <- "episodes"
+			<-release
+			_, _ = w.Write([]byte(`{"total":2,"data":[{"id":1,"type":0,"sort":1,"ep":1,"name":"EP1","name_cn":"第1话"},{"id":2,"type":0,"sort":2,"ep":2,"name":"EP2","name_cn":"第2话"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	go func() {
+		<-arrived
+		<-arrived
+		close(release)
+	}()
+
+	bgm := repository.NewBangumiClient(ts.URL, "", ts.Client())
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	detail, err := bgm.FetchAnimeDetail(ctx, 2001)
+	if err != nil {
+		t.Fatalf("concurrent FetchAnimeDetail failed: %v", err)
+	}
+	if detail.Anime.Rank != 15 || len(detail.Episodes) != 2 {
+		t.Fatalf("unexpected detail: rank=%d episodes=%d", detail.Anime.Rank, len(detail.Episodes))
+	}
+}

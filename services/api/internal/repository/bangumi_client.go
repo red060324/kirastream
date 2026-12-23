@@ -358,22 +358,33 @@ func toV0AnimeSummary(s bgmV0SearchSubject) domain.AnimeSummary {
 }
 
 func (c *BangumiClient) FetchAnimeDetail(ctx context.Context, bgmID int64) (*domain.AnimeDetail, error) {
+	// Fetch subject detail and the first page of episodes concurrently to halve upstream latency
+	// (most anime have <= 100 episodes and finish in a single round-trip).
+	pageCtx, cancelPage := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelPage()
+
+	type firstEpResult struct {
+		page bgmEpisodesResponse
+		err  error
+	}
+	epCh := make(chan firstEpResult, 1)
+	go func() {
+		var p bgmEpisodesResponse
+		err := c.getJSON(pageCtx, fmt.Sprintf("/v0/episodes?subject_id=%d&limit=100&offset=0", bgmID), &p)
+		epCh <- firstEpResult{page: p, err: err}
+	}()
+
 	var subj bgmSubjectDetail
 	if err := c.getJSON(ctx, fmt.Sprintf("/v0/subjects/%d", bgmID), &subj); err != nil {
+		cancelPage()
 		return nil, err
 	}
 
 	// A partial episode catalog is usable when the upstream stops paging.
 	episodes := make([]domain.EpisodeItem, 0)
 	seen := make(map[int64]bool)
-	pageCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	for offset := 0; offset < 10000; {
-		var page bgmEpisodesResponse
-		if err := c.getJSON(pageCtx, fmt.Sprintf("/v0/episodes?subject_id=%d&limit=100&offset=%d", bgmID, offset), &page); err != nil {
-			break
-		}
-		before := len(episodes)
+	appendPage := func(page bgmEpisodesResponse) int {
+		added := 0
 		for _, ep := range page.Data {
 			if ep.ID <= 0 || seen[ep.ID] {
 				continue
@@ -387,10 +398,27 @@ func (c *BangumiClient) FetchAnimeDetail(ctx context.Context, bgmID int64) (*dom
 				BgmEpID: ep.ID, EpNumber: number, SortNumber: ep.Sort, EpisodeType: ep.Type,
 				Title: ep.Name, TitleCn: ep.NameCn, AirDate: ep.AirDate, Duration: ep.Duration,
 			})
+			added++
 		}
-		offset += len(page.Data)
-		if len(episodes) == before || offset >= page.Total && (page.Total > 0 || len(page.Data) < 100) {
-			break
+		return added
+	}
+
+	firstRes := <-epCh
+	if firstRes.err == nil {
+		appendPage(firstRes.page)
+		offset := len(firstRes.page.Data)
+		if offset > 0 && (firstRes.page.Total == 0 && len(firstRes.page.Data) >= 100 || offset < firstRes.page.Total) {
+			for offset < 10000 {
+				var page bgmEpisodesResponse
+				if err := c.getJSON(pageCtx, fmt.Sprintf("/v0/episodes?subject_id=%d&limit=100&offset=%d", bgmID, offset), &page); err != nil {
+					break
+				}
+				added := appendPage(page)
+				offset += len(page.Data)
+				if added == 0 || (page.Total > 0 && offset >= page.Total) || (page.Total == 0 && len(page.Data) < 100) {
+					break
+				}
+			}
 		}
 	}
 

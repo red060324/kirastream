@@ -299,8 +299,10 @@ fun DetailScreen(
             }
         }
         if (detailData == null || defaultKeyword.isEmpty()) return@LaunchedEffect
+        // Let the screen entry transition settle before kicking off concurrent rule searches.
+        kotlinx.coroutines.delay(180L)
         installedRules.filter { it.name !in ruleStates.keys }.forEach { rule ->
-            scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            scope.launch(kotlinx.coroutines.Dispatchers.Default) {
                 searchSingleRule(rule, defaultKeyword, allowFallbackAlias = true)
             }
         }

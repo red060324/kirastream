@@ -480,6 +480,8 @@ fun KiraNavGraph(
                         arguments = listOf(
                             navArgument("sessionId") { type = NavType.StringType },
                         ),
+                        exitTransition = { androidx.compose.animation.ExitTransition.None },
+                        popExitTransition = { androidx.compose.animation.ExitTransition.None },
                     ) { entry ->
                         val sessionId = entry.arguments?.getString("sessionId").orEmpty()
                         val payload = remember(sessionId) { PlaybackSessionStore.get(sessionId) ?: PlaybackLaunchPayload() }

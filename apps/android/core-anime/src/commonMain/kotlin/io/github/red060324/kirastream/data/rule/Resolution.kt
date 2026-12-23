@@ -48,8 +48,10 @@ suspend fun searchAliases(
 ): SearchResult? {
     val start = clock()
     val collected = previous.toMutableList()
+    val candidates = keywords.distinct().take(3)
+    val primaryKeyword = candidates.firstOrNull().orEmpty()
     var result: SearchResult? = null
-    for (word in keywords.distinct().take(3)) {
+    for (word in candidates) {
         if (!isCurrent()) return null
         val response = search(word)
         if (!isCurrent()) return null
@@ -62,5 +64,14 @@ suspend fun searchAliases(
         result = next
         if (failure != null || next.matched) break
     }
-    return result?.copy(elapsedMs = if (result.hits.isEmpty() || result.failure != null) null else clock() - start)
+    val finalResult = result ?: return null
+    val displayKeyword = if (finalResult.hits.isEmpty() && finalResult.failure == null && primaryKeyword.isNotBlank()) {
+        primaryKeyword
+    } else {
+        finalResult.keyword
+    }
+    return finalResult.copy(
+        keyword = displayKeyword,
+        elapsedMs = if (finalResult.hits.isEmpty() || finalResult.failure != null) null else clock() - start,
+    )
 }

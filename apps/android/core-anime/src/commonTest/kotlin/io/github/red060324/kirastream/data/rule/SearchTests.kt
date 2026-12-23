@@ -142,4 +142,34 @@ class SearchAliasesTest {
         assertFalse(recovery.matched)
         assertEquals(1, recovery.hits.size)
     }
+
+    @Test
+    fun chineseAliasesAndTrailingPunctuationPrioritizedOverRomaji() = runTest {
+        val kaguya = TitleTarget(
+            primary = "超辉夜姬！",
+            original = "超かぐや姫！",
+            aliases = listOf(
+                "超辉夜姬！",
+                "超かぐや姫！",
+                "Chou Kaguya-hime!",
+                "Cosmic Princess Kaguya!",
+                "超时空辉夜姬！",
+                "超時空輝耀姬！",
+            ),
+        )
+        assertEquals(listOf("超辉夜姬", "超时空辉夜姬", "超時空輝耀姬"), kaguya.words)
+
+        // Middle punctuation (Re:, Fate/) must stay intact while only trailing punctuation is stripped
+        val reZero = TitleTarget("Re:从零开始的异世界生活！", "Re:ゼロから始める異世界生活", emptyList())
+        assertEquals("Re:从零开始的异世界生活", reZero.words.first())
+
+        // When all fallback keywords return empty, UI displays the primary Chinese keyword rather than last fallback
+        val calls = mutableListOf<String>()
+        val noResult = searchAliases(listOf("超辉夜姬", "超かぐや姫", "Chou Kaguya-hime"), { true }, target = kaguya) { kw ->
+            calls += kw
+            Result.success(emptyList())
+        }!!
+        assertEquals(listOf("超辉夜姬", "超かぐや姫", "Chou Kaguya-hime"), calls)
+        assertEquals("超辉夜姬", noResult.keyword)
+    }
 }

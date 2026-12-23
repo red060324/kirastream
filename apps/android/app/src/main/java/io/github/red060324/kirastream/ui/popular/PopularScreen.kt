@@ -104,7 +104,8 @@ fun PopularScreen(
     ) { mutableMapOf<PopularFeedKey, LazyGridState>() }
     val activeGridState = gridStates.getOrPut(state.activeFeedKey) { LazyGridState() }
     val scope = rememberCoroutineScope()
-    PreloadPosters(activeGridState, state.items.map { it.coverUrl })
+    val coverUrls = remember(state.items) { state.items.map { it.coverUrl } }
+    PreloadPosters(activeGridState, coverUrls)
     val showScrollToTop by remember(activeGridState) {
         derivedStateOf { activeGridState.firstVisibleItemIndex >= 6 }
     }
