@@ -20,6 +20,24 @@ type AnimeSummary struct {
 	AirDate     string  `json:"airDate"`
 	Rating      float64 `json:"rating"`
 	RatingCount int     `json:"ratingCount"`
+	Rank        int     `json:"rank,omitempty"`
+}
+
+type RelatedSubject struct {
+	BgmID    int64  `json:"bgmId"`
+	Kind     string `json:"kind"` // "anime" | "music"
+	Relation string `json:"relation"`
+	Title    string `json:"title"`
+	TitleCn  string `json:"titleCn"`
+	CoverURL string `json:"coverUrl"`
+}
+
+type AnimeCharacter struct {
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	Relation  string `json:"relation"`
+	AvatarURL string `json:"avatarUrl"`
+	CvName    string `json:"cvName"`
 }
 
 type CalendarDay struct {

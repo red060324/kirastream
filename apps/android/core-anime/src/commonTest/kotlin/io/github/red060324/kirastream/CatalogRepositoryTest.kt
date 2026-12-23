@@ -2,14 +2,18 @@ package io.github.red060324.kirastream
 
 import io.github.red060324.kirastream.core.RemoteHttpException
 import io.github.red060324.kirastream.data.remote.AiApi
+import io.github.red060324.kirastream.data.remote.AnimeCharacterDto
 import io.github.red060324.kirastream.data.remote.AnimeDetailResponseDto
 import io.github.red060324.kirastream.data.remote.AnimeSummaryDto
 import io.github.red060324.kirastream.data.remote.CalendarDayDto
 import io.github.red060324.kirastream.data.remote.CalendarResponseDto
 import io.github.red060324.kirastream.data.remote.CatalogApi
+import io.github.red060324.kirastream.data.remote.CharactersResponseDto
 import io.github.red060324.kirastream.data.remote.DanmakuApi
 import io.github.red060324.kirastream.data.remote.LoadTimings
 import io.github.red060324.kirastream.data.remote.PopularResponseDto
+import io.github.red060324.kirastream.data.remote.RelatedSubjectDto
+import io.github.red060324.kirastream.data.remote.RelationsResponseDto
 import io.github.red060324.kirastream.data.remote.SearchResponseDto
 import io.github.red060324.kirastream.data.remote.SyncApi
 import io.github.red060324.kirastream.data.repository.AiRepositoryImpl
@@ -19,6 +23,7 @@ import io.github.red060324.kirastream.data.repository.SyncRepositoryImpl
 import io.github.red060324.kirastream.domain.model.CatalogError
 import io.github.red060324.kirastream.domain.model.CatalogResult
 import io.github.red060324.kirastream.domain.model.DanmakuMode
+import io.github.red060324.kirastream.domain.model.RelatedSubjectKind
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.MockRequestHandleScope
@@ -79,10 +84,23 @@ private class FakeCatalogApi(
         )
     }
 
-    override suspend fun searchAnimes(query: String, limit: Int): SearchResponseDto {
+    override suspend fun getAnimeRelations(bgmId: Long): RelationsResponseDto =
+        RelationsResponseDto(
+            bgmId = bgmId,
+            items = listOf(RelatedSubjectDto(bgmId = 200L, kind = "music", relation = "原声集", title = "OST")),
+        )
+
+    override suspend fun getAnimeCharacters(bgmId: Long): CharactersResponseDto =
+        CharactersResponseDto(
+            bgmId = bgmId,
+            items = listOf(AnimeCharacterDto(id = 1L, name = "芙莉莲", relation = "主角", cvName = "种崎敦美")),
+        )
+
+    override suspend fun searchAnimes(query: String, limit: Int, tag: String): SearchResponseDto {
         return SearchResponseDto(
             query = query,
-            items = listOf(AnimeSummaryDto(bgmId = 100L, title = query, titleCn = query)),
+            tag = tag,
+            items = listOf(AnimeSummaryDto(bgmId = 100L, title = query, titleCn = query.ifBlank { tag }, rank = 12)),
             total = 1,
         )
     }
@@ -166,9 +184,13 @@ class CatalogRepositoryTest {
                     req.url.encodedPath.endsWith("/api/v1/catalog/popular") ->
                         respond("""{"sort":"heat","tag":"日常","items":[{"bgmId":2,"title":"B","titleCn":"乙"}],"limit":24,"offset":0,"hasMore":false}""", HttpStatusCode.OK, jsonHeaders)
                     req.url.encodedPath.endsWith("/api/v1/catalog/animes/42") ->
-                        respond("""{"anime":{"bgmId":42,"title":"D","titleCn":"丁"},"summary":"s"}""", HttpStatusCode.OK, jsonHeaders)
+                        respond("""{"anime":{"bgmId":42,"title":"D","titleCn":"丁","rank":15},"summary":"s"}""", HttpStatusCode.OK, jsonHeaders)
+                    req.url.encodedPath.endsWith("/api/v1/catalog/animes/42/relations") ->
+                        respond("""{"bgmId":42,"items":[{"bgmId":99,"kind":"anime","relation":"续集","title":"S2","titleCn":"第二季"},{"bgmId":100,"kind":"music","relation":"原声集","title":"OST","titleCn":"原声带"},{"bgmId":101,"kind":"other","relation":"杂项","title":"Skip"}]}""", HttpStatusCode.OK, jsonHeaders)
+                    req.url.encodedPath.endsWith("/api/v1/catalog/animes/42/characters") ->
+                        respond("""{"bgmId":42,"items":[{"id":7,"name":"芙莉莲","relation":"主角","avatarUrl":"https://lain.bgm.tv/pic/c.jpg","cvName":"种崎敦美"}]}""", HttpStatusCode.OK, jsonHeaders)
                     req.url.encodedPath.endsWith("/api/v1/catalog/search") ->
-                        respond("""{"query":"frieren","items":[{"bgmId":42,"title":"Frieren","titleCn":"芙莉莲"}],"total":1}""", HttpStatusCode.OK, jsonHeaders)
+                        respond("""{"query":"frieren","tag":"科幻","items":[{"bgmId":42,"title":"Frieren","titleCn":"芙莉莲","rank":3}],"total":1}""", HttpStatusCode.OK, jsonHeaders)
                     else -> respond("{}", HttpStatusCode.NotFound, jsonHeaders)
                 }
             }
@@ -187,7 +209,19 @@ class CatalogRepositoryTest {
         assertTrue(seenUrls.last().contains("year=2026") && seenUrls.last().contains("season=4"))
 
         assertTrue(repo.getPopular("heat", "日常", 24, 0) is CatalogResult.Success)
-        assertTrue(repo.getAnimeDetail(42L) is CatalogResult.Success)
+        val det = repo.getAnimeDetail(42L)
+        assertTrue(det is CatalogResult.Success && det.data.anime.rank == 15)
+        val rels = repo.getAnimeRelations(42L)
+        assertTrue(rels is CatalogResult.Success)
+        assertEquals(2, (rels as CatalogResult.Success).data.size)
+        assertEquals(RelatedSubjectKind.ANIME, rels.data[0].kind)
+        assertEquals(RelatedSubjectKind.MUSIC, rels.data[1].kind)
+        val chars = repo.getAnimeCharacters(42L)
+        assertTrue(chars is CatalogResult.Success && chars.data.first().cvName == "种崎敦美")
+        val tagRes = repo.searchAnimes(query = "", limit = 20, tag = "科幻")
+        assertTrue(tagRes is CatalogResult.Success && tagRes.data.first().rank == 3)
+        assertTrue(seenUrls.last().contains("tag="))
+        assertFalse(seenUrls.last().contains("q="))
         assertTrue(repo.searchAnimes("frieren", 20) is CatalogResult.Success)
 
         mode = "400"

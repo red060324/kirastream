@@ -85,6 +85,7 @@ fun PopularScreen(
     onOpenKeywordSearch: () -> Unit,
     onOpenAiSearch: () -> Unit,
     onAnimeClick: (Long) -> Unit,
+    showTopSearchRow: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -171,6 +172,7 @@ fun PopularScreen(
     }
 
     Column(modifier = modifier.fillMaxSize()) {
+        if (showTopSearchRow) {
         // Top search capsule + prominent AI semantic discovery shortcut
         Row(
             modifier = Modifier
@@ -227,6 +229,7 @@ fun PopularScreen(
                     fontWeight = FontWeight.SemiBold,
                 )
             }
+        }
         }
 
         // Clean 2-tier filter bar: 3 primary sort modes (近期热播 / 高分榜 / 热度总榜) + pinned right Genre filter

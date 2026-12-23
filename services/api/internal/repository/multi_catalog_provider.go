@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -73,9 +74,46 @@ func (m *MultiCatalogProvider) FetchCalendar(ctx context.Context) ([]domain.Cale
 	return nil, lastErr
 }
 
+type detailPrimaryProvider interface {
+	IsDetailPrimaryProvider() bool
+}
+
+type relationsProvider interface {
+	FetchRelations(ctx context.Context, bgmID int64) ([]domain.RelatedSubject, error)
+}
+
+type charactersProvider interface {
+	FetchCharacters(ctx context.Context, bgmID int64) ([]domain.AnimeCharacter, error)
+}
+
+type tagSearchProvider interface {
+	SearchAnimesByTag(ctx context.Context, keyword, tag string, limit int) ([]domain.AnimeSummary, error)
+}
+
 func (m *MultiCatalogProvider) FetchAnimeDetail(ctx context.Context, bgmID int64) (*domain.AnimeDetail, error) {
 	var lastErr error
+	// Prioritize providers that deliver full localized Bangumi detail/episodes/rank.
+	// Only fall back to secondary providers on non-ErrNotFound upstream errors.
 	for _, p := range m.providers {
+		dp, ok := p.(detailPrimaryProvider)
+		if !ok || !dp.IsDetailPrimaryProvider() {
+			continue
+		}
+		detail, err := p.FetchAnimeDetail(ctx, bgmID)
+		if err == nil && detail != nil {
+			return detail, nil
+		}
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil, err
+		}
+		if err != nil {
+			lastErr = err
+		}
+	}
+	for _, p := range m.providers {
+		if dp, ok := p.(detailPrimaryProvider); ok && dp.IsDetailPrimaryProvider() {
+			continue
+		}
 		detail, err := p.FetchAnimeDetail(ctx, bgmID)
 		if err == nil && detail != nil {
 			return detail, nil
@@ -86,6 +124,69 @@ func (m *MultiCatalogProvider) FetchAnimeDetail(ctx context.Context, bgmID int64
 	}
 	if lastErr == nil {
 		lastErr = domain.ErrNotFound
+	}
+	return nil, lastErr
+}
+
+func (m *MultiCatalogProvider) SearchAnimesByTag(ctx context.Context, keyword, tag string, limit int) ([]domain.AnimeSummary, error) {
+	var lastErr error
+	for _, p := range m.providers {
+		tp, ok := p.(tagSearchProvider)
+		if !ok {
+			continue
+		}
+		items, err := tp.SearchAnimesByTag(ctx, keyword, tag, limit)
+		if err == nil {
+			return items, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return []domain.AnimeSummary{}, nil
+}
+
+func (m *MultiCatalogProvider) FetchRelations(ctx context.Context, bgmID int64) ([]domain.RelatedSubject, error) {
+	var lastErr error
+	for _, p := range m.providers {
+		rp, ok := p.(relationsProvider)
+		if !ok {
+			continue
+		}
+		items, err := rp.FetchRelations(ctx, bgmID)
+		if err == nil {
+			return items, nil
+		}
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = domain.ErrUpstreamUnavailable
+	}
+	return nil, lastErr
+}
+
+func (m *MultiCatalogProvider) FetchCharacters(ctx context.Context, bgmID int64) ([]domain.AnimeCharacter, error) {
+	var lastErr error
+	for _, p := range m.providers {
+		cp, ok := p.(charactersProvider)
+		if !ok {
+			continue
+		}
+		items, err := cp.FetchCharacters(ctx, bgmID)
+		if err == nil {
+			return items, nil
+		}
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = domain.ErrUpstreamUnavailable
 	}
 	return nil, lastErr
 }

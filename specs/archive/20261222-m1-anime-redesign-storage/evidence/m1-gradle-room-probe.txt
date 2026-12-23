@@ -1,0 +1,46 @@
+# M1 Isolated Multi-Module Gradle Probe Result
+
+## Environment
+- Isolated scratch project (outside repository worktree)
+- OS: macOS Apple Silicon (no full Xcode)
+- JDK: OpenJDK 17.0.21.1
+- Gradle: 9.9.4
+- Android SDK: `$HOME/Library/Android/sdk` (`compileSdk = 35`, `minSdk = 26`, `targetSdk = 35`)
+
+## Versions Tested
+- AGP: `8.7.3`
+- Kotlin / KMP: `2.1.0`
+- KSP: `2.1.0-1.0.29`
+- AndroidX Room: `2.7.0` (`room-runtime`, `room-ktx`, `room-compiler` via `ksp`)
+- Ktor: `3.1.0` (`ktor-client-core`, `ktor-client-okhttp`, `ktor-client-darwin`)
+- Okio: `3.10.2`
+- Kotlinx Serialization: `1.7.3`, Coroutines: `1.10.1`
+- Media3: `1.5.1` (`media3-exoplayer`, `media3-exoplayer-hls`, `media3-datasource-okhttp`, `media3-database`)
+- Coil 3: `3.0.4` (`coil-compose`, `coil-network-okhttp`)
+
+## Module Topology Probed
+- `:core-common` (4 targets: `androidTarget`, `jvm("desktop")`, `iosArm64`, `iosSimulatorArm64`; `jvmCommonMain` + `iosMain`)
+- `:core-anime` (4 targets, `api(project(":core-common"))`)
+- `:app` (Android application depending on `:core-common` + `:core-anime`, `@Database`/`@Entity`/`@Dao` Room 2.7.0 via KSP, `SimpleCache` + `NoOpCacheEvictor` + `DownloadRequest`, domain-scoped Coil `DiskCache`, Release `isMinifyEnabled = true` R8)
+
+## Command Executed
+`ANDROID_HOME="$HOME/Library/Android/sdk" gradle :core-common:desktopTest :core-common:testDebugUnitTest :core-common:compileKotlinIosArm64 :core-common:compileKotlinIosSimulatorArm64 :core-anime:compileKotlinIosArm64 :core-anime:compileKotlinIosSimulatorArm64 :app:assembleDebug :app:assembleRelease --no-daemon`
+
+## Observed Result
+- Exit code: `0`
+- Summary: `BUILD SUCCESSFUL in 1m 26s` (203 actionable tasks executed)
+- Verified tasks:
+  - `:core-common:desktopTest` PASS
+  - `:core-common:testDebugUnitTest` PASS
+  - `:core-common:compileKotlinIosArm64` PASS
+  - `:core-common:compileKotlinIosSimulatorArm64` PASS
+  - `:core-anime:compileKotlinIosArm64` PASS
+  - `:core-anime:compileKotlinIosSimulatorArm64` PASS
+  - `:app:kspDebugKotlin` PASS
+  - `:app:assembleDebug` PASS
+  - `:app:kspReleaseKotlin` PASS
+  - `:app:minifyReleaseWithR8` PASS
+  - `:app:assembleRelease` PASS
+
+## Limitations
+- Local probe used Gradle 9.9.4 on macOS; CI original environment (Ubuntu `ubuntu-latest`, Gradle 8.10.2, `-Xmx2048m`) and real Android runtime Room SQLite/DownloadService execution remain to be verified in CI/device runs.

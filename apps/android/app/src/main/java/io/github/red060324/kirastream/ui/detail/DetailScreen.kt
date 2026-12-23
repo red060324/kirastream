@@ -52,6 +52,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -59,14 +60,21 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.Dp
+import io.github.red060324.kirastream.core.domain.model.OfflineDownloadItem
+import io.github.red060324.kirastream.data.offline.AnimeEpisodeDownloadRequest
+import io.github.red060324.kirastream.data.offline.AnimeOfflineManager
+import io.github.red060324.kirastream.domain.model.resolveEpisode
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -134,14 +142,17 @@ fun DetailScreen(
     ruleStore: KazumiRuleStore,
     ruleEngine: KazumiRuleEngine,
     libraryStore: LocalLibraryStore,
+    offlineManager: AnimeOfflineManager? = null,
+    bottomOverlayPadding: Dp = 0.dp,
     onBack: () -> Unit,
     onLaunchPlayback: (PlaybackLaunchPayload) -> Unit,
     onNavigateToRuleManager: () -> Unit,
     onFindSimilarWithAi: (String) -> Unit,
+    onSearchByTag: (String) -> Unit = { tag -> onFindSimilarWithAi("带有「$tag」元素的高分番剧推荐") },
+    onOpenRelatedAnime: (Long) -> Unit = {},
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val installedRules by ruleStore.rulesFlow.collectAsStateWithLifecycle()
-    val diagnostics by ruleEngine.diagnosticsFlow.collectAsStateWithLifecycle()
     val favorites by libraryStore.favoritesFlow.collectAsStateWithLifecycle()
     val watchHistory by libraryStore.historyFlow.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -163,9 +174,17 @@ fun DetailScreen(
         }
     }
     val detailData = state.detail
-    val currentBgmId = detailData?.anime?.bgmId ?: 0L
+    val currentBgmId = detailData?.anime?.bgmId ?: state.bgmId
     val currentFavoriteStatus = favorites.firstOrNull { it.bgmId == currentBgmId }?.status
     val savedWatchRecord = watchHistory.firstOrNull { it.bgmId == currentBgmId }
+    val offlineItemsFlow = remember(offlineManager, currentBgmId) {
+        if (offlineManager != null && currentBgmId > 0L) {
+            offlineManager.observeAnimeDownloads(currentBgmId)
+        } else {
+            kotlinx.coroutines.flow.flowOf(emptyList())
+        }
+    }
+    val offlineItems by offlineItemsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
     // Per-rule precheck map (silent background concurrent search across all installed rules!)
     val ruleStates = remember(currentBgmId) { mutableStateMapOf<String, RulePrecheckState>() }
@@ -176,10 +195,11 @@ fun DetailScreen(
     }
     val expandedRules = remember(currentBgmId) { mutableStateMapOf<String, Boolean>() }
 
-
+    var activeTab by remember(currentBgmId) { mutableStateOf(DetailTab.OVERVIEW) }
+    var selectedSource by remember(currentBgmId) { mutableStateOf<SelectedSourceEpisodes?>(null) }
     var showSourceSheet by remember { mutableStateOf(false) }
+    var sourceSheetSelectForTab by remember { mutableStateOf(true) }
     var showFavoritePicker by remember { mutableStateOf(false) }
-    var summaryExpanded by remember { mutableStateOf(false) }
     var loadingPlaylistMsg by remember { mutableStateOf<String?>(null) }
     var inlineSheetNotice by remember { mutableStateOf<String?>(null) }
 
@@ -195,8 +215,6 @@ fun DetailScreen(
     var editKeywordInput by remember { mutableStateOf("") }
     var aliasPickerTargetRule by remember { mutableStateOf<KazumiRule?>(null) }
     var inAppVerifyRule by remember(currentBgmId) { mutableStateOf<Pair<KazumiRule, String>?>(null) }
-    var diagnosticsFilterRule by remember { mutableStateOf<String?>(null) }
-    var showDiagnosticsDialog by remember { mutableStateOf(false) }
 
     val candidateKeywords = remember(detailData?.anime?.bgmId, detailData?.aliases) {
         if (detailData == null) {
@@ -284,6 +302,68 @@ fun DetailScreen(
         installedRules.filter { it.name !in ruleStates.keys }.forEach { rule ->
             scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
                 searchSingleRule(rule, defaultKeyword, allowFallbackAlias = true)
+            }
+        }
+    }
+
+    fun loadSourceEpisodesIntoTab(rule: KazumiRule, detailUrl: String) {
+        showSourceSheet = false
+        activeTab = DetailTab.EPISODES
+        selectedSource = SelectedSourceEpisodes(rule = rule, detailUrl = detailUrl, isLoading = true)
+        scope.launch {
+            val operation = ruleEngine.diagnostics.begin()
+            ruleEngine.fetchChapterRoads(rule, detailUrl, operation)
+                .onSuccess { roads ->
+                    selectedSource = SelectedSourceEpisodes(
+                        rule = rule,
+                        detailUrl = detailUrl,
+                        roads = roads,
+                        isLoading = false,
+                        errorMessage = null,
+                    )
+                }
+                .onFailure {
+                    selectedSource = SelectedSourceEpisodes(
+                        rule = rule,
+                        detailUrl = detailUrl,
+                        roads = emptyList(),
+                        isLoading = false,
+                        errorMessage = "未能获取「${rule.name}」选集，请重试或换源",
+                    )
+                }
+        }
+    }
+
+    fun launchOfflineDownload(item: OfflineDownloadItem, resumePosMs: Long = 0L) {
+        val detail = detailData ?: return
+        val decoded = AnimeOfflineManager.decodePayload(item.localRef)
+        onLaunchPlayback(
+            PlaybackLaunchPayload(
+                bgmId = decoded?.bgmId ?: detail.anime.bgmId,
+                episodeId = decoded?.episodeId?.toLongOrNull() ?: 1L,
+                title = detail.anime.displayTitle,
+                coverUrl = detail.anime.coverUrl,
+                detailUrl = decoded?.detailUrl.orEmpty(),
+                streamUrl = decoded?.requestUri.orEmpty(),
+                isHls = decoded?.isHls == true,
+                initialEpisodeIndex = decoded?.episodeIndex ?: 0,
+                initialPositionMs = resumePosMs,
+                isOfflinePlayback = true,
+                offlineDownloadId = item.id,
+                offlineCacheKey = decoded?.customCacheKey ?: item.id,
+                offlineEpisodeId = decoded?.episodeId ?: item.itemKey,
+                offlineEpisodeIndex = decoded?.episodeIndex,
+                offlineEpisodeTitle = decoded?.episodeTitle ?: item.title,
+            ),
+        )
+    }
+
+    // If user switches to Episodes tab and has a saved watch source, lazily load THAT single saved source.
+    LaunchedEffect(activeTab, currentBgmId, savedWatchRecord?.ruleName, savedWatchRecord?.detailUrl, installedRules) {
+        if (activeTab == DetailTab.EPISODES && selectedSource == null && savedWatchRecord != null) {
+            val rememberedRule = installedRules.firstOrNull { it.name == savedWatchRecord.ruleName }
+            if (rememberedRule != null && savedWatchRecord.detailUrl.isNotBlank()) {
+                loadSourceEpisodesIntoTab(rememberedRule, savedWatchRecord.detailUrl)
             }
         }
     }
@@ -512,79 +592,6 @@ fun DetailScreen(
                 }
             },
             confirmButton = {},
-        )
-    }
-
-    // Dialog: Rule Request Diagnostics (supports filtering by ruleName!)
-    if (showDiagnosticsDialog) {
-        val shownLogs = if (diagnosticsFilterRule != null) {
-            diagnostics.filter { it.source == diagnosticsFilterRule }
-        } else {
-            diagnostics
-        }
-        AlertDialog(
-            onDismissRequest = {
-                showDiagnosticsDialog = false
-                diagnosticsFilterRule = null
-            },
-            title = {
-                val suffix = diagnosticsFilterRule?.let { " · $it" }.orEmpty()
-                Text("规则诊断日志$suffix (${shownLogs.size})")
-            },
-            text = {
-                if (shownLogs.isEmpty()) {
-                    Text("暂无请求诊断记录。", style = MaterialTheme.typography.bodySmall)
-                } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 380.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(shownLogs) { log ->
-                            Surface(
-                                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(modifier = Modifier.padding(10.dp)) {
-                                    Text(
-                                        text = log.heading,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                    Text(
-                                        text = log.summary,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = if (!log.failed) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else {
-                                            MaterialTheme.colorScheme.error
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val text = shownLogs.joinToString("\n\n") { it.export() }
-                        cm?.setPrimaryClip(ClipData.newPlainText("KiraStream 规则诊断", text))
-                    },
-                ) { Text("复制日志") }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        showDiagnosticsDialog = false
-                        diagnosticsFilterRule = null
-                    },
-                ) { Text("关闭") }
-            },
         )
     }
 
@@ -817,13 +824,17 @@ fun DetailScreen(
                                         Row(
                                             Modifier.fillMaxWidth().clickable {
                                                 if (ruleStates[rule.name] === st && rule in ruleStore.getRules()) {
-                                                    launchWithRuleAndDetailUrl(rule, hit.detailUrl)
+                                                    if (sourceSheetSelectForTab) {
+                                                        loadSourceEpisodesIntoTab(rule, hit.detailUrl)
+                                                    } else {
+                                                        launchWithRuleAndDetailUrl(rule, hit.detailUrl)
+                                                    }
                                                 }
                                             }.padding(horizontal = 16.dp, vertical = 12.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Text(hit.title, modifier = Modifier.weight(1f))
-                                            Icon(Icons.Default.PlayArrow, contentDescription = "播放")
+                                            Icon(Icons.Default.PlayArrow, contentDescription = "选源")
                                         }
                                     }
                                     if (st.hits.size > 1) {
@@ -853,6 +864,15 @@ fun DetailScreen(
         }
     }
 
+    val fabAction = remember(installedRules, savedWatchRecord, selectedSource, offlineItems) {
+        DetailFabPolicy.resolve(
+            installedRules = installedRules,
+            savedWatchRecord = savedWatchRecord,
+            selectedSource = selectedSource,
+            offlineItems = offlineItems,
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -873,79 +893,73 @@ fun DetailScreen(
                 ),
             )
         },
-        bottomBar = {
+        floatingActionButton = {
             if (detailData != null) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    tonalElevation = 3.dp,
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (installedRules.isEmpty()) {
-                            Button(
-                                onClick = onNavigateToRuleManager,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text("尚未安装规则 · 前往规则管理")
-                            }
-                        } else {
-                            val rememberedRule = savedWatchRecord?.let { rec ->
-                                installedRules.firstOrNull { it.name == rec.ruleName }
-                            }
-                            if (savedWatchRecord != null &&
-                                rememberedRule != null &&
-                                savedWatchRecord.detailUrl.isNotBlank()
-                            ) {
-                                Button(
-                                    onClick = {
-                                        launchWithRuleAndDetailUrl(
-                                            rule = rememberedRule,
-                                            detailUrl = savedWatchRecord.detailUrl,
-                                            preferredRoadIdx = savedWatchRecord.roadIndex,
-                                            preferredEpIdx = savedWatchRecord.episodeIndex,
-                                            resumePosMs = savedWatchRecord.positionMs,
-                                        )
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Icon(Icons.Default.PlayArrow, contentDescription = null)
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = "继续看 ${savedWatchRecord.episodeTitle} (${rememberedRule.name})",
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                ExtendedFloatingActionButton(
+                    onClick = {
+                        when (val action = fabAction) {
+                            is DetailFabAction.ResumeWatch -> {
+                                if (action.completedOffline != null && action.rule == null) {
+                                    launchOfflineDownload(action.completedOffline, resumePosMs = action.record.positionMs)
+                                } else if (action.rule != null) {
+                                    launchWithRuleAndDetailUrl(
+                                        rule = action.rule,
+                                        detailUrl = action.record.detailUrl,
+                                        preferredRoadIdx = action.record.roadIndex,
+                                        preferredEpIdx = action.record.episodeIndex,
+                                        resumePosMs = action.record.positionMs,
                                     )
                                 }
-                                FilledTonalButton(onClick = { showSourceSheet = true }) {
-                                    Text("换源 ($matchedSourceCount)")
-                                }
-                            } else {
-                                Button(
-                                    onClick = { showSourceSheet = true },
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Icon(Icons.Default.PlayArrow, contentDescription = null)
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    val label = when {
-                                        pendingCount > 0 && matchedSourceCount == 0 ->
-                                            "正在预检片源 (${installedRules.size - pendingCount}/${installedRules.size}) · 点击选择"
-                                        matchedSourceCount > 0 ->
-                                            "选择播放源 (已匹配 $matchedSourceCount 个来源)"
-                                        totalHitCount > 0 -> "选择播放源 (请手动确认)"
-                                        else -> "选择播放源"
-                                    }
-                                    Text(label)
-                                }
+                            }
+                            is DetailFabAction.PlaySelectedSource -> {
+                                val src = selectedSource ?: return@ExtendedFloatingActionButton
+                                val firstRoad = src.roads.indexOfFirst { it.episodes.isNotEmpty() }.coerceAtLeast(0)
+                                val firstEp = src.roads.getOrNull(firstRoad)?.episodes?.firstOrNull()
+                                val epId = resolveEpisode(
+                                    detailData.anime.bgmId,
+                                    firstEp?.title.orEmpty(),
+                                    0,
+                                    detailData.episodes,
+                                ).key
+                                onLaunchPlayback(
+                                    PlaybackLaunchPayload(
+                                        bgmId = detailData.anime.bgmId,
+                                        episodeId = epId,
+                                        title = detailData.anime.displayTitle,
+                                        coverUrl = detailData.anime.coverUrl,
+                                        detailUrl = src.detailUrl,
+                                        rule = src.rule,
+                                        roads = src.roads,
+                                        catalogEpisodes = detailData.episodes,
+                                        initialRoadIndex = firstRoad,
+                                        initialEpisodeIndex = 0,
+                                    ),
+                                )
+                            }
+                            is DetailFabAction.PlayOfflineOnly -> {
+                                launchOfflineDownload(action.offlineItem)
+                            }
+                            DetailFabAction.GoToRuleManager -> {
+                                onNavigateToRuleManager()
+                            }
+                            DetailFabAction.OpenSourcePicker -> {
+                                sourceSheetSelectForTab = false
+                                showSourceSheet = true
                             }
                         }
-                    }
-                }
+                    },
+                    icon = { Icon(Icons.Default.PlayArrow, contentDescription = null) },
+                    text = {
+                        Text(
+                            text = fabAction.label,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    modifier = Modifier
+                        .padding(bottom = bottomOverlayPadding)
+                        .testTag("detail_fab"),
+                )
             }
         },
     ) { innerPadding ->
@@ -988,222 +1002,147 @@ fun DetailScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .verticalScroll(rememberScrollState())
-                        .padding(bottom = innerPadding.calculateBottomPadding() + 16.dp),
+                        .padding(bottom = innerPadding.calculateBottomPadding() + bottomOverlayPadding + 88.dp),
                 ) {
-                    // 1. Immersive Mihon/Kazumi Blurred Backdrop Header
-                    KiraBackdropHeader(coverUrl = posterUrl) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(
-                                    top = innerPadding.calculateTopPadding() + 8.dp,
-                                    start = 16.dp,
-                                    end = 16.dp,
-                                    bottom = 16.dp,
-                                ),
-                        ) {
-                            detailPoster(detailData.anime.displayTitle)
-                            Spacer(modifier = Modifier.width(16.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = detailData.anime.displayTitle,
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                if (detailData.anime.title.isNotBlank() &&
-                                    detailData.anime.title != detailData.anime.displayTitle
-                                ) {
-                                    Spacer(modifier = Modifier.height(3.dp))
-                                    Text(
-                                        text = detailData.anime.title,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                Spacer(modifier = Modifier.height(10.dp))
-                                Text(
-                                    text = "★ ${CatalogFormatters.formatRating(detailData.anime.rating)} · Bangumi #${detailData.anime.bgmId}",
-                                    color = KiraAmber,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                if (detailData.anime.airDate.isNotBlank()) {
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    val epNote = if (detailData.episodes.isNotEmpty()) " · 共 ${detailData.episodes.size} 话" else ""
-                                    Text(
-                                        text = "首播 ${detailData.anime.airDate}$epNote",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
+                    DetailHeader(
+                        detailData = detailData,
+                        posterUrl = posterUrl,
+                        topPadding = innerPadding.calculateTopPadding(),
+                        currentFavoriteStatus = currentFavoriteStatus,
+                        detailPoster = detailPoster,
+                        onOpenFavoritePicker = { showFavoritePicker = true },
+                        onFindSimilarWithAi = {
+                            val tagDesc = detailData.tags.take(3).joinToString("、")
+                            val prompt = if (tagDesc.isNotBlank()) {
+                                "类似《${detailData.anime.displayTitle}》这种${tagDesc}氛围的高分番剧"
+                            } else {
+                                "和《${detailData.anime.displayTitle}》风格相似的番剧推荐"
                             }
-                        }
-                    }
-
-                    // 2. Mihon-style Clean 4-Action Row (no nested cards!)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                    ) {
-                        DetailQuickAction(
-                            icon = if (currentFavoriteStatus != null) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                            label = currentFavoriteStatus?.label ?: "追番",
-                            highlighted = currentFavoriteStatus != null,
-                            onClick = { showFavoritePicker = true },
-                        )
-                        DetailQuickAction(
-                            icon = Icons.Default.AutoAwesome,
-                            label = "找相似番",
-                            onClick = {
-                                val tagDesc = detailData.tags.take(3).joinToString("、")
-                                val prompt = if (tagDesc.isNotBlank()) {
-                                    "类似《${detailData.anime.displayTitle}》这种${tagDesc}氛围的高分番剧"
-                                } else {
-                                    "和《${detailData.anime.displayTitle}》风格相似的番剧推荐"
-                                }
-                                onFindSimilarWithAi(prompt)
-                            },
-                        )
-                        DetailQuickAction(
-                            icon = Icons.Default.ContentCopy,
-                            label = "复制番名",
-                            onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText("番名", detailData.anime.displayTitle))
-                            },
-                        )
-                    }
-
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            onFindSimilarWithAi(prompt)
+                        },
+                        onCopyTitle = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("番名", detailData.anime.displayTitle))
+                        },
                     )
 
-                    // 3. Expandable Synopsis + Genre Tags
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
-                            .animateContentSize(),
+                    PrimaryTabRow(
+                        selectedTabIndex = activeTab.ordinal,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(
-                            text = "剧情简介",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        val summaryText = detailData.summary.ifBlank { "暂无剧情简介" }
-                        Text(
-                            text = summaryText,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = if (summaryExpanded) Int.MAX_VALUE else 4,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.clickable { summaryExpanded = !summaryExpanded },
-                        )
-                        if (summaryText.length > 90) {
-                            Text(
-                                text = if (summaryExpanded) "收起简介" else "展开全文",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier
-                                    .padding(top = 4.dp)
-                                    .clickable { summaryExpanded = !summaryExpanded },
+                        DetailTab.entries.forEach { tab ->
+                            Tab(
+                                selected = activeTab == tab,
+                                onClick = {
+                                    activeTab = tab
+                                    viewModel.onTabSelected(tab)
+                                },
+                                text = { Text(tab.label) },
+                                modifier = Modifier.testTag("detail_tab_${tab.name.lowercase()}"),
                             )
                         }
                     }
 
-                    if (detailData.tags.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(14.dp))
-                        FlowRow(
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            detailData.tags.forEach { tag ->
-                                SuggestionChip(
-                                    onClick = { onFindSimilarWithAi("带有「$tag」元素的高分番剧推荐") },
-                                    label = { Text(tag) },
-                                )
-                            }
+                    when (activeTab) {
+                        DetailTab.OVERVIEW -> {
+                            DetailOverviewTab(
+                                detailData = detailData,
+                                onTagClick = onSearchByTag,
+                            )
                         }
-                    }
-
-                    // 4. Bangumi Official Broadcast Episodes Reference List
-                    if (detailData.episodes.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(18.dp))
-                        Text(
-                            text = "放送章节 (${detailData.episodes.size} 话)",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                            detailData.episodes.take(24).forEach { ep ->
-                                val epNumText = if (ep.epNumber % 1.0 == 0.0) {
-                                    ep.epNumber.toInt().toString()
-                                } else {
-                                    ep.epNumber.toString()
-                                }
-                                val epTitle = ep.titleCn.ifBlank { ep.title }.ifBlank { "第 $epNumText 话" }
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { showSourceSheet = true }
-                                        .padding(vertical = 8.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text(
-                                        text = "第 $epNumText 话 · $epTitle",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    if (ep.airDate.isNotBlank()) {
-                                        Text(
-                                            text = ep.airDate,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
+                        DetailTab.EPISODES -> {
+                            DetailEpisodesTab(
+                                detailData = detailData,
+                                installedRules = installedRules,
+                                matchedSourceCount = matchedSourceCount,
+                                pendingPrecheckCount = pendingCount,
+                                selectedSource = selectedSource,
+                                offlineItems = offlineItems,
+                                onOpenSourceSheet = {
+                                    sourceSheetSelectForTab = true
+                                    showSourceSheet = true
+                                },
+                                onNavigateToRuleManager = onNavigateToRuleManager,
+                                onRetrySelectedSource = {
+                                    selectedSource?.let { src ->
+                                        loadSourceEpisodesIntoTab(src.rule, src.detailUrl)
                                     }
-                                }
-                            }
+                                },
+                                onPlayEpisode = { roadIdx, epIdx ->
+                                    val src = selectedSource ?: return@DetailEpisodesTab
+                                    val ep = src.roads.getOrNull(roadIdx)?.episodes?.getOrNull(epIdx)
+                                    val epId = resolveEpisode(
+                                        detailData.anime.bgmId,
+                                        ep?.title.orEmpty(),
+                                        epIdx,
+                                        detailData.episodes,
+                                    ).key
+                                    onLaunchPlayback(
+                                        PlaybackLaunchPayload(
+                                            bgmId = detailData.anime.bgmId,
+                                            episodeId = epId,
+                                            title = detailData.anime.displayTitle,
+                                            coverUrl = detailData.anime.coverUrl,
+                                            detailUrl = src.detailUrl,
+                                            rule = src.rule,
+                                            roads = src.roads,
+                                            catalogEpisodes = detailData.episodes,
+                                            initialRoadIndex = roadIdx,
+                                            initialEpisodeIndex = epIdx,
+                                        ),
+                                    )
+                                },
+                                onPlayOfflineItem = { item -> launchOfflineDownload(item) },
+                                onBatchDownload = { _, picked ->
+                                    val src = selectedSource ?: return@DetailEpisodesTab
+                                    val manager = offlineManager ?: return@DetailEpisodesTab
+                                    scope.launch {
+                                        val reqs = picked.map { (epIdx, ep) ->
+                                            val epId = resolveEpisode(
+                                                detailData.anime.bgmId,
+                                                ep.title,
+                                                epIdx,
+                                                detailData.episodes,
+                                            ).key.toString()
+                                            AnimeEpisodeDownloadRequest(
+                                                bgmId = detailData.anime.bgmId,
+                                                animeTitle = detailData.anime.displayTitle,
+                                                coverUrl = detailData.anime.coverUrl,
+                                                episodeId = epId,
+                                                episodeIndex = epIdx,
+                                                episodeTitle = ep.title,
+                                                episodePageUrl = ep.url,
+                                                rule = src.rule,
+                                                detailUrl = src.detailUrl,
+                                            )
+                                        }
+                                        val added = manager.enqueueEpisodes(reqs)
+                                        Toast.makeText(
+                                            context,
+                                            if (added > 0) "已添加 $added 集至离线下载队列" else "所选剧集已在离线队列中",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                },
+                            )
+                        }
+                        DetailTab.RELATIONS -> {
+                            DetailRelationsTab(
+                                state = state.relationsState,
+                                onRetry = { viewModel.loadRelations(forceRefresh = true) },
+                                onOpenRelatedAnime = onOpenRelatedAnime,
+                            )
+                        }
+                        DetailTab.CHARACTERS -> {
+                            DetailCharactersTab(
+                                state = state.charactersState,
+                                onRetry = { viewModel.retryCharacters() },
+                            )
                         }
                     }
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun DetailQuickAction(
-    icon: ImageVector,
-    label: String,
-    highlighted: Boolean = false,
-    onClick: () -> Unit,
-) {
-    val tint = if (highlighted) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    Column(
-        modifier = Modifier
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Icon(imageVector = icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(text = label, style = MaterialTheme.typography.labelSmall, color = tint)
     }
 }
 

@@ -2,8 +2,11 @@ package io.github.red060324.kirastream.data.local
 
 import io.github.red060324.kirastream.core.currentTimeMillis
 import io.github.red060324.kirastream.core.randomUuid
+import io.github.red060324.kirastream.domain.model.AnimeCharacter
 import io.github.red060324.kirastream.domain.model.AnimeSummary
 import io.github.red060324.kirastream.domain.model.CalendarDay
+import io.github.red060324.kirastream.domain.model.RelatedSubject
+import io.github.red060324.kirastream.domain.model.RelatedSubjectKind
 import io.github.red060324.kirastream.domain.repository.PopularPage
 import okio.FileSystem
 import okio.Path
@@ -160,6 +163,7 @@ class CatalogTtlCacheTest {
             val detail = cache.getDetail(400602L)
             assertNotNull(detail)
             assertEquals("葬送的芙莉莲", detail.anime.titleCn)
+            assertEquals(0, detail.anime.rank)
             assertEquals("https://proxy.redverse.top/img/pic/cover/l/13/c5/400602.jpg", detail.anime.coverUrl)
 
             // Verify CoverUrlNormalizer directly on wsrv.nl encoded URL and plain lain.bgm.tv
@@ -168,6 +172,56 @@ class CatalogTtlCacheTest {
                 CoverUrlNormalizer.normalize("https://wsrv.nl/?url=https%3A%2F%2Flain.bgm.tv%2Fpic%2Fcover%2Fl%2F13%2Fc5%2F400602.jpg"),
             )
             assertTrue(CoverUrlNormalizer.normalize("https://example.org/a.jpg") == "https://example.org/a.jpg")
+        } finally {
+            FileSystem.SYSTEM.deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun relationsAndCharactersCacheRespectsSevenDayRetentionAndClear() {
+        val dir = tempDir("kira_rel_char_cache")
+        try {
+            val cache = CatalogTtlCache(dir)
+            val now = currentTimeMillis()
+            val rels = listOf(
+                RelatedSubject(
+                    bgmId = 2001L,
+                    kind = RelatedSubjectKind.MUSIC,
+                    relation = "原声集",
+                    title = "OST",
+                    titleCn = "原声集",
+                    coverUrl = "https://lain.bgm.tv/pic/ost.jpg",
+                ),
+            )
+            val chars = listOf(
+                AnimeCharacter(
+                    id = 7L,
+                    name = "芙莉莲",
+                    relation = "主角",
+                    avatarUrl = "https://lain.bgm.tv/pic/c.jpg",
+                    cvName = "种崎敦美",
+                ),
+            )
+
+            cache.putRelations(400602L, rels, nowMs = now)
+            cache.putCharacters(400602L, chars, nowMs = now)
+
+            // Survives 2-day prune (7-day retention)
+            cache.prune(now + 2L * 86_400_000L)
+            val hitRels = cache.getRelations(400602L, nowMs = now + 2L * 86_400_000L)
+            val hitChars = cache.getCharacters(400602L, nowMs = now + 2L * 86_400_000L)
+            assertNotNull(hitRels)
+            assertNotNull(hitChars)
+            assertEquals("https://proxy.redverse.top/img/pic/ost.jpg", hitRels.first().coverUrl)
+            assertEquals("种崎敦美", hitChars.first().cvName)
+
+            // Expires after 7 days
+            assertNull(cache.getRelations(400602L, nowMs = now + 8L * 86_400_000L, allowStale = false))
+            assertNull(cache.getCharacters(400602L, nowMs = now + 8L * 86_400_000L, allowStale = true))
+
+            cache.clear()
+            assertNull(cache.getRelations(400602L, nowMs = now))
+            assertNull(cache.getCharacters(400602L, nowMs = now))
         } finally {
             FileSystem.SYSTEM.deleteRecursively(dir)
         }

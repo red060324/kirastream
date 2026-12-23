@@ -20,12 +20,12 @@ for mod_dir in apps/android/core-*; do
   fi
 done
 
-# 2. Verify :core-common microkernel stays business-agnostic (when present)
+# 2. Verify :core-common microkernel stays business-agnostic across ALL sourceSets
 if [ -d "apps/android/core-common/src" ]; then
-  DOMAIN_LEAK='Kazumi|Bangumi|Danmaku|LxScript|PipePipe|AnimeSummary|AudioTrack|PlaylistKind'
-  matches="$(grep -RInE "$DOMAIN_LEAK" "apps/android/core-common/src/commonMain" 2>/dev/null || true)"
+  DOMAIN_LEAK='Kazumi|Bangumi|Danmaku|LxScript|PipePipe|AnimeSummary|AudioTrack|PlaylistKind|enum[[:space:]]+class[[:space:]]+[A-Za-z0-9_]*Domain\b|\bANIME\b|\bMUSIC\b|PlatformCapabilities|\bsupports[A-Z][A-Za-z0-9_]*\b'
+  matches="$(grep -RInE "$DOMAIN_LEAK" "apps/android/core-common/src" 2>/dev/null || true)"
   if [ -n "$matches" ]; then
-    echo "❌ Domain-specific symbol leaked into business-agnostic :core-common:"
+    echo "❌ Domain-specific symbol, closed domain enum, or boolean capability list leaked into :core-common:"
     echo "$matches"
     FAIL=1
   fi
@@ -44,13 +44,22 @@ for mod_dir in apps/android/core-*; do
   fi
 done
 
-# 4. Verify every :core-* module with @Serializable ships consumer-rules.pro
+# 4. Verify every :core-* module with @Serializable ships substantive consumer-rules.pro
 for mod_dir in apps/android/core-*; do
   [ -d "$mod_dir/src/commonMain" ] || continue
   if grep -RQ "@Serializable" "$mod_dir/src/commonMain" 2>/dev/null; then
-    if [ ! -f "$mod_dir/consumer-rules.pro" ]; then
-      echo "❌ Missing $mod_dir/consumer-rules.pro for @Serializable models (R8 Release safety)"
+    rules_file="$mod_dir/consumer-rules.pro"
+    if [ ! -f "$rules_file" ]; then
+      echo "❌ Missing $rules_file for @Serializable models (R8 Release safety)"
       FAIL=1
+    else
+      if [ "$(basename "$mod_dir")" = "core-common" ]; then
+        if ! grep -Fq 'io.github.red060324.kirastream.core.**$$serializer' "$rules_file" || \
+           ! grep -Fq 'serializer(...)' "$rules_file"; then
+          echo "❌ $rules_file must explicitly keep io.github.red060324.kirastream.core.**\$\$serializer and serializer(...)"
+          FAIL=1
+        fi
+      fi
     fi
   fi
 done

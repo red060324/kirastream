@@ -10,6 +10,13 @@
 -keepclasseswithmembers class io.github.red060324.kirastream.data.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-keep,includedescriptorclasses class io.github.red060324.kirastream.domain.**$$serializer { *; }
+-keep class io.github.red060324.kirastream.domain.** {
+    *** Companion;
+}
+-keepclasseswithmembers class io.github.red060324.kirastream.domain.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
 -keep class io.github.red060324.kirastream.data.local.FavoriteStatus { *; }
 
 # Ktor 3 + OkHttp + Okio + kotlinx.io + SLF4J (R8 full mode safe)

@@ -33,6 +33,10 @@ type CatalogCacheStore interface {
 	SetAnimeDetail(bgmID int64, detail *domain.AnimeDetail, ttl time.Duration)
 	GetSearch(key string) (items []domain.AnimeSummary, fresh bool)
 	SetSearch(key string, items []domain.AnimeSummary, ttl time.Duration)
+	GetRelations(bgmID int64) (items []domain.RelatedSubject, fresh bool, exists bool)
+	SetRelations(bgmID int64, items []domain.RelatedSubject, ttl time.Duration)
+	GetCharacters(bgmID int64) (items []domain.AnimeCharacter, fresh bool, exists bool)
+	SetCharacters(bgmID int64, items []domain.AnimeCharacter, ttl time.Duration)
 }
 
 type PopularUpstreamProvider interface {
@@ -43,19 +47,33 @@ type SeasonCalendarUpstreamProvider interface {
 	FetchSeasonCalendar(ctx context.Context, year, season int) ([]domain.CalendarDay, error)
 }
 
+type TagSearchUpstreamProvider interface {
+	SearchAnimesByTag(ctx context.Context, keyword, tag string, limit int) ([]domain.AnimeSummary, error)
+}
+
+type RelationsUpstreamProvider interface {
+	FetchRelations(ctx context.Context, bgmID int64) ([]domain.RelatedSubject, error)
+}
+
+type CharactersUpstreamProvider interface {
+	FetchCharacters(ctx context.Context, bgmID int64) ([]domain.AnimeCharacter, error)
+}
+
 type seasonCacheItem struct {
 	days      []domain.CalendarDay
 	expiresAt time.Time
 }
 
 type CatalogService struct {
-	upstream    UpstreamCatalogProvider
-	store       CatalogCacheStore
-	sfCalendar  singleflight.Group[[]domain.CalendarDay]
-	sfDetail    singleflight.Group[*domain.AnimeDetail]
-	sfSearch    singleflight.Group[[]domain.AnimeSummary]
-	seasonMu    sync.RWMutex
-	seasonCache map[string]seasonCacheItem
+	upstream     UpstreamCatalogProvider
+	store        CatalogCacheStore
+	sfCalendar   singleflight.Group[[]domain.CalendarDay]
+	sfDetail     singleflight.Group[*domain.AnimeDetail]
+	sfSearch     singleflight.Group[[]domain.AnimeSummary]
+	sfRelations  singleflight.Group[[]domain.RelatedSubject]
+	sfCharacters singleflight.Group[[]domain.AnimeCharacter]
+	seasonMu     sync.RWMutex
+	seasonCache  map[string]seasonCacheItem
 }
 
 func NewCatalogService(upstream UpstreamCatalogProvider, store CatalogCacheStore) *CatalogService {
@@ -139,25 +157,106 @@ func (s *CatalogService) GetAnimeDetail(ctx context.Context, bgmID int64) (*doma
 }
 
 func (s *CatalogService) SearchAnimes(ctx context.Context, rawQuery string, limit int) ([]domain.AnimeSummary, error) {
+	return s.SearchAnimesWithTag(ctx, rawQuery, "", limit)
+}
+
+func (s *CatalogService) SearchAnimesWithTag(ctx context.Context, rawQuery, rawTag string, limit int) ([]domain.AnimeSummary, error) {
 	q := strings.TrimSpace(rawQuery)
-	if q == "" {
-		return nil, fmt.Errorf("%w: search query q is required", domain.ErrInvalidParam)
+	tag := strings.TrimSpace(rawTag)
+	if q == "" && tag == "" {
+		return nil, fmt.Errorf("%w: search query q or tag is required", domain.ErrInvalidParam)
 	}
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
 
-	cacheKey := fmt.Sprintf("%s:%d", strings.ToLower(q), limit)
+	cacheKey := fmt.Sprintf("%s:%s:%d", strings.ToLower(q), strings.ToLower(tag), limit)
 	if cached, ok := s.store.GetSearch(cacheKey); ok {
 		return cached, nil
 	}
 
 	items, err, _ := s.sfSearch.Do(cacheKey, func() ([]domain.AnimeSummary, error) {
-		fetched, err := s.upstream.SearchAnimes(ctx, q, limit)
+		var (
+			fetched []domain.AnimeSummary
+			err     error
+		)
+		if tag != "" {
+			tp, ok := s.upstream.(TagSearchUpstreamProvider)
+			if !ok {
+				return nil, fmt.Errorf("%w: tag search not supported by upstream", domain.ErrUpstreamUnavailable)
+			}
+			fetched, err = tp.SearchAnimesByTag(ctx, q, tag, limit)
+		} else {
+			fetched, err = s.upstream.SearchAnimes(ctx, q, limit)
+		}
 		if err != nil {
 			return nil, err
 		}
 		s.store.SetSearch(cacheKey, fetched, repository.SearchCacheTTL)
+		return fetched, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (s *CatalogService) GetAnimeRelations(ctx context.Context, bgmID int64) ([]domain.RelatedSubject, error) {
+	if bgmID <= 0 {
+		return nil, fmt.Errorf("%w: bgmId must be positive", domain.ErrInvalidParam)
+	}
+	if items, fresh, exists := s.store.GetRelations(bgmID); exists && fresh {
+		return items, nil
+	}
+	rp, ok := s.upstream.(RelationsUpstreamProvider)
+	if !ok {
+		return nil, fmt.Errorf("%w: relations not supported by upstream", domain.ErrUpstreamUnavailable)
+	}
+	key := fmt.Sprintf("relations:%d", bgmID)
+	items, err, _ := s.sfRelations.Do(key, func() ([]domain.RelatedSubject, error) {
+		fetched, err := rp.FetchRelations(ctx, bgmID)
+		if err != nil {
+			if stale, _, exists := s.store.GetRelations(bgmID); exists {
+				return stale, nil
+			}
+			return nil, err
+		}
+		if fetched == nil {
+			fetched = []domain.RelatedSubject{}
+		}
+		s.store.SetRelations(bgmID, fetched, repository.RelationsCacheTTL)
+		return fetched, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (s *CatalogService) GetAnimeCharacters(ctx context.Context, bgmID int64) ([]domain.AnimeCharacter, error) {
+	if bgmID <= 0 {
+		return nil, fmt.Errorf("%w: bgmId must be positive", domain.ErrInvalidParam)
+	}
+	if items, fresh, exists := s.store.GetCharacters(bgmID); exists && fresh {
+		return items, nil
+	}
+	cp, ok := s.upstream.(CharactersUpstreamProvider)
+	if !ok {
+		return nil, fmt.Errorf("%w: characters not supported by upstream", domain.ErrUpstreamUnavailable)
+	}
+	key := fmt.Sprintf("characters:%d", bgmID)
+	items, err, _ := s.sfCharacters.Do(key, func() ([]domain.AnimeCharacter, error) {
+		fetched, err := cp.FetchCharacters(ctx, bgmID)
+		if err != nil {
+			if stale, _, exists := s.store.GetCharacters(bgmID); exists {
+				return stale, nil
+			}
+			return nil, err
+		}
+		if fetched == nil {
+			fetched = []domain.AnimeCharacter{}
+		}
+		s.store.SetCharacters(bgmID, fetched, repository.CharactersCacheTTL)
 		return fetched, nil
 	})
 	if err != nil {

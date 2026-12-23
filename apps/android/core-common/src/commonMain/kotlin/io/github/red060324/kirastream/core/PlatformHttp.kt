@@ -14,11 +14,6 @@ class RemoteHttpException(
     cause: Throwable? = null,
 ) : Exception(message, cause)
 
-class RuleStorageException(
-    override val message: String,
-    cause: Throwable? = null,
-) : RuntimeException(message, cause)
-
 expect fun createPlatformHttpClient(
     wsPingIntervalMs: Long? = null,
     followRedirects: Boolean = true,

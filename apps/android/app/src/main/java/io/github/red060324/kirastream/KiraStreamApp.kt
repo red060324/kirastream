@@ -2,6 +2,15 @@ package io.github.red060324.kirastream
 
 import android.app.Application
 import android.os.Build
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.cache.NoOpCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.offline.DefaultDownloadIndex
+import androidx.media3.exoplayer.offline.Download
+import androidx.media3.exoplayer.offline.DownloadManager
+import androidx.room.Room
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
@@ -9,13 +18,26 @@ import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import io.github.red060324.kirastream.core.KeyValueStore
 import io.github.red060324.kirastream.core.createPlatformHttpClient
+import io.github.red060324.kirastream.core.domain.model.DomainId
+import io.github.red060324.kirastream.core.domain.model.StorageDomainRegistration
+import io.github.red060324.kirastream.core.domain.model.StreamCacheQuotaPresets
+import io.github.red060324.kirastream.core.domain.port.InMemoryMediaFocusCoordinator
+import io.github.red060324.kirastream.core.domain.port.MediaFocusCoordinator
+import io.github.red060324.kirastream.core.domain.port.OfflineDownloadStore
 import io.github.red060324.kirastream.data.local.CatalogTtlCache
 import io.github.red060324.kirastream.data.local.DeviceSettingsStore
 import io.github.red060324.kirastream.data.local.LocalLibraryStore
 import io.github.red060324.kirastream.data.local.SharedPreferencesKeyValueStore
-import io.github.red060324.kirastream.data.local.createAndroidCatalogTtlCache
 import io.github.red060324.kirastream.data.local.createAndroidLocalLibraryStore
+import io.github.red060324.kirastream.data.offline.AnimeOfflineManager
+import io.github.red060324.kirastream.data.offline.KiraAnimeDownloadService
+import io.github.red060324.kirastream.data.offline.KiraAnimeDownloaderFactory
+import io.github.red060324.kirastream.data.offline.KiraLocalDatabase
+import io.github.red060324.kirastream.data.offline.RealMedia3DownloadGateway
+import io.github.red060324.kirastream.data.offline.RoomOfflineDownloadStore
+import io.github.red060324.kirastream.data.offline.SniffPriorityCoordinator
 import io.github.red060324.kirastream.data.remote.AiApi
 import io.github.red060324.kirastream.data.remote.CatalogApi
 import io.github.red060324.kirastream.data.remote.CoverFallbackInterceptor
@@ -29,24 +51,42 @@ import io.github.red060324.kirastream.data.rule.AndroidRuleSnapshotStorage
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.data.rule.WebViewCookieJar
+import io.github.red060324.kirastream.data.rule.WebViewStreamSniffer
+import io.github.red060324.kirastream.data.storage.AndroidDomainStorageManager
+import io.github.red060324.kirastream.data.storage.DomainStorageBinding
+import io.github.red060324.kirastream.data.storage.DomainStoragePaths
+import io.github.red060324.kirastream.data.storage.DynamicLruCacheEvictor
+import io.github.red060324.kirastream.data.storage.LegacyCacheCleaner
 import io.github.red060324.kirastream.data.update.AppUpdater
+import io.github.red060324.kirastream.domain.model.AnimeDomainId
+import io.github.red060324.kirastream.domain.model.AnimeStorageRegistration
 import io.github.red060324.kirastream.domain.repository.AiRepository
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
 import io.github.red060324.kirastream.domain.repository.DanmakuRepository
 import io.github.red060324.kirastream.domain.repository.SyncRepository
+import io.github.red060324.kirastream.ui.player.KiraMediaCache
 import io.ktor.client.HttpClient
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okio.Path.Companion.toOkioPath
 import java.io.File
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.Volatile
 
+/**
+ * Rebuildable network container bound strictly to the active [apiBaseUrl].
+ * Process-level single-lock storage, caches, Room DB, and ImageLoaders live in [KiraStreamApp]
+ * so [KiraStreamApp.reloadContainer] closes ONLY the old Ktor [HttpClient].
+ */
 class AppContainer(
     val apiBaseUrl: String,
     val ttlCache: CatalogTtlCache? = null,
@@ -107,7 +147,14 @@ class AppContainer(
     }
 }
 
+@OptIn(UnstableApi::class)
 class KiraStreamApp : Application(), SingletonImageLoader.Factory {
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    lateinit var keyValueStore: KeyValueStore
+        private set
+
     lateinit var settingsStore: DeviceSettingsStore
         private set
 
@@ -117,12 +164,173 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
     lateinit var libraryStore: LocalLibraryStore
         private set
 
+    lateinit var storagePaths: DomainStoragePaths
+        private set
+
     lateinit var catalogTtlCache: CatalogTtlCache
         private set
+
+    val mediaFocusCoordinator: MediaFocusCoordinator = InMemoryMediaFocusCoordinator()
+
+    val sniffPriorityCoordinator: SniffPriorityCoordinator = SniffPriorityCoordinator()
 
     val ruleEngine: KazumiRuleEngine by lazy { KazumiRuleEngine(cookieStore = WebViewCookieJar()) }
 
     val appUpdater: AppUpdater by lazy { AppUpdater() }
+
+    /**
+     * Process-level single-lock Media3 SQLite database provider shared across
+     * [onlineAnimeCache], [offlineAnimeCache], and [DefaultDownloadIndex].
+     */
+    val standaloneDatabaseProvider: StandaloneDatabaseProvider by lazy {
+        StandaloneDatabaseProvider(applicationContext)
+    }
+
+    val onlineAnimeCacheEvictor: DynamicLruCacheEvictor by lazy {
+        val savedMb = keyValueStore.getInt(
+            StreamCacheQuotaPresets.preferenceKey(AnimeDomainId),
+            (StreamCacheQuotaPresets.DEFAULT_BYTES / (1024L * 1024L)).toInt(),
+        )
+        DynamicLruCacheEvictor(StreamCacheQuotaPresets.clampToValidBytes(savedMb.toLong() * 1024L * 1024L))
+    }
+
+    val onlineAnimeCache: SimpleCache by lazy {
+        val dir = storagePaths.streamCacheDir(AnimeDomainId).apply { mkdirs() }
+        SimpleCache(dir, onlineAnimeCacheEvictor, standaloneDatabaseProvider)
+    }
+
+    val offlineAnimeCache: SimpleCache by lazy {
+        val dir = storagePaths.offlineDir(AnimeDomainId).apply { mkdirs() }
+        SimpleCache(dir, NoOpCacheEvictor(), standaloneDatabaseProvider)
+    }
+
+    val localDatabase: KiraLocalDatabase by lazy {
+        Room.databaseBuilder(
+            applicationContext,
+            KiraLocalDatabase::class.java,
+            KiraLocalDatabase.DB_NAME,
+        ).build()
+    }
+
+    val offlineDownloadStore: OfflineDownloadStore by lazy {
+        RoomOfflineDownloadStore(localDatabase.offlineDownloadDao())
+    }
+
+    private val downloadExecutor by lazy { Executors.newFixedThreadPool(2) }
+
+    val animeDownloadManager: DownloadManager by lazy {
+        val index = DefaultDownloadIndex(standaloneDatabaseProvider)
+        val factory = KiraAnimeDownloaderFactory(
+            context = applicationContext,
+            offlineCache = offlineAnimeCache,
+            okHttpClient = KiraMediaCache.mediaOkHttpClient,
+            executor = downloadExecutor,
+        )
+        DownloadManager(applicationContext, index, factory).apply {
+            maxParallelDownloads = 2
+            addListener(
+                object : DownloadManager.Listener {
+                    override fun onDownloadChanged(
+                        downloadManager: DownloadManager,
+                        download: Download,
+                        finalException: Exception?,
+                    ) {
+                        animeOfflineManager.onDownloadChanged(download)
+                    }
+
+                    override fun onDownloadRemoved(
+                        downloadManager: DownloadManager,
+                        download: Download,
+                    ) {
+                        animeOfflineManager.onDownloadRemoved(download.request.id)
+                    }
+                },
+            )
+        }
+    }
+
+    val animeOfflineManager: AnimeOfflineManager by lazy {
+        AnimeOfflineManager(
+            store = offlineDownloadStore,
+            manifestsDir = storagePaths.offlineManifestsDir(AnimeDomainId),
+            sniffCoordinator = sniffPriorityCoordinator,
+            sniffResolver = { req ->
+                WebViewStreamSniffer.sniff(
+                    context = applicationContext,
+                    episodePageUrl = req.episodePageUrl,
+                    rule = req.rule,
+                    adBlockerEnabled = settingsStore.isAdBlockerEnabled(),
+                    ruleEngine = ruleEngine,
+                )
+            },
+            gateway = RealMedia3DownloadGateway(animeDownloadManager),
+            onStartService = { KiraAnimeDownloadService.startSafely(applicationContext) },
+            scope = appScope,
+        )
+    }
+
+    val sharedImageMemoryCache: MemoryCache by lazy {
+        MemoryCache.Builder()
+            .maxSizePercent(applicationContext, 0.25)
+            .build()
+    }
+
+    private val sharedImageHttpClient: OkHttpClient by lazy {
+        val imageDispatcher = Dispatcher().apply {
+            maxRequests = 16
+            maxRequestsPerHost = 6
+        }
+        OkHttpClient.Builder()
+            .dispatcher(imageDispatcher)
+            .eventListenerFactory { io.github.red060324.kirastream.data.remote.HttpTiming("封面") }
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .addInterceptor(CoverFallbackInterceptor(apiBaseUrlProvider = { settingsStore.getApiBaseUrl() }))
+            .build()
+    }
+
+    val animeImageLoader: ImageLoader by lazy {
+        buildDomainImageLoader(AnimeDomainId, AnimeStorageRegistration.defaultCoverLimitBytes)
+    }
+
+    val musicImageLoader: ImageLoader by lazy {
+        buildDomainImageLoader(MUSIC_DOMAIN_ID, StorageDomainRegistration.DEFAULT_COVER_LIMIT_BYTES)
+    }
+
+    val storageRegistrations: List<StorageDomainRegistration> = listOf(
+        AnimeStorageRegistration,
+        StorageDomainRegistration(
+            domainId = MUSIC_DOMAIN_ID,
+            displayName = "音乐",
+        ),
+    )
+
+    val domainStorageManager: AndroidDomainStorageManager by lazy {
+        AndroidDomainStorageManager(
+            paths = storagePaths,
+            prefs = keyValueStore,
+            offlineStore = offlineDownloadStore,
+            bindings = linkedMapOf(
+                AnimeDomainId to DomainStorageBinding(
+                    registration = AnimeStorageRegistration,
+                    streamCache = onlineAnimeCache,
+                    streamEvictor = onlineAnimeCacheEvictor,
+                    catalogTtlCache = catalogTtlCache,
+                    imageLoader = animeImageLoader,
+                    offlineEngine = animeOfflineManager,
+                ),
+                MUSIC_DOMAIN_ID to DomainStorageBinding(
+                    registration = storageRegistrations[1],
+                    streamCache = null,
+                    streamEvictor = null,
+                    catalogTtlCache = null,
+                    imageLoader = musicImageLoader,
+                    offlineEngine = null, // M1: music offline engine arrives in M2
+                ),
+            ),
+        )
+    }
 
     private lateinit var _containerFlow: MutableStateFlow<AppContainer>
     val containerFlow: StateFlow<AppContainer>
@@ -133,14 +341,20 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
+        keyValueStore = SharedPreferencesKeyValueStore(this)
         settingsStore = DeviceSettingsStore(
-            prefs = SharedPreferencesKeyValueStore(this),
+            prefs = keyValueStore,
             defaultApiBaseUrl = BuildConfig.API_BASE_URL,
         )
         ruleStore = KazumiRuleStore(AndroidRuleSnapshotStorage(this))
         libraryStore = createAndroidLocalLibraryStore(this)
-        catalogTtlCache = createAndroidCatalogTtlCache(this)
+        storagePaths = DomainStoragePaths(filesDir = filesDir, cacheDir = cacheDir)
+        catalogTtlCache = CatalogTtlCache(storagePaths.catalogTtlDir(AnimeDomainId).toOkioPath())
         _containerFlow = MutableStateFlow(AppContainer(settingsStore.getApiBaseUrl(), catalogTtlCache))
+
+        appScope.launch {
+            LegacyCacheCleaner.cleanOnceIfNeeded(cacheDir = cacheDir, prefs = keyValueStore)
+        }
     }
 
     fun reloadContainer() {
@@ -149,39 +363,32 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
         previous.close()
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    override fun newImageLoader(context: PlatformContext): ImageLoader {
-        val imageDispatcher = Dispatcher().apply {
-            maxRequests = 16
-            maxRequestsPerHost = 6
-        }
-        val imageHttpClient = OkHttpClient.Builder()
-            .dispatcher(imageDispatcher)
-            .eventListenerFactory { io.github.red060324.kirastream.data.remote.HttpTiming("封面") }
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .addInterceptor(CoverFallbackInterceptor(apiBaseUrlProvider = { settingsStore.getApiBaseUrl() }))
-            .build()
+    override fun newImageLoader(context: PlatformContext): ImageLoader = animeImageLoader
 
-        return ImageLoader.Builder(context)
+    @kotlin.OptIn(ExperimentalCoroutinesApi::class)
+    private fun buildDomainImageLoader(
+        domainId: DomainId,
+        maxDiskBytes: Long,
+    ): ImageLoader {
+        val coversDir: File = storagePaths.coversCacheDir(domainId).apply { mkdirs() }
+        return ImageLoader.Builder(applicationContext)
             .eventListenerFactory { io.github.red060324.kirastream.data.remote.PosterTiming() }
             .components {
-                add(OkHttpNetworkFetcherFactory(callFactory = { imageHttpClient }))
+                add(OkHttpNetworkFetcherFactory(callFactory = { sharedImageHttpClient }))
             }
-            .memoryCache {
-                MemoryCache.Builder()
-                    .maxSizePercent(context, 0.25)
-                    .build()
-            }
+            .memoryCache { sharedImageMemoryCache }
             .diskCache {
                 DiskCache.Builder()
-                    .directory(File(cacheDir, "kira_image_cache").toOkioPath())
-                    .maxSizeBytes(100L * 1024 * 1024)
+                    .directory(coversDir.toOkioPath())
+                    .maxSizeBytes(maxDiskBytes)
                     .build()
             }
             .fetcherCoroutineContext(Dispatchers.IO.limitedParallelism(6))
             .crossfade(200)
             .build()
+    }
+
+    companion object {
+        val MUSIC_DOMAIN_ID: DomainId = DomainId("music")
     }
 }

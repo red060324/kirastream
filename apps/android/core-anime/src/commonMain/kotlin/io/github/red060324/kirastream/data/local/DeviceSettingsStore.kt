@@ -1,6 +1,7 @@
 package io.github.red060324.kirastream.data.local
 
 import io.github.red060324.kirastream.core.KeyValueStore
+import io.github.red060324.kirastream.core.domain.port.AppPreferences
 import io.github.red060324.kirastream.core.randomUuid
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -75,7 +76,7 @@ object SettingsValidator {
 class DeviceSettingsStore(
     private val prefs: KeyValueStore,
     private val defaultApiBaseUrl: String = FALLBACK_API_BASE_URL,
-) {
+) : AppPreferences {
     private val _settingsFlow = MutableStateFlow(snapshot())
     val settingsFlow: StateFlow<DeviceSettings> = _settingsFlow.asStateFlow()
 
@@ -111,7 +112,7 @@ class DeviceSettingsStore(
         _settingsFlow.value = snapshot()
     }
 
-    fun getProfileId(): String {
+    override fun getProfileId(): String {
         val existing = prefs.getString(KEY_PROFILE_ID, null)
         if (!existing.isNullOrBlank()) return existing
         val generated = SettingsValidator.generateProfileId()
@@ -119,27 +120,27 @@ class DeviceSettingsStore(
         return generated
     }
 
-    fun setProfileId(raw: String): String? {
+    override fun setProfileId(raw: String): String? {
         val normalized = SettingsValidator.normalizeProfileId(raw) ?: return null
         prefs.putString(KEY_PROFILE_ID, normalized)
         emit()
         return normalized
     }
 
-    fun getApiBaseUrl(): String {
+    override fun getApiBaseUrl(): String {
         val saved = prefs.getString(KEY_API_BASE_URL, null)
         if (!saved.isNullOrBlank()) return saved
         return SettingsValidator.normalizeBaseUrl(defaultApiBaseUrl) ?: FALLBACK_API_BASE_URL
     }
 
-    fun setApiBaseUrl(raw: String): String? {
+    override fun setApiBaseUrl(raw: String): String? {
         val normalized = SettingsValidator.normalizeBaseUrl(raw) ?: return null
         prefs.putString(KEY_API_BASE_URL, normalized)
         emit()
         return normalized
     }
 
-    fun resetApiBaseUrl(): String {
+    override fun resetApiBaseUrl(): String {
         prefs.remove(KEY_API_BASE_URL)
         val reset = getApiBaseUrl()
         emit()
@@ -223,31 +224,31 @@ class DeviceSettingsStore(
         emit()
     }
 
-    fun getThemeMode(): String = prefs.getString(KEY_THEME_MODE, "system").orEmpty().ifBlank { "system" }
+    override fun getThemeMode(): String = prefs.getString(KEY_THEME_MODE, "system").orEmpty().ifBlank { "system" }
 
-    fun setThemeMode(mode: String) {
+    override fun setThemeMode(mode: String) {
         val safe = if (mode in setOf("system", "light", "dark")) mode else "system"
         prefs.putString(KEY_THEME_MODE, safe)
         emit()
     }
 
-    fun getThemeSeed(): String = prefs.getString(KEY_THEME_SEED, "sky").orEmpty().ifBlank { "sky" }
+    override fun getThemeSeed(): String = prefs.getString(KEY_THEME_SEED, "sky").orEmpty().ifBlank { "sky" }
 
-    fun setThemeSeed(seed: String) {
+    override fun setThemeSeed(seed: String) {
         prefs.putString(KEY_THEME_SEED, seed.trim().ifBlank { "sky" })
         emit()
     }
 
-    fun isDynamicColorEnabled(): Boolean = prefs.getBoolean(KEY_DYNAMIC_COLOR, false)
+    override fun isDynamicColorEnabled(): Boolean = prefs.getBoolean(KEY_DYNAMIC_COLOR, false)
 
-    fun setDynamicColorEnabled(enabled: Boolean) {
+    override fun setDynamicColorEnabled(enabled: Boolean) {
         prefs.putBoolean(KEY_DYNAMIC_COLOR, enabled)
         emit()
     }
 
-    fun isPureBlackDarkTheme(): Boolean = prefs.getBoolean(KEY_PURE_BLACK, false)
+    override fun isPureBlackDarkTheme(): Boolean = prefs.getBoolean(KEY_PURE_BLACK, false)
 
-    fun setPureBlackDarkTheme(enabled: Boolean) {
+    override fun setPureBlackDarkTheme(enabled: Boolean) {
         prefs.putBoolean(KEY_PURE_BLACK, enabled)
         emit()
     }
@@ -261,9 +262,9 @@ class DeviceSettingsStore(
         emit()
     }
 
-    fun isOnboardingCompleted(): Boolean = prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false)
+    override fun isOnboardingCompleted(): Boolean = prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false)
 
-    fun setOnboardingCompleted(completed: Boolean) {
+    override fun setOnboardingCompleted(completed: Boolean) {
         prefs.putBoolean(KEY_ONBOARDING_COMPLETED, completed)
         emit()
     }

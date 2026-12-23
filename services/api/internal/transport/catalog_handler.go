@@ -17,7 +17,9 @@ type CatalogUsecase interface {
 	GetPopular(ctx context.Context, sortMode, tag string, limit, offset int) ([]domain.AnimeSummary, error)
 	SyncCalendar(ctx context.Context) (int, time.Time, error)
 	GetAnimeDetail(ctx context.Context, bgmID int64) (*domain.AnimeDetail, error)
-	SearchAnimes(ctx context.Context, rawQuery string, limit int) ([]domain.AnimeSummary, error)
+	GetAnimeRelations(ctx context.Context, bgmID int64) ([]domain.RelatedSubject, error)
+	GetAnimeCharacters(ctx context.Context, bgmID int64) ([]domain.AnimeCharacter, error)
+	SearchAnimesWithTag(ctx context.Context, rawQuery, rawTag string, limit int) ([]domain.AnimeSummary, error)
 }
 
 type PopularResponse struct {
@@ -42,8 +44,19 @@ type CalendarResponse struct {
 
 type SearchResponse struct {
 	Query string                `json:"query"`
+	Tag   string                `json:"tag,omitempty"`
 	Items []domain.AnimeSummary `json:"items"`
 	Total int                   `json:"total"`
+}
+
+type RelationsResponse struct {
+	BgmID int64                   `json:"bgmId"`
+	Items []domain.RelatedSubject `json:"items"`
+}
+
+type CharactersResponse struct {
+	BgmID int64                   `json:"bgmId"`
+	Items []domain.AnimeCharacter `json:"items"`
 }
 
 type SyncResponse struct {
@@ -63,6 +76,8 @@ func (h *CatalogHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/catalog/calendar", h.handleCalendar)
 	mux.HandleFunc("GET /api/v1/catalog/popular", h.handlePopular)
 	mux.HandleFunc("GET /api/v1/catalog/animes/{bgmId}", h.handleAnimeDetail)
+	mux.HandleFunc("GET /api/v1/catalog/animes/{bgmId}/relations", h.handleAnimeRelations)
+	mux.HandleFunc("GET /api/v1/catalog/animes/{bgmId}/characters", h.handleAnimeCharacters)
 	mux.HandleFunc("GET /api/v1/catalog/search", h.handleSearch)
 	mux.HandleFunc("POST /api/v1/catalog/sync", h.handleSync)
 }
@@ -161,8 +176,59 @@ func (h *CatalogHandler) handleAnimeDetail(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, detail)
 }
 
+func (h *CatalogHandler) handleAnimeRelations(w http.ResponseWriter, r *http.Request) {
+	rawID := r.PathValue("bgmId")
+	bgmID, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil || bgmID <= 0 {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{
+			Code:    "INVALID_PARAM",
+			Message: "bgmId must be a positive integer",
+		})
+		return
+	}
+
+	items, err := h.uc.GetAnimeRelations(r.Context(), bgmID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if items == nil {
+		items = []domain.RelatedSubject{}
+	}
+	writeJSON(w, http.StatusOK, RelationsResponse{
+		BgmID: bgmID,
+		Items: items,
+	})
+}
+
+func (h *CatalogHandler) handleAnimeCharacters(w http.ResponseWriter, r *http.Request) {
+	rawID := r.PathValue("bgmId")
+	bgmID, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil || bgmID <= 0 {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{
+			Code:    "INVALID_PARAM",
+			Message: "bgmId must be a positive integer",
+		})
+		return
+	}
+
+	items, err := h.uc.GetAnimeCharacters(r.Context(), bgmID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if items == nil {
+		items = []domain.AnimeCharacter{}
+	}
+	writeJSON(w, http.StatusOK, CharactersResponse{
+		BgmID: bgmID,
+		Items: items,
+	})
+}
+
 func (h *CatalogHandler) handleSearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
+	tag := r.URL.Query().Get("tag")
 	limit := 20
 	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
 		if parsed, err := strconv.Atoi(rawLimit); err == nil {
@@ -170,13 +236,17 @@ func (h *CatalogHandler) handleSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	items, err := h.uc.SearchAnimes(r.Context(), q, limit)
+	items, err := h.uc.SearchAnimesWithTag(r.Context(), q, tag, limit)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
+	if items == nil {
+		items = []domain.AnimeSummary{}
+	}
 	writeJSON(w, http.StatusOK, SearchResponse{
 		Query: q,
+		Tag:   tag,
 		Items: items,
 		Total: len(items),
 	})

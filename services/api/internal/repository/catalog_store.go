@@ -12,6 +12,8 @@ const (
 	CalendarCacheTTL    = 30 * time.Minute
 	AnimeDetailCacheTTL = 1 * time.Hour
 	SearchCacheTTL      = 10 * time.Minute
+	RelationsCacheTTL   = 24 * time.Hour
+	CharactersCacheTTL  = 24 * time.Hour
 )
 
 type cacheEntry[T any] struct {
@@ -22,18 +24,22 @@ type cacheEntry[T any] struct {
 // MemoryCatalogStore provides thread-safe TTL caching with stale-fallback support
 // when local PostgreSQL/Redis containers are not running.
 type MemoryCatalogStore struct {
-	mu       sync.RWMutex
-	nowFn    func() time.Time
-	calendar *cacheEntry[[]domain.CalendarDay]
-	details  map[int64]cacheEntry[*domain.AnimeDetail]
-	searches map[string]cacheEntry[[]domain.AnimeSummary]
+	mu         sync.RWMutex
+	nowFn      func() time.Time
+	calendar   *cacheEntry[[]domain.CalendarDay]
+	details    map[int64]cacheEntry[*domain.AnimeDetail]
+	searches   map[string]cacheEntry[[]domain.AnimeSummary]
+	relations  map[int64]cacheEntry[[]domain.RelatedSubject]
+	characters map[int64]cacheEntry[[]domain.AnimeCharacter]
 }
 
 func NewMemoryCatalogStore() *MemoryCatalogStore {
 	return &MemoryCatalogStore{
-		nowFn:    time.Now,
-		details:  make(map[int64]cacheEntry[*domain.AnimeDetail]),
-		searches: make(map[string]cacheEntry[[]domain.AnimeSummary]),
+		nowFn:      time.Now,
+		details:    make(map[int64]cacheEntry[*domain.AnimeDetail]),
+		searches:   make(map[string]cacheEntry[[]domain.AnimeSummary]),
+		relations:  make(map[int64]cacheEntry[[]domain.RelatedSubject]),
+		characters: make(map[int64]cacheEntry[[]domain.AnimeCharacter]),
 	}
 }
 
@@ -99,6 +105,50 @@ func (s *MemoryCatalogStore) SetSearch(key string, items []domain.AnimeSummary, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.searches[key] = cacheEntry[[]domain.AnimeSummary]{
+		value:     items,
+		expiresAt: s.nowFn().Add(ttl),
+	}
+}
+
+func (s *MemoryCatalogStore) GetRelations(bgmID int64) ([]domain.RelatedSubject, bool, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.relations[bgmID]
+	if !ok {
+		return nil, false, false
+	}
+	return entry.value, s.nowFn().Before(entry.expiresAt), true
+}
+
+func (s *MemoryCatalogStore) SetRelations(bgmID int64, items []domain.RelatedSubject, ttl time.Duration) {
+	if ttl <= 0 {
+		ttl = RelationsCacheTTL
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.relations[bgmID] = cacheEntry[[]domain.RelatedSubject]{
+		value:     items,
+		expiresAt: s.nowFn().Add(ttl),
+	}
+}
+
+func (s *MemoryCatalogStore) GetCharacters(bgmID int64) ([]domain.AnimeCharacter, bool, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, ok := s.characters[bgmID]
+	if !ok {
+		return nil, false, false
+	}
+	return entry.value, s.nowFn().Before(entry.expiresAt), true
+}
+
+func (s *MemoryCatalogStore) SetCharacters(bgmID int64, items []domain.AnimeCharacter, ttl time.Duration) {
+	if ttl <= 0 {
+		ttl = CharactersCacheTTL
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.characters[bgmID] = cacheEntry[[]domain.AnimeCharacter]{
 		value:     items,
 		expiresAt: s.nowFn().Add(ttl),
 	}

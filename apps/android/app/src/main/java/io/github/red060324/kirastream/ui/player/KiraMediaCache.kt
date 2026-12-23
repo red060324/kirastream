@@ -96,12 +96,15 @@ object KiraMediaCache {
     }
 
     fun getSimpleCache(context: Context): SimpleCache? {
+        (context.applicationContext as? io.github.red060324.kirastream.KiraStreamApp)?.let { app ->
+            return app.onlineAnimeCache
+        }
         simpleCache?.let { return it }
         return synchronized(this) {
             simpleCache?.let { return@synchronized it }
             runCatching {
-                val cacheDir = File(context.applicationContext.cacheDir, "kira_exo_media_cache").apply { mkdirs() }
-                val evictor = LeastRecentlyUsedCacheEvictor(DISK_CACHE_BYTES)
+                val cacheDir = File(context.applicationContext.cacheDir, "stream/anime").apply { mkdirs() }
+                val evictor = io.github.red060324.kirastream.data.storage.DynamicLruCacheEvictor(DISK_CACHE_BYTES)
                 val dbProvider = StandaloneDatabaseProvider(context.applicationContext)
                 SimpleCache(cacheDir, evictor, dbProvider).also { simpleCache = it }
             }.getOrNull()

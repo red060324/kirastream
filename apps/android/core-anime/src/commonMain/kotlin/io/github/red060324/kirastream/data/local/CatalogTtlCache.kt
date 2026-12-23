@@ -3,11 +3,14 @@ package io.github.red060324.kirastream.data.local
 import io.github.red060324.kirastream.core.PlatformLock
 import io.github.red060324.kirastream.core.UrlUtils
 import io.github.red060324.kirastream.core.currentTimeMillis
+import io.github.red060324.kirastream.domain.model.AnimeCharacter
 import io.github.red060324.kirastream.domain.model.AnimeDetail
 import io.github.red060324.kirastream.domain.model.AnimeSummary
 import io.github.red060324.kirastream.domain.model.CalendarDay
 import io.github.red060324.kirastream.domain.model.EpisodeItem
 import io.github.red060324.kirastream.domain.model.OfficialSiteLink
+import io.github.red060324.kirastream.domain.model.RelatedSubject
+import io.github.red060324.kirastream.domain.model.RelatedSubjectKind
 import io.github.red060324.kirastream.domain.repository.PopularPage
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -64,6 +67,38 @@ private data class CachedAnime(
     val airDate: String = "",
     val rating: Double = 0.0,
     val ratingCount: Int = 0,
+    val rank: Int = 0,
+)
+
+@Serializable
+private data class CachedRelatedSubject(
+    val bgmId: Long,
+    val kind: String,
+    val relation: String = "",
+    val title: String = "",
+    val titleCn: String = "",
+    val coverUrl: String = "",
+)
+
+@Serializable
+private data class CachedRelationsPayload(
+    val savedAtMs: Long,
+    val items: List<CachedRelatedSubject>,
+)
+
+@Serializable
+private data class CachedCharacter(
+    val id: Long,
+    val name: String = "",
+    val relation: String = "",
+    val avatarUrl: String = "",
+    val cvName: String = "",
+)
+
+@Serializable
+private data class CachedCharactersPayload(
+    val savedAtMs: Long,
+    val items: List<CachedCharacter>,
 )
 
 @Serializable
@@ -195,6 +230,110 @@ class CatalogTtlCache(
                 },
             )
             fileSystem.write(cacheRoot / "detail_${detail.anime.bgmId}.json") { writeUtf8(json.encodeToString(p)) }
+            pruneLocked()
+        }
+    }
+
+    fun getRelations(
+        bgmId: Long,
+        maxAgeMs: Long = RELATIONS_TTL_MS,
+        allowStale: Boolean = false,
+        nowMs: Long = currentTimeMillis(),
+    ): List<RelatedSubject>? = lock.withLock {
+        val f = cacheRoot / "relations_$bgmId.json"
+        if (!fileSystem.exists(f)) return@withLock null
+        runCatching {
+            val payload = json.decodeFromString<CachedRelationsPayload>(fileSystem.read(f) { readUtf8() })
+            val age = nowMs - payload.savedAtMs
+            if (age > retention(f.name) || (!allowStale && age > maxAgeMs)) return@withLock null
+            payload.items.mapNotNull { item ->
+                val kind = when (item.kind.lowercase()) {
+                    "anime" -> RelatedSubjectKind.ANIME
+                    "music" -> RelatedSubjectKind.MUSIC
+                    else -> return@mapNotNull null
+                }
+                RelatedSubject(
+                    bgmId = item.bgmId,
+                    kind = kind,
+                    relation = item.relation,
+                    title = item.title,
+                    titleCn = item.titleCn,
+                    coverUrl = CoverUrlNormalizer.normalize(item.coverUrl),
+                )
+            }
+        }.getOrNull()
+    }
+
+    fun putRelations(
+        bgmId: Long,
+        items: List<RelatedSubject>,
+        nowMs: Long = currentTimeMillis(),
+    ) = lock.withLock {
+        runCatching {
+            fileSystem.createDirectories(cacheRoot)
+            val payload = CachedRelationsPayload(
+                savedAtMs = nowMs,
+                items = items.map { item ->
+                    CachedRelatedSubject(
+                        bgmId = item.bgmId,
+                        kind = if (item.kind == RelatedSubjectKind.MUSIC) "music" else "anime",
+                        relation = item.relation,
+                        title = item.title,
+                        titleCn = item.titleCn,
+                        coverUrl = CoverUrlNormalizer.normalize(item.coverUrl),
+                    )
+                },
+            )
+            fileSystem.write(cacheRoot / "relations_$bgmId.json") { writeUtf8(json.encodeToString(payload)) }
+            pruneLocked(nowMs)
+        }
+    }
+
+    fun getCharacters(
+        bgmId: Long,
+        maxAgeMs: Long = CHARACTERS_TTL_MS,
+        allowStale: Boolean = false,
+        nowMs: Long = currentTimeMillis(),
+    ): List<AnimeCharacter>? = lock.withLock {
+        val f = cacheRoot / "characters_$bgmId.json"
+        if (!fileSystem.exists(f)) return@withLock null
+        runCatching {
+            val payload = json.decodeFromString<CachedCharactersPayload>(fileSystem.read(f) { readUtf8() })
+            val age = nowMs - payload.savedAtMs
+            if (age > retention(f.name) || (!allowStale && age > maxAgeMs)) return@withLock null
+            payload.items.map { item ->
+                AnimeCharacter(
+                    id = item.id,
+                    name = item.name,
+                    relation = item.relation,
+                    avatarUrl = CoverUrlNormalizer.normalize(item.avatarUrl),
+                    cvName = item.cvName,
+                )
+            }
+        }.getOrNull()
+    }
+
+    fun putCharacters(
+        bgmId: Long,
+        items: List<AnimeCharacter>,
+        nowMs: Long = currentTimeMillis(),
+    ) = lock.withLock {
+        runCatching {
+            fileSystem.createDirectories(cacheRoot)
+            val payload = CachedCharactersPayload(
+                savedAtMs = nowMs,
+                items = items.map { item ->
+                    CachedCharacter(
+                        id = item.id,
+                        name = item.name,
+                        relation = item.relation,
+                        avatarUrl = CoverUrlNormalizer.normalize(item.avatarUrl),
+                        cvName = item.cvName,
+                    )
+                },
+            )
+            fileSystem.write(cacheRoot / "characters_$bgmId.json") { writeUtf8(json.encodeToString(payload)) }
+            pruneLocked(nowMs)
         }
     }
 
@@ -281,6 +420,8 @@ class CatalogTtlCache(
     private fun retention(name: String) = when {
         name.startsWith("season_") -> 30L
         name.startsWith("detail_") -> 7L
+        name.startsWith("relations_") -> 7L
+        name.startsWith("characters_") -> 7L
         name == "calendar.json" -> 3L
         else -> 1L
     } * 86_400_000L
@@ -340,6 +481,7 @@ class CatalogTtlCache(
         airDate = airDate,
         rating = rating,
         ratingCount = ratingCount,
+        rank = rank,
     )
 
     private fun CachedAnime.toDomain() = AnimeSummary(
@@ -351,6 +493,7 @@ class CatalogTtlCache(
         airDate = airDate,
         rating = rating,
         ratingCount = ratingCount,
+        rank = rank,
     )
 
     companion object {
@@ -359,5 +502,7 @@ class CatalogTtlCache(
         const val SEASON_CALENDAR_TTL_MS = 6L * 3600L * 1000L // 6 hours
         const val POPULAR_TTL_MS = 15L * 60L * 1000L // 15 minutes
         const val DETAIL_TTL_MS = 24L * 3600L * 1000L // 24 hours
+        const val RELATIONS_TTL_MS = 7L * 24L * 3600L * 1000L // 7 days
+        const val CHARACTERS_TTL_MS = 7L * 24L * 3600L * 1000L // 7 days
     }
 }
