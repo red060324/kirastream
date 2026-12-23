@@ -69,9 +69,10 @@ def apply(new, text):
     cmd = ["docker", "compose", "-f", "/opt/kirastream/docker-compose.ecs.yml",
            "up", "-d", "--force-recreate", "--no-deps", "api"]
     compose_env = os.environ.copy()
-    running_image = current_api_image()
-    if running_image and not compose_env.get("KIRASTREAM_IMAGE"):
-        compose_env["KIRASTREAM_IMAGE"] = running_image
+    if not compose_env.get("KIRASTREAM_IMAGE"):
+        running_image = current_api_image()
+        if running_image:
+            compose_env["KIRASTREAM_IMAGE"] = running_image
     old = path.read_text(encoding="utf-8")
     updated = render(old, new, text)
     replace(path, updated)
