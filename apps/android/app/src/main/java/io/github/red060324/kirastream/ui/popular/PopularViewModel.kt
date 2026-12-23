@@ -155,7 +155,9 @@ class PopularViewModel(
             if (reset && !forceRefresh) {
                 repository.previewPopular(sort.key, tag)?.let { old ->
                     if (token == requestToken && old.items.isNotEmpty()) {
-                        _uiState.update { it.copy(items = old.items, isLoading = false, isRefreshing = true) }
+                        // Offline-first SWR (matching CalendarViewModel): show cached items silently
+                        // without popping the user pull-to-refresh spinner on background revalidation.
+                        _uiState.update { it.copy(items = old.items, isLoading = false, isRefreshing = false) }
                     }
                 }
             }

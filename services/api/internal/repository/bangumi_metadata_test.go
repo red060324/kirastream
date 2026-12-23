@@ -411,7 +411,7 @@ func TestBangumiClient_FetchAnimeDetailFetchesSubjectAndEpisodesConcurrently(t *
 	}
 }
 
-func TestBangumiClient_DefaultTransportDisablesHTTP2AndKeepAlives(t *testing.T) {
+func TestBangumiClient_DefaultTransportUsesShortLivedHTTP1Pool(t *testing.T) {
 	tr := repository.NewDefaultBangumiTransport()
 	if tr.ForceAttemptHTTP2 {
 		t.Fatalf("expected ForceAttemptHTTP2=false to prevent cross-border HTTP/2 head-of-line stalls")
@@ -419,11 +419,72 @@ func TestBangumiClient_DefaultTransportDisablesHTTP2AndKeepAlives(t *testing.T) 
 	if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
 		t.Fatalf("expected non-nil empty TLSNextProto to strictly disable HTTP/2 ALPN")
 	}
-	if !tr.DisableKeepAlives {
-		t.Fatalf("expected DisableKeepAlives=true to avoid reusing half-closed cross-border sockets")
+	if tr.DisableKeepAlives {
+		t.Fatalf("expected short-lived HTTP/1.1 keep-alive pool instead of DisableKeepAlives=true")
 	}
-	if tr.ResponseHeaderTimeout <= 0 || tr.ResponseHeaderTimeout > 3500*time.Millisecond {
-		t.Fatalf("expected short ResponseHeaderTimeout, got %v", tr.ResponseHeaderTimeout)
+	if tr.IdleConnTimeout != 15*time.Second {
+		t.Fatalf("expected IdleConnTimeout=15s (shorter than Cloudflare edge), got %v", tr.IdleConnTimeout)
+	}
+	if tr.ResponseHeaderTimeout != 4500*time.Millisecond {
+		t.Fatalf("expected ResponseHeaderTimeout=4.5s, got %v", tr.ResponseHeaderTimeout)
+	}
+}
+
+func TestBangumiClient_MultiUpstreamFailoverAndConcurrencyLimit(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(primary.Close)
+
+	var mu sync.Mutex
+	inFlight := 0
+	maxInFlight := 0
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		inFlight++
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		mu.Unlock()
+		time.Sleep(40 * time.Millisecond)
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		_, _ = w.Write([]byte(`[{"id":77,"type":2,"name":"Backup","name_cn":"备用线路番","relation":"续集"}]`))
+	}))
+	t.Cleanup(secondary.Close)
+
+	// 1. Primary 502 fails over to comma-separated secondary upstream
+	bgm := repository.NewBangumiClient(primary.URL+" , "+secondary.URL, "", secondary.Client())
+	rels, err := bgm.FetchRelations(context.Background(), 999)
+	if err != nil || len(rels) != 1 || rels[0].TitleCn != "备用线路番" {
+		t.Fatalf("expected failover to secondary upstream, got rels=%+v err=%v", rels, err)
+	}
+
+	// 2. Burst of 4 concurrent requests is throttled to max 2 in-flight upstream calls
+	single := repository.NewBangumiClient(secondary.URL, "", secondary.Client())
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int64) {
+			defer wg.Done()
+			_, e := single.FetchRelations(context.Background(), id)
+			errs <- e
+		}(int64(100 + i))
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		if e != nil {
+			t.Fatalf("unexpected concurrent fetch error: %v", e)
+		}
+	}
+	mu.Lock()
+	peak := maxInFlight
+	mu.Unlock()
+	if peak > 2 {
+		t.Fatalf("expected max concurrency <= 2, observed %d", peak)
 	}
 }
 
