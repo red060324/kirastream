@@ -150,6 +150,7 @@ fun DetailScreen(
     onFindSimilarWithAi: (String) -> Unit,
     onSearchByTag: (String) -> Unit = { tag -> onFindSimilarWithAi("带有「$tag」元素的高分番剧推荐") },
     onOpenRelatedAnime: (Long) -> Unit = {},
+    onPreviewRelatedMusic: (io.github.red060324.kirastream.domain.model.RelatedSubject, String) -> Unit = { _, _ -> },
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val installedRules by ruleStore.rulesFlow.collectAsStateWithLifecycle()
@@ -1133,6 +1134,12 @@ fun DetailScreen(
                                 state = state.relationsState,
                                 onRetry = { viewModel.loadRelations(forceRefresh = true) },
                                 onOpenRelatedAnime = onOpenRelatedAnime,
+                                onPreviewRelatedMusic = { related ->
+                                    onPreviewRelatedMusic(
+                                        related,
+                                        detailData?.anime?.displayTitle.orEmpty(),
+                                    )
+                                },
                             )
                         }
                         DetailTab.CHARACTERS -> {

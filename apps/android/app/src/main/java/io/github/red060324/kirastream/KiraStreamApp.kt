@@ -31,6 +31,11 @@ import io.github.red060324.kirastream.data.local.DeviceSettingsStore
 import io.github.red060324.kirastream.data.local.LocalLibraryStore
 import io.github.red060324.kirastream.data.local.SharedPreferencesKeyValueStore
 import io.github.red060324.kirastream.data.local.createAndroidLocalLibraryStore
+import io.github.red060324.kirastream.data.music.AndroidLyricsDiskCache
+import io.github.red060324.kirastream.data.music.MusicPlaybackController
+import io.github.red060324.kirastream.data.music.RoomLxScriptStore
+import io.github.red060324.kirastream.data.music.RoomMusicPlaylistStore
+import io.github.red060324.kirastream.data.music.ServiceBackedMusicPlayerBackend
 import io.github.red060324.kirastream.data.offline.AnimeOfflineManager
 import io.github.red060324.kirastream.data.offline.KiraAnimeDownloadService
 import io.github.red060324.kirastream.data.offline.KiraAnimeDownloaderFactory
@@ -64,6 +69,25 @@ import io.github.red060324.kirastream.domain.repository.AiRepository
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
 import io.github.red060324.kirastream.domain.repository.DanmakuRepository
 import io.github.red060324.kirastream.domain.repository.SyncRepository
+import io.github.red060324.kirastream.music.catalog.KgCatalogPlatform
+import io.github.red060324.kirastream.music.catalog.KwCatalogPlatform
+import io.github.red060324.kirastream.music.catalog.MgCatalogPlatform
+import io.github.red060324.kirastream.music.catalog.MusicCatalogService
+import io.github.red060324.kirastream.music.catalog.TxCatalogPlatform
+import io.github.red060324.kirastream.music.catalog.WyCatalogPlatform
+import io.github.red060324.kirastream.music.domain.MusicDomainId
+import io.github.red060324.kirastream.music.domain.MusicStorageRegistration
+import io.github.red060324.kirastream.music.lyrics.LrclibClient
+import io.github.red060324.kirastream.music.lyrics.MusicLyricsRepository
+import io.github.red060324.kirastream.music.offline.MusicOfflineManager
+import io.github.red060324.kirastream.music.offline.createPlatformMusicOfflineFilePort
+import io.github.red060324.kirastream.music.port.JsSandboxPort
+import io.github.red060324.kirastream.music.port.LxScriptStore
+import io.github.red060324.kirastream.music.port.MusicPlaylistStore
+import io.github.red060324.kirastream.music.port.MusicPreferences
+import io.github.red060324.kirastream.music.provider.LxScriptProvider
+import io.github.red060324.kirastream.music.provider.MusicHttpGuard
+import io.github.red060324.kirastream.music.provider.QuickJsSandboxAdapter
 import io.github.red060324.kirastream.ui.player.KiraMediaCache
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
@@ -204,12 +228,101 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
         SimpleCache(dir, NoOpCacheEvictor(), standaloneDatabaseProvider)
     }
 
+    val onlineMusicCacheEvictor: DynamicLruCacheEvictor by lazy {
+        val savedMb = keyValueStore.getInt(
+            StreamCacheQuotaPresets.preferenceKey(MusicDomainId),
+            (StreamCacheQuotaPresets.DEFAULT_BYTES / (1024L * 1024L)).toInt(),
+        )
+        DynamicLruCacheEvictor(StreamCacheQuotaPresets.clampToValidBytes(savedMb.toLong() * 1024L * 1024L))
+    }
+
+    val onlineMusicCache: SimpleCache by lazy {
+        val dir = storagePaths.streamCacheDir(MusicDomainId).apply { mkdirs() }
+        SimpleCache(dir, onlineMusicCacheEvictor, standaloneDatabaseProvider)
+    }
+
     val localDatabase: KiraLocalDatabase by lazy {
-        Room.databaseBuilder(
-            applicationContext,
-            KiraLocalDatabase::class.java,
-            KiraLocalDatabase.DB_NAME,
-        ).build()
+        KiraLocalDatabase.build(applicationContext)
+    }
+
+    val musicPreferences: MusicPreferences by lazy {
+        MusicPreferences(keyValueStore)
+    }
+
+    val musicPlaylistStore: MusicPlaylistStore by lazy {
+        RoomMusicPlaylistStore(localDatabase.musicPlaylistDao())
+    }
+
+    val lxScriptStore: LxScriptStore by lazy {
+        RoomLxScriptStore(localDatabase.musicLxScriptDao())
+    }
+
+    /**
+     * Strictly lazy sandbox factory: NEVER loads QuickJs native `.so` during [onCreate],
+     * protecting `:app` Robolectric unit tests while allowing clean test-double injection.
+     */
+    @Volatile
+    var jsSandboxFactoryOverride: (() -> JsSandboxPort)? = null
+
+    val jsSandboxPort: JsSandboxPort by lazy {
+        jsSandboxFactoryOverride?.invoke() ?: QuickJsSandboxAdapter()
+    }
+
+    private val musicCatalogHttpClient: HttpClient by lazy {
+        createPlatformHttpClient(connectTimeoutMs = 10_000L, socketTimeoutMs = 15_000L)
+    }
+
+    val musicCatalogService: MusicCatalogService by lazy {
+        MusicCatalogService(
+            listOf(
+                WyCatalogPlatform(musicCatalogHttpClient),
+                TxCatalogPlatform(musicCatalogHttpClient),
+                KwCatalogPlatform(musicCatalogHttpClient),
+                KgCatalogPlatform(musicCatalogHttpClient),
+                MgCatalogPlatform(musicCatalogHttpClient),
+            ),
+        )
+    }
+
+    val lxScriptProvider: LxScriptProvider by lazy {
+        LxScriptProvider(
+            scriptStore = lxScriptStore,
+            sandboxProvider = { jsSandboxPort },
+            preferences = musicPreferences,
+        )
+    }
+
+    val musicLyricsRepository: MusicLyricsRepository by lazy {
+        MusicLyricsRepository(
+            lrclibClient = LrclibClient(
+                httpClient = musicCatalogHttpClient,
+                appVersion = BuildConfig.VERSION_NAME,
+            ),
+            platformLyricsLookup = { track -> musicCatalogService.fetchPlatformLyrics(track) },
+            diskCache = AndroidLyricsDiskCache { storagePaths.subCacheDir(MusicDomainId, "lyrics") },
+        )
+    }
+
+    val musicOfflineManager: MusicOfflineManager by lazy {
+        MusicOfflineManager(
+            store = offlineDownloadStore,
+            filePort = createPlatformMusicOfflineFilePort(storagePaths.offlineDir(MusicDomainId).absolutePath),
+            sourceProvider = lxScriptProvider,
+            httpClient = MusicHttpGuard.createCookieFreeClient(),
+            scope = appScope,
+        )
+    }
+
+    val musicPlaybackController: MusicPlaybackController by lazy {
+        MusicPlaybackController(
+            sourceProvider = lxScriptProvider,
+            lyricsRepository = musicLyricsRepository,
+            offlineManager = musicOfflineManager,
+            preferences = musicPreferences,
+            mediaFocusCoordinator = mediaFocusCoordinator,
+            backend = ServiceBackedMusicPlayerBackend(applicationContext),
+            scope = appScope,
+        )
     }
 
     val offlineDownloadStore: OfflineDownloadStore by lazy {
@@ -295,15 +408,12 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
     }
 
     val musicImageLoader: ImageLoader by lazy {
-        buildDomainImageLoader(MUSIC_DOMAIN_ID, StorageDomainRegistration.DEFAULT_COVER_LIMIT_BYTES)
+        buildDomainImageLoader(MusicDomainId, MusicStorageRegistration.defaultCoverLimitBytes)
     }
 
     val storageRegistrations: List<StorageDomainRegistration> = listOf(
         AnimeStorageRegistration,
-        StorageDomainRegistration(
-            domainId = MUSIC_DOMAIN_ID,
-            displayName = "音乐",
-        ),
+        MusicStorageRegistration,
     )
 
     val domainStorageManager: AndroidDomainStorageManager by lazy {
@@ -320,13 +430,13 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
                     imageLoader = animeImageLoader,
                     offlineEngine = animeOfflineManager,
                 ),
-                MUSIC_DOMAIN_ID to DomainStorageBinding(
-                    registration = storageRegistrations[1],
-                    streamCache = null,
-                    streamEvictor = null,
+                MusicDomainId to DomainStorageBinding(
+                    registration = MusicStorageRegistration,
+                    streamCache = onlineMusicCache,
+                    streamEvictor = onlineMusicCacheEvictor,
                     catalogTtlCache = null,
                     imageLoader = musicImageLoader,
-                    offlineEngine = null, // M1: music offline engine arrives in M2
+                    offlineEngine = musicOfflineManager,
                 ),
             ),
         )
@@ -391,6 +501,6 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
     }
 
     companion object {
-        val MUSIC_DOMAIN_ID: DomainId = DomainId("music")
+        val MUSIC_DOMAIN_ID: DomainId = MusicDomainId
     }
 }

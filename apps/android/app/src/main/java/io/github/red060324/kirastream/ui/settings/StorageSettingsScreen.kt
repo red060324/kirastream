@@ -36,6 +36,7 @@ import io.github.red060324.kirastream.core.domain.model.DomainId
 import io.github.red060324.kirastream.core.domain.model.StreamCacheQuotaPresets
 import io.github.red060324.kirastream.data.storage.AndroidDomainStorageManager
 import io.github.red060324.kirastream.ui.designsystem.KiraPreferenceGroupHeader
+import io.github.red060324.kirastream.ui.music.LocalMiniPlayerBottomPadding
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -54,6 +55,7 @@ fun StorageSettingsContent(
         )
     }
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val miniPlayerPadding = LocalMiniPlayerBottomPadding.current
 
     LaunchedEffect(viewModel) {
         viewModel.refresh()
@@ -64,15 +66,9 @@ fun StorageSettingsContent(
             .fillMaxSize()
             .padding(innerPadding)
             .verticalScroll(rememberScrollState())
-            .padding(bottom = 24.dp),
+            .padding(bottom = 24.dp + miniPlayerPadding),
     ) {
-        KiraPreferenceGroupHeader("对称分域存储与离线管理")
-        Text(
-            text = "各业务域离线媒体、在线流缓存与封面目录物理隔离；清理临时缓存绝不删除追番、历史、红心、歌单或已下载内容。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-        )
+        KiraPreferenceGroupHeader("分域存储")
 
         state.feedbackMessage?.let { msg ->
             Surface(
@@ -80,7 +76,7 @@ fun StorageSettingsContent(
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
             ) {
                 Text(
                     text = msg,
@@ -113,7 +109,7 @@ fun StorageSettingsContent(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "合计 ${formatStorageSize(card.usage.totalBytes)}",
+                            text = formatStorageSize(card.usage.totalBytes),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -130,9 +126,9 @@ fun StorageSettingsContent(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("离线下载", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                             val offlineSubtitle = if (card.hasOfflineEngine) {
-                                "${formatStorageSize(card.usage.offlineBytes)} · ${card.usage.offlineItemCount} 项（独立持久化，清缓存不删除）"
+                                "${formatStorageSize(card.usage.offlineBytes)} · ${card.usage.offlineItemCount} 项"
                             } else {
-                                "${formatStorageSize(card.usage.offlineBytes)} · M2 开放离线能力"
+                                "${formatStorageSize(card.usage.offlineBytes)} · 暂未启用离线能力"
                             }
                             Text(
                                 text = offlineSubtitle,
@@ -155,8 +151,11 @@ fun StorageSettingsContent(
                     // 2. Online stream cache & adjustable quota
                     Text("在线流缓存上限", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                     Text(
-                        text = "当前占用 ${formatStorageSize(card.usage.streamCacheBytes)} / 上限 ${formatQuotaPresetLabel(card.streamQuotaBytes)}" +
-                            if (card.hasOfflineEngine) "（修改后即时生效）" else "（上限已独立保存，M2 流引擎接入后生效）",
+                        text = if (card.hasStreamCache) {
+                            "${formatStorageSize(card.usage.streamCacheBytes)} / ${formatQuotaPresetLabel(card.streamQuotaBytes)}"
+                        } else {
+                            "${formatStorageSize(card.usage.streamCacheBytes)} / ${formatQuotaPresetLabel(card.streamQuotaBytes)} · 暂未接入流缓存"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -177,16 +176,16 @@ fun StorageSettingsContent(
 
                     HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp))
 
-                    // 3. Cover & catalog cache + clear temporary cache button
+                    // 3. Cover & metadata cache + clear temporary cache button
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("封面与目录缓存", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text("临时缓存", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                             Text(
-                                text = "占用 ${formatStorageSize(card.usage.metaCoverBytes)}",
+                                text = formatStorageSize(card.usage.metaCoverBytes),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

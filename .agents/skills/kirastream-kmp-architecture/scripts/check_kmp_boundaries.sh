@@ -59,6 +59,12 @@ for mod_dir in apps/android/core-*; do
           echo "❌ $rules_file must explicitly keep io.github.red060324.kirastream.core.**\$\$serializer and serializer(...)"
           FAIL=1
         fi
+      elif [ "$(basename "$mod_dir")" = "core-music" ]; then
+        if ! grep -Fq 'io.github.red060324.kirastream.music.**$$serializer' "$rules_file" || \
+           ! grep -Fq 'serializer(...)' "$rules_file"; then
+          echo "❌ $rules_file must explicitly keep io.github.red060324.kirastream.music.**\$\$serializer and serializer(...)"
+          FAIL=1
+        fi
       fi
     fi
   fi

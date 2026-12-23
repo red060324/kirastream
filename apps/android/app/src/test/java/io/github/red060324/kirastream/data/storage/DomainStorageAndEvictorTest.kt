@@ -442,7 +442,8 @@ class DomainStorageAndEvictorTest {
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("storage_offline_entry_anime").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithTag("storage_domain_music").performScrollTo().assertIsDisplayed()
-            composeRule.onNodeWithText("0 B · M2 开放离线能力", substring = true).performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("暂未启用离线能力", substring = true).performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("M2", substring = true).assertDoesNotExist()
             composeRule.onNodeWithTag("storage_offline_entry_music").assertDoesNotExist()
 
             // Simulate unremovable file by removing write permission on parent dir (POSIX)

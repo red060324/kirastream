@@ -19,17 +19,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,17 +43,16 @@ import io.github.red060324.kirastream.ui.designsystem.previewUrl
 /**
  * Relations Tab:
  * - Related Anime (series cross-navigation to target anime detail)
- * - Original Soundtracks (OP/ED/OST metadata display; M1 shows explicit M2 preview notice, zero fake playback).
+ * - Original Soundtracks (OP/ED/OST direct preview via app-shell callback; zero `:core-music` dependency here).
  */
 @Composable
 fun DetailRelationsTab(
     state: SectionLoadState<RelatedSubject>,
     onRetry: () -> Unit,
     onOpenRelatedAnime: (Long) -> Unit,
+    onPreviewRelatedMusic: (RelatedSubject) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    var ostNotice by remember { mutableStateOf<String?>(null) }
-
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -89,38 +84,12 @@ fun DetailRelationsTab(
                 if (state.items.isEmpty()) {
                     KiraStateView(
                         icon = Icons.Rounded.Movie,
-                        title = "暂无关联番剧或原声音乐",
-                        subtitle = "Bangumi 暂未收录该作品的相关条目",
+                        title = "暂无关联番剧或原声",
+                        subtitle = "未收录相关条目",
                     )
                 } else {
                     val animeList = state.items.filter { it.kind == RelatedSubjectKind.ANIME }
                     val musicList = state.items.filter { it.kind == RelatedSubjectKind.MUSIC }
-
-                    ostNotice?.let { msg ->
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 10.dp)
-                                .testTag("detail_ost_m2_notice"),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = msg,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                TextButton(onClick = { ostNotice = null }) {
-                                    Text("知道了")
-                                }
-                            }
-                        }
-                    }
 
                     if (animeList.isNotEmpty()) {
                         Text(
@@ -143,7 +112,7 @@ fun DetailRelationsTab(
 
                     if (musicList.isNotEmpty()) {
                         Text(
-                            text = "原声音乐 · OP / ED / OST (${musicList.size})",
+                            text = "原声音乐 (${musicList.size})",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -153,9 +122,7 @@ fun DetailRelationsTab(
                                 RelationCard(
                                     item = item,
                                     isMusic = true,
-                                    onClick = {
-                                        ostNotice = "「${item.displayTitle}」原声直连试听将于下一阶段（M2 音乐引擎）开放。"
-                                    },
+                                    onClick = { onPreviewRelatedMusic(item) },
                                 )
                             }
                         }
@@ -218,12 +185,18 @@ private fun RelationCard(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = buildString {
-                        append(item.relation.ifBlank { if (isMusic) "原声音乐" else "相关番剧" })
-                        if (isMusic) append(" · M2 开放直连试听")
-                    },
+                    text = item.relation.ifBlank { if (isMusic) "原声" else "相关番剧" },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (isMusic) {
+                Spacer(modifier = Modifier.width(8.dp))
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "试听原声",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp),
                 )
             }
         }

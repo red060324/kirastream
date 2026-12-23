@@ -1,0 +1,42 @@
+# M2 Baseline, Bytecode & External Protocol Audit
+
+## 1. Repository Baseline (`cac436a655a9cd905edaff0cdf72c940a4da5f4d`, v1.6.0 / M1)
+- `make test-quick`:
+  - `go vet ./...`: PASS
+  - `go test -race -ldflags="-linkmode=external" -count=1 ./...`: PASS (6 packages: `acfilter`, `rag`, `spoiler`, `repository`, `service`, `transport`)
+  - `npm run typecheck`: PASS (`@kirastream/shared-types`, `@kirastream/admin`, `@kirastream/desktop`)
+- `bash .agents/skills/kirastream-kmp-architecture/scripts/check_kmp_boundaries.sh`: PASS
+- Existing Kotlin unit test baseline across `apps/android` (`:core-common`, `:core-anime`, `:app`):
+  - `45` test files, `151` `@Test` methods (counted from `apps/android/**/src/*Test/**/*.kt` and `apps/android/**/src/test/**/*.kt`).
+
+## 2. Media3 1.5.1 & QuickJS-Kt 1.0.0-alpha13 Bytecode Audit (`javap -c -p`)
+- `androidx.media3.session.MediaNotificationManager.startForeground(MediaNotification)` (from `media3-session-1.5.1-runtime.jar`):
+  - Invokes `ContextCompat.startForegroundService(context, startSelfIntent)` followed by `Util.setForegroundServiceNotification(mediaSessionService, id, notification, 2 /* FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK */, "mediaPlayback")`.
+  - Conclusion: under `targetSdk = 35`, `AndroidManifest.xml` MUST declare `android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK` and `<service android:foregroundServiceType="mediaPlayback">` with `androidx.media3.session.MediaSessionService` intent-filter.
+- `androidx.media3.exoplayer.offline.DefaultDownloadIndex` (from `media3-exoplayer-1.5.1-api.jar`):
+  - Constructors: `DefaultDownloadIndex(DatabaseProvider)` (empty name prefix -> table `ExoPlayerDownloads`) and `DefaultDownloadIndex(DatabaseProvider, String name)`.
+  - Conclusion: opening a second `DownloadManager` with default `DefaultDownloadIndex(standaloneDatabaseProvider)` would collide on `ExoPlayerDownloads`; progressive music files avoid both table collision and a second `dataSync` `DownloadService` by downloading directly via resumable HTTP Range into `filesDir/offline/music/tracks/` while recording state in existing Room `offline_downloads` (`domainId = "music"`).
+- `com.dokar.quickjs.QuickJs` (from `quickjs-kt-jvm-1.0.0-alpha13.jar`):
+  - Exposes `memoryLimit` and `maxStackSize`, but provides **no** `setInterruptHandler` / native sync execution interrupt hook.
+  - `QuickJs.close()` uses busy-wait spin loops (`while (!jobsMutex.tryLock()) {}` / `while (!jsMutex.tryLock()) {}`). Therefore `withTimeout` + `lx.request` cancellation only bounds **async/I/O suspension**; synchronous JS infinite loops cannot be preempted and callers MUST NOT invoke `close()` on a wedged instance still holding `jsMutex` (must isolate per-instance single-thread executor and only `close()` once evaluation completes/cancels cleanly).
+
+## 3. LRCLIB Public API Probe (`2026-12-23`)
+- Command: `curl -sS -m 8 -H "User-Agent: kirastream/kirastream-desktop/1.6.0 (https://github.com/red060324/kirastream)" "https://lrclib.net/api/search?track_name=Seishun+Complex&artist_name=Kessoku+Band"`
+- Observed: HTTP 200, JSON array of 8 matches. First record keys observed: `id`, `name`, `trackName`, `artistName`, `albumName`, `duration` (`203.626667` float seconds), `instrumental` (`false`), `hasWordSync` (`true`), `plainLyrics`, `syncedLyrics` (`[00:12.77] ...`), `lyricsfile`.
+- Conclusion: DTO decoding MUST enable `ignoreUnknownKeys = true`, accept `Double` duration (seconds), and support nullable `syncedLyrics`/`plainLyrics` plus `instrumental = true`.
+
+## 4. LX Music v2 Primary-Source Protocol Audit (`lyswhut/lx-music-mobile` @ `c7ea485b7c4009fb708c043b4003269ddbe1b54f`)
+- `android/app/src/main/assets/script/user-api-preload.js` & `lyswhut/lx-music-desktop` `src/main/modules/userApi/renderer/preload.js`:
+  - Namespace: `globalThis.lx` (`version: '2.0.0'`, `env`, `currentScriptInfo`, `EVENT_NAMES = { request, inited, updateAlert }`, `on`, `send`, `request(url, { method, timeout, headers, body, form, formData, binary }, callback) -> cancelFn`).
+  - `utils.crypto`: `aesEncrypt(buffer, mode ['aes-128-cbc'|'aes-128-ecb'], key, iv)`, `rsaEncrypt(buffer, key [NoPadding])`, `randomBytes(size)`, `md5(str)`.
+  - `utils.buffer`: `from(input, encoding ['utf8'|'base64'|'hex'])`, `bufToString(buf, format ['utf8'|'base64'|'hex'|'binary'])`.
+  - `utils.zlib` (desktop): `inflate(buf) -> Promise`, `deflate(data) -> Promise`.
+  - `inited` payload: `{ sources: { wy|tx|kw|kg|mg: { type: 'music', actions: ['musicUrl', ...], qualitys: ['128k','320k','flac','flac24bit'] } } }`.
+  - `request` action payload: `{ source, action: 'musicUrl'|'lyric'|'pic', info: { type: quality, musicInfo } }`; `musicUrl` must resolve to `^https?:` URL (<=2048 chars).
+- `src/utils/musicSdk/{wy,tx,kw,kg,mg}`:
+  - Confirmed LX custom `.js` scripts only resolve playback URLs (and optionally `lyric`/`pic`); search, leaderboards/charts, discover playlists, and playlist import are handled by per-platform metadata adapters carrying platform-specific identifiers:
+    - `wy`: `songmid` (numeric track id), eapi AES-128-ECB + MD5
+    - `tx`: `songmid` (`mid`), `songId`, `strMediaMid`, `albumMid`, `u.y.qq.com/cgi-bin/musics.fcg` with `zzcSign`
+    - `kw`: `songmid` (`rid`), `search.kuwo.cn` / `nplserver.kuwo.cn` (HTTP, permitted by existing `network_security_config.xml`)
+    - `kg`: `hash` (`FileHash`/`HQFileHash`/`SQFileHash`/`ResFileHash`), `songmid` (`Audioid`), `albumId`, `songsearch.kugou.com`
+    - `mg`: `copyrightId`, `songmid`, MD5 signature

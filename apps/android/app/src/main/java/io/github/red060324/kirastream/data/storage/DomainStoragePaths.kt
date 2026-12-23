@@ -31,6 +31,9 @@ class DomainStoragePaths(
 
     fun coversCacheDir(domainId: DomainId): File =
         File(metaCoverDir(domainId), "covers")
+
+    fun subCacheDir(domainId: DomainId, name: String): File =
+        File(metaCoverDir(domainId), name)
 }
 
 /**
