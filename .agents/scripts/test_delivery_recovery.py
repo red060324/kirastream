@@ -27,12 +27,16 @@ class Recovery(unittest.TestCase):
                     return io.BytesIO(json.dumps(response).encode())
 
                 with patch.object(ota,"Path",return_value=path), patch.object(ota.os,"fchown"), \
+                        patch.object(ota,"current_api_image",return_value="registry.example/kirastream-api@sha256:abc123"), \
                         patch.object(ota.subprocess,"check_call") as restart, \
                         patch.object(ota.time,"sleep") as wait, patch.object(ota,"urlopen",read):
                     with self.assertRaisesRegex(RuntimeError,"health check failed"):
                         ota.apply(version,notes)
                     self.assertEqual(wait.call_count,20)
                     self.assertEqual(restart.call_count,2)
+                    for call in restart.call_args_list:
+                        self.assertEqual(call.kwargs["env"].get("KIRASTREAM_IMAGE"),
+                                         "registry.example/kirastream-api@sha256:abc123")
                     self.assertEqual(path.read_text(),old)
                     response = good
                     ota.apply(version,notes)

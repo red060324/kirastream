@@ -49,8 +49,13 @@ interface Media3DownloadGateway {
 
 @OptIn(UnstableApi::class)
 class RealMedia3DownloadGateway(
-    private val downloadManager: DownloadManager,
+    private val downloadManagerProvider: () -> DownloadManager,
 ) : Media3DownloadGateway {
+    constructor(downloadManager: DownloadManager) : this({ downloadManager })
+
+    private val downloadManager: DownloadManager
+        get() = downloadManagerProvider()
+
     override fun addDownload(request: DownloadRequest) {
         downloadManager.addDownload(request)
     }

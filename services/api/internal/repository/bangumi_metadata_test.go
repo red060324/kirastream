@@ -247,11 +247,14 @@ func (f *fakeDatasetProvider) SearchAnimes(_ context.Context, _ string, _ int) (
 }
 
 func TestBangumiMetadataAndMultiProviderRouting(t *testing.T) {
+	var mu sync.Mutex
 	var capturedSearchPayload map[string]any
 	var capturedUA string
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		capturedUA = r.Header.Get("User-Agent")
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v0/subjects/1001":
@@ -284,7 +287,11 @@ func TestBangumiMetadataAndMultiProviderRouting(t *testing.T) {
 			})
 			_ = json.NewEncoder(w).Encode(chars)
 		case r.Method == http.MethodPost && r.URL.Path == "/v0/search/subjects":
-			_ = json.NewDecoder(r.Body).Decode(&capturedSearchPayload)
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			mu.Lock()
+			capturedSearchPayload = payload
+			mu.Unlock()
 			_, _ = w.Write([]byte(`{"total":1,"data":[{"id":555,"name":"SciFi","name_cn":"科幻名作","rank":28,"rating":{"score":8.6,"total":4200}}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/calendar":
 			_, _ = w.Write([]byte(`[{"weekday":{"id":1,"cn":"星期一"},"items":[{"id":777,"name":"Cal","name_cn":"日历番","rank":45,"rating":{"score":8.0,"total":100}}]}]`))
@@ -327,10 +334,14 @@ func TestBangumiMetadataAndMultiProviderRouting(t *testing.T) {
 	if err != nil || len(tagItems) != 1 || tagItems[0].Rank != 28 {
 		t.Fatalf("expected top-level rank=28 from tag search, got items=%+v err=%v", tagItems, err)
 	}
-	if !strings.Contains(strings.ToLower(capturedUA), "kirastream") {
-		t.Fatalf("expected compliant kirastream User-Agent, got %q", capturedUA)
+	mu.Lock()
+	gotUA := capturedUA
+	gotPayload := capturedSearchPayload
+	mu.Unlock()
+	if !strings.Contains(strings.ToLower(gotUA), "kirastream") {
+		t.Fatalf("expected compliant kirastream User-Agent, got %q", gotUA)
 	}
-	filter, _ := capturedSearchPayload["filter"].(map[string]any)
+	filter, _ := gotPayload["filter"].(map[string]any)
 	if _, hasRank := filter["rank"]; hasRank {
 		t.Fatalf("tag search must NOT inject rank filter: %+v", filter)
 	}
@@ -359,5 +370,43 @@ func TestBangumiMetadataAndMultiProviderRouting(t *testing.T) {
 	cal, err := bgm.FetchCalendar(context.Background())
 	if err != nil || len(cal) != 1 || cal[0].Items[0].Rank != 45 {
 		t.Fatalf("expected calendar rank=45, got cal=%+v err=%v", cal, err)
+	}
+}
+
+func TestBangumiClient_FetchAnimeDetailFetchesSubjectAndEpisodesConcurrently(t *testing.T) {
+	// Barrier proves /v0/subjects/{id} and /v0/episodes page 0 are in-flight simultaneously.
+	arrived := make(chan string, 2)
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0/subjects/2001":
+			arrived <- "subject"
+			<-release
+			_, _ = w.Write([]byte(`{"id":2001,"name":"Parallel","name_cn":"并行详情番","date":"2026-01-01","rating":{"score":8.8,"total":500,"rank":15}}`))
+		case "/v0/episodes":
+			arrived <- "episodes"
+			<-release
+			_, _ = w.Write([]byte(`{"total":2,"data":[{"id":1,"type":0,"sort":1,"ep":1,"name":"EP1","name_cn":"第1话"},{"id":2,"type":0,"sort":2,"ep":2,"name":"EP2","name_cn":"第2话"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	go func() {
+		<-arrived
+		<-arrived
+		close(release)
+	}()
+
+	bgm := repository.NewBangumiClient(ts.URL, "", ts.Client())
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	detail, err := bgm.FetchAnimeDetail(ctx, 2001)
+	if err != nil {
+		t.Fatalf("concurrent FetchAnimeDetail failed: %v", err)
+	}
+	if detail.Anime.Rank != 15 || len(detail.Episodes) != 2 {
+		t.Fatalf("unexpected detail: rank=%d episodes=%d", detail.Anime.Rank, len(detail.Episodes))
 	}
 }

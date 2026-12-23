@@ -659,4 +659,31 @@ class AnimeOfflineDownloadTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun lazyDownloadGateway_doesNotInitDownloadManagerWhenOnlyObservingRoom() = runBlocking {
+        val roomDb = Room.inMemoryDatabaseBuilder(app(), KiraLocalDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val store = RoomOfflineDownloadStore(roomDb.offlineDownloadDao())
+        val initCalled = AtomicBoolean(false)
+        val lazyGateway = RealMedia3DownloadGateway {
+            initCalled.set(true)
+            error("DownloadManager must not be initialized when DetailScreen only observes Room")
+        }
+        try {
+            val manager = AnimeOfflineManager(
+                store = store,
+                manifestsDir = Files.createTempDirectory("kira_lazy_gw_").toFile(),
+                sniffCoordinator = SniffPriorityCoordinator(),
+                sniffResolver = { CandidateResult.PageFailure },
+                gateway = lazyGateway,
+            )
+            val items = manager.observeAnimeDownloads(400602L).first()
+            assertTrue(items.isEmpty())
+            assertFalse("DownloadManager/SimpleCache must stay uninitialized during DetailScreen Room observe", initCalled.get())
+        } finally {
+            roomDb.close()
+        }
+    }
 }

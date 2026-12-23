@@ -52,15 +52,32 @@ def replace(path, content):
     os.replace(tmp.name, str(path))
 
 
+def current_api_image():
+    try:
+        image = subprocess.check_output(
+            ["docker", "inspect", "--format", "{{.Config.Image}}", "kirastream-api"],
+            timeout=10,
+            stderr=subprocess.DEVNULL,
+        ).decode("utf-8").strip()
+        return image or None
+    except Exception:
+        return None
+
+
 def apply(new, text):
     path = Path("/etc/kirastream.env")
     cmd = ["docker", "compose", "-f", "/opt/kirastream/docker-compose.ecs.yml",
            "up", "-d", "--force-recreate", "--no-deps", "api"]
+    compose_env = os.environ.copy()
+    if not compose_env.get("KIRASTREAM_IMAGE"):
+        running_image = current_api_image()
+        if running_image:
+            compose_env["KIRASTREAM_IMAGE"] = running_image
     old = path.read_text(encoding="utf-8")
     updated = render(old, new, text)
     replace(path, updated)
     try:
-        subprocess.check_call(cmd, timeout=120)
+        subprocess.check_call(cmd, env=compose_env, timeout=120)
         for _ in range(20):
             try:
                 def get(route):
@@ -76,7 +93,7 @@ def apply(new, text):
         raise RuntimeError("OTA health check failed")
     except Exception:
         replace(path, old)
-        subprocess.check_call(cmd, timeout=120)
+        subprocess.check_call(cmd, env=compose_env, timeout=120)
         raise
 
 
