@@ -27,6 +27,7 @@ class StorageSettingsViewModel(
                     usage = storageManager.inspectUsage(reg.domainId),
                     streamQuotaBytes = storageManager.getStreamQuotaBytes(reg.domainId),
                     hasOfflineEngine = storageManager.hasOfflineEngine(reg.domainId),
+                    hasStreamCache = storageManager.hasStreamCache(reg.domainId),
                 )
             }
             _uiState.update { it.copy(isLoading = false, domains = cards) }

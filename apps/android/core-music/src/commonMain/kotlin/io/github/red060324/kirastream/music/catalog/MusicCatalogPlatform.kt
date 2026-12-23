@@ -1,0 +1,183 @@
+package io.github.red060324.kirastream.music.catalog
+
+import io.github.red060324.kirastream.music.domain.AudioTrack
+import io.github.red060324.kirastream.music.domain.LyricsDocument
+import io.github.red060324.kirastream.music.domain.MusicChartSummary
+import io.github.red060324.kirastream.music.domain.MusicDiscoverPlaylist
+import io.github.red060324.kirastream.music.domain.MusicDomainException
+import io.github.red060324.kirastream.music.domain.MusicError
+import io.github.red060324.kirastream.music.domain.MusicPlatform
+import io.github.red060324.kirastream.music.domain.MusicSearchResult
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+
+data class ParsedExternalPlaylistRef(
+    val platform: MusicPlatform,
+    val playlistId: String,
+    val canonicalUrl: String,
+)
+
+data class ExternalPlaylistDetail(
+    val sourceCode: String,
+    val playlistId: String,
+    val name: String,
+    val coverUrl: String,
+    val tracks: List<AudioTrack>,
+)
+
+interface MusicCatalogPlatform {
+    val platform: MusicPlatform
+
+    suspend fun searchTracks(query: String, limit: Int = 25): List<AudioTrack>
+    suspend fun fetchDiscoverPlaylists(limit: Int = 18): List<MusicDiscoverPlaylist>
+    suspend fun fetchCharts(): List<MusicChartSummary>
+    suspend fun fetchChartTracks(chartId: String, limit: Int = 50): List<AudioTrack>
+    suspend fun fetchPlaylistDetail(playlistId: String): ExternalPlaylistDetail
+    suspend fun fetchLyrics(track: AudioTrack): LyricsDocument?
+}
+
+object ExternalPlaylistLinkParser {
+    private val WY_REGEX = Regex("""(?:music\.163\.com/(?:#/)?(?:playlist|m/playlist)\?[^#\s]*\bid=|wy:)(\d+)""", RegexOption.IGNORE_CASE)
+    private val TX_REGEX = Regex("""(?:y\.qq\.com/n/ryqq/playlist/|i\.y\.qq\.com/n2/m/share/details/taoge\.html\?[^#\s]*\bid=|tx:)(\d+)""", RegexOption.IGNORE_CASE)
+    private val KW_REGEX = Regex("""(?:kuwo\.cn/playlist_detail/|kw:)(\d+)""", RegexOption.IGNORE_CASE)
+    private val KG_REGEX = Regex("""(?:kugou\.com/yy/special/single/|kg:)([A-Za-z0-9_]+)""", RegexOption.IGNORE_CASE)
+    private val MG_REGEX = Regex("""(?:music\.migu\.cn/v3/music/playlist/|mg:)(\d+)""", RegexOption.IGNORE_CASE)
+    private val DIGITS_ONLY = Regex("""^\d{5,20}$""")
+
+    fun parse(rawInput: String, fallbackPlatform: MusicPlatform? = null): ParsedExternalPlaylistRef? {
+        val text = rawInput.trim()
+        if (text.isEmpty()) return null
+
+        WY_REGEX.find(text)?.let {
+            val id = it.groupValues[1]
+            return ParsedExternalPlaylistRef(MusicPlatform.WY, id, "https://music.163.com/#/playlist?id=$id")
+        }
+        TX_REGEX.find(text)?.let {
+            val id = it.groupValues[1]
+            return ParsedExternalPlaylistRef(MusicPlatform.TX, id, "https://y.qq.com/n/ryqq/playlist/$id")
+        }
+        KW_REGEX.find(text)?.let {
+            val id = it.groupValues[1]
+            return ParsedExternalPlaylistRef(MusicPlatform.KW, id, "https://www.kuwo.cn/playlist_detail/$id")
+        }
+        KG_REGEX.find(text)?.let {
+            val id = it.groupValues[1]
+            return ParsedExternalPlaylistRef(MusicPlatform.KG, id, "https://www.kugou.com/yy/special/single/$id.html")
+        }
+        MG_REGEX.find(text)?.let {
+            val id = it.groupValues[1]
+            return ParsedExternalPlaylistRef(MusicPlatform.MG, id, "https://music.migu.cn/v3/music/playlist/$id")
+        }
+        if (fallbackPlatform != null && DIGITS_ONLY.matches(text)) {
+            return ParsedExternalPlaylistRef(fallbackPlatform, text, "${fallbackPlatform.code}:$text")
+        }
+        return null
+    }
+}
+
+class MusicCatalogService(
+    platforms: List<MusicCatalogPlatform>,
+) {
+    private val platformMap: Map<MusicPlatform, MusicCatalogPlatform> =
+        platforms.associateBy { it.platform }
+
+    fun availablePlatforms(): List<MusicPlatform> = platformMap.keys.toList()
+
+    suspend fun searchAcrossPlatforms(
+        query: String,
+        targetPlatforms: List<MusicPlatform> = MusicPlatform.entries,
+        limitPerPlatform: Int = 20,
+    ): List<MusicSearchResult> = coroutineScope {
+        val clean = query.trim()
+        if (clean.isEmpty()) return@coroutineScope emptyList()
+        targetPlatforms.mapNotNull { platformMap[it] }.map { adapter ->
+            async {
+                try {
+                    MusicSearchResult(
+                        platform = adapter.platform,
+                        tracks = adapter.searchTracks(clean, limitPerPlatform),
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: MusicDomainException) {
+                    MusicSearchResult(platform = adapter.platform, error = e.error)
+                } catch (e: Throwable) {
+                    MusicSearchResult(
+                        platform = adapter.platform,
+                        error = MusicError.NetworkFailure(userMessage = "${adapter.platform.displayName}加载失败"),
+                    )
+                }
+            }
+        }.awaitAll()
+    }
+
+    suspend fun fetchDiscoverPlaylists(platform: MusicPlatform, limit: Int = 18): List<MusicDiscoverPlaylist> {
+        val adapter = platformMap[platform]
+            ?: throw MusicDomainException(MusicError.UnsupportedPlatform(platform.code))
+        return try {
+            adapter.fetchDiscoverPlaylists(limit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: MusicDomainException) {
+            throw e
+        } catch (e: Throwable) {
+            throw MusicDomainException(MusicError.NetworkFailure(userMessage = "${platform.displayName}推荐加载失败"), e)
+        }
+    }
+
+    suspend fun fetchCharts(platform: MusicPlatform): List<MusicChartSummary> {
+        val adapter = platformMap[platform]
+            ?: throw MusicDomainException(MusicError.UnsupportedPlatform(platform.code))
+        return try {
+            adapter.fetchCharts()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: MusicDomainException) {
+            throw e
+        } catch (e: Throwable) {
+            throw MusicDomainException(MusicError.NetworkFailure(userMessage = "${platform.displayName}榜单加载失败"), e)
+        }
+    }
+
+    suspend fun fetchChartTracks(platform: MusicPlatform, chartId: String, limit: Int = 50): List<AudioTrack> {
+        val adapter = platformMap[platform]
+            ?: throw MusicDomainException(MusicError.UnsupportedPlatform(platform.code))
+        return try {
+            adapter.fetchChartTracks(chartId, limit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: MusicDomainException) {
+            throw e
+        } catch (e: Throwable) {
+            throw MusicDomainException(MusicError.NetworkFailure(userMessage = "${platform.displayName}榜单详情加载失败"), e)
+        }
+    }
+
+    suspend fun fetchExternalPlaylist(platform: MusicPlatform, playlistId: String): ExternalPlaylistDetail {
+        val adapter = platformMap[platform]
+            ?: throw MusicDomainException(MusicError.UnsupportedPlatform(platform.code))
+        return try {
+            adapter.fetchPlaylistDetail(playlistId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: MusicDomainException) {
+            throw e
+        } catch (e: Throwable) {
+            throw MusicDomainException(MusicError.NetworkFailure(userMessage = "${platform.displayName}歌单解析失败"), e)
+        }
+    }
+
+    suspend fun fetchPlatformLyrics(track: AudioTrack): LyricsDocument? {
+        val platform = MusicPlatform.fromCode(track.key.sourceCode) ?: return null
+        val adapter = platformMap[platform] ?: return null
+        return try {
+            adapter.fetchLyrics(track)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
+}

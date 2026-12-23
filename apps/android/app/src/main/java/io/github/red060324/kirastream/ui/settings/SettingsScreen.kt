@@ -82,6 +82,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.imageLoader
 import io.github.red060324.kirastream.BuildConfig
+import io.github.red060324.kirastream.core.domain.model.DomainId
 import io.github.red060324.kirastream.data.local.CatalogTtlCache
 import io.github.red060324.kirastream.data.local.DeviceSettingsStore
 import io.github.red060324.kirastream.data.local.LocalLibraryStore
@@ -125,6 +126,7 @@ fun SettingsScreen(
     libraryStore: LocalLibraryStore,
     appUpdater: AppUpdater,
     onOpenRuleManager: () -> Unit,
+    onOpenMusicSources: () -> Unit = {},
     onOpenHistory: () -> Unit,
     onOpenSubSettings: (SettingsSubRoute) -> Unit,
 ) {
@@ -133,12 +135,13 @@ fun SettingsScreen(
     val stats by libraryStore.statsFlow.collectAsStateWithLifecycle()
     val updateState by appUpdater.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    var showMusicSourceGuidance by remember { mutableStateOf(false) }
+    val miniPlayerPadding = io.github.red060324.kirastream.ui.music.LocalMiniPlayerBottomPadding.current
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState()),
+            .verticalScroll(rememberScrollState())
+            .padding(bottom = miniPlayerPadding),
     ) {
         Text(
             text = "我的",
@@ -242,34 +245,9 @@ fun SettingsScreen(
             KiraPreferenceRow(
                 icon = Icons.Rounded.LibraryMusic,
                 title = "音乐音源与音质",
-                subtitle = "M2 阶段开放洛雪音源脚本与无损音质设置",
-                onClick = { showMusicSourceGuidance = true },
+                subtitle = "管理洛雪 .js 音源与默认音质",
+                onClick = onOpenMusicSources,
             )
-            if (showMusicSourceGuidance) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 6.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "音乐音源与音质配置将于下一阶段（M2）上线，当前已为您预留独立音乐存储与歌单入口。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.weight(1f),
-                        )
-                        TextButton(onClick = { showMusicSourceGuidance = false }) {
-                            Text("知道了")
-                        }
-                    }
-                }
-            }
 
             HorizontalDivider(
                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
@@ -428,7 +406,7 @@ fun SettingsDetailSubScreen(
     ruleEngine: KazumiRuleEngine,
     appUpdater: AppUpdater,
     onApiBaseUrlChanged: () -> Unit,
-    onOpenOfflineDownloads: () -> Unit = {},
+    onOpenOfflineDownloads: (DomainId) -> Unit = {},
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -725,7 +703,7 @@ fun SettingsDetailSubScreen(
                     StorageSettingsContent(
                         storageManager = app.domainStorageManager,
                         innerPadding = innerPadding,
-                        onOpenOfflineDownloads = { onOpenOfflineDownloads() },
+                        onOpenOfflineDownloads = { targetDomain -> onOpenOfflineDownloads(targetDomain) },
                         onClearMemoryCache = { app.sharedImageMemoryCache.clear() },
                     )
                 } else {

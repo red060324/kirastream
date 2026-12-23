@@ -1,0 +1,36 @@
+# M2 Isolated Multi-Module Gradle, QuickJS-Kt, MaterialKolor & Media3 Session Probe
+
+## Environment
+- Isolated scratch project (`/tmp/kira-m2-probe`, deleted after run; zero repository modifications)
+- OS: macOS Apple Silicon (no full Xcode)
+- JDK: OpenJDK 17.0.21.1
+- Gradle: 9.9.4
+- Android SDK: `$HOME/Library/Android/sdk` (`compileSdk = 35`, `minSdk = 26`, `targetSdk = 35`)
+
+## Versions Verified via Maven Metadata & Isolated Build
+- Toolchain (matching repo `libs.versions.toml`): AGP `8.7.3`, Kotlin/KMP `2.1.0`, KSP `2.1.0-1.0.29`, Compose BOM `2025.01.01`, Coroutines `1.10.1`, Serialization `1.7.3`, Room `2.7.0`, Media3 `1.5.1`
+- `io.github.dokar3:quickjs-kt:1.0.0-alpha13`
+  - Metadata check: compiled against `kotlin-stdlib:2.0.0` (compatible with Kotlin `2.1.0`). Newer `1.0.1`..`1.1.4` require Kotlin `2.3.0`..`2.4.21` and are incompatible with Kotlin `2.1.0`.
+  - Published targets: `android` (`release`), `jvm` (`desktop`), `iosArm64`, `iosSimulatorArm64` (all 4 KiraStream KMP targets).
+  - Android AAR native libs verified in Release APK: `arm64-v8a` (852 KB), `armeabi-v7a` (592 KB), `x86` (794 KB), `x86_64` (835 KB); bundles `proguard.txt` keeping `com.dokar.quickjs.QuickJs`, `QuickJsException`, `JsProperty`, `JsFunction`, `JsObject`, `kotlin.UByteArray`.
+- `com.materialkolor:material-kolor:2.0.1`
+  - Metadata check: compiled against `kotlin-stdlib:2.1.0` + Compose `1.7.3` (exact match for repo Kotlin `2.1.0` + Compose BOM `2025.01.01`). `2.0.2` uses Kotlin `2.1.10`; `2.1.x` uses `2.1.20`; `3.x`/`6.x` require Kotlin `2.2+` and Compose `1.9+`.
+  - API verified at compile time: `DynamicMaterialTheme(seedColor, useDarkTheme, style = PaletteStyle.TonalSpot)`.
+- `androidx.palette:palette:1.0.0`
+  - Pure Java AndroidX artifact (no Kotlin metadata mismatch). Note `palette:1.1.0` requires `kotlin-stdlib:2.2.20` and is incompatible with Kotlin `2.1.0`.
+- `androidx.media3:media3-session:1.5.1`
+  - Exact match with repo `media3 = "1.5.1"`.
+
+## Runtime Findings & Traps Discovered by Probe
+1. **Destructured `globalThis.lx` binding**: Community LX `.js` scripts invoke `const { EVENT_NAMES, on, send, request } = globalThis.lx; on(...)`. Initial probe using `this._reqHandler` failed with `QuickJsException: TypeError: not a function`; switching bootstrap to lexical closure variables (`let reqHandler = null`) resolved it cleanly.
+2. **Async Promise bridging in `quickjs-kt:1.0.0-alpha13`**: `qjs.evaluate<String?>("(async () => ...)()")` awaits microtasks/async functions but returns the JS Promise wrapper string (`Promise { <state>: "fulfilled" }`) rather than unwrapping the resolved string. Bridging results via a synchronous host callback (`__host_response(ok, payload)`) completing a Kotlin `CompletableDeferred` resolved the exact URL (`https://cdn.example.test/track.flac?...`) in 18 ms.
+3. **Android host JVM `testDebugUnitTest` vs `desktopTest`**: `quickjs-kt-android` packages Android Bionic `.so` only, not macOS/Linux host JVM natives. Calling `QuickJs.create()` inside `commonTest` failed `:core-music:testDebugUnitTest` with `NoClassDefFoundError` (`ExceptionInInitializerError` on `com.dokar.quickjs.QuickJs`). Moving real QuickJS runtime tests to `desktopTest` (which uses `quickjs-kt-jvm` host natives) while keeping `commonTest` on a fake `JsSandboxPort` made both `:core-music:desktopTest` and `:core-music:testDebugUnitTest` pass.
+4. **Error isolation**: Throwing an uncaught JS `Error` inside `QuickJs` surfaced as `QuickJsException` and closed cleanly without host process crash.
+
+## Final Command & Observed Result
+`ANDROID_HOME="$HOME/Library/Android/sdk" gradle :core-music:desktopTest :core-music:testDebugUnitTest :core-music:compileKotlinIosArm64 :core-music:compileKotlinIosSimulatorArm64 :app:assembleDebug :app:assembleRelease --no-daemon`
+- Exit code: `0`
+- Summary: `BUILD SUCCESSFUL in 33s` (149 tasks; `:core-music:desktopTest`, `:core-music:testDebugUnitTest`, `:core-music:compileKotlinIosArm64`, `:core-music:compileKotlinIosSimulatorArm64`, `:app:kspDebugKotlin`, `:app:assembleDebug`, `:app:kspReleaseKotlin`, `:app:minifyReleaseWithR8`, `:app:assembleRelease` all PASS; Release APK size 3.9 MB including 4-ABI `libquickjs.so`).
+
+## Limitations
+- Local probe used Gradle 9.9.4 on macOS (without Xcode runtime); Ubuntu CI (Gradle 8.10.2, `-Xmx2048m`) and real Android device `MediaSessionService` / `libquickjs.so` execution remain to be verified in CI/device runs.

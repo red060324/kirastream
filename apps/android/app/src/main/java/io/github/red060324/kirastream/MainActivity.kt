@@ -7,23 +7,26 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.red060324.kirastream.data.music.KiraMusicService
 import io.github.red060324.kirastream.ui.navigation.KiraNavGraph
 import io.github.red060324.kirastream.ui.theme.KiraStreamTheme
 import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
     private val pendingWatchRoomFlow = MutableStateFlow<String?>(null)
+    private val pendingMusicRestoreSeqFlow = MutableStateFlow(0L)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        extractWatchRoomFromIntent(intent)
+        handleIncomingIntent(intent)
 
         val app = application as KiraStreamApp
         setContent {
             val appContainer by app.containerFlow.collectAsStateWithLifecycle()
             val settings by app.settingsStore.settingsFlow.collectAsStateWithLifecycle()
             val pendingRoomCode by pendingWatchRoomFlow.collectAsStateWithLifecycle()
+            val pendingMusicRestoreSeq by pendingMusicRestoreSeqFlow.collectAsStateWithLifecycle()
             KiraStreamTheme(
                 themeMode = settings.themeMode,
                 themeSeed = settings.themeSeed,
@@ -44,6 +47,8 @@ class MainActivity : ComponentActivity() {
                     appUpdater = app.appUpdater,
                     pendingWatchRoomCode = pendingRoomCode,
                     onConsumeWatchRoomCode = { pendingWatchRoomFlow.value = null },
+                    pendingMusicRestoreSeq = pendingMusicRestoreSeq,
+                    onConsumeMusicRestore = { pendingMusicRestoreSeqFlow.value = 0L },
                     onApiBaseUrlChanged = { app.reloadContainer() },
                 )
             }
@@ -53,11 +58,18 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        extractWatchRoomFromIntent(intent)
+        handleIncomingIntent(intent)
     }
 
-    private fun extractWatchRoomFromIntent(intent: Intent?) {
-        val uri = intent?.data ?: return
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getBooleanExtra(KiraMusicService.EXTRA_RESTORE_MUSIC_PLAYER, false) ||
+            intent.action == KiraMusicService.ACTION_RESTORE_MUSIC_PLAYER
+        ) {
+            pendingMusicRestoreSeqFlow.value = System.nanoTime()
+            intent.removeExtra(KiraMusicService.EXTRA_RESTORE_MUSIC_PLAYER)
+        }
+        val uri = intent.data ?: return
         if (uri.scheme.equals("kirastream", ignoreCase = true) &&
             uri.host.equals("watch", ignoreCase = true)
         ) {

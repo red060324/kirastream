@@ -85,7 +85,7 @@ jobs:
 
       - name: Run Android & Shared Core Unit Tests and Build Debug/Release APKs
         working-directory: apps/android
-        run: gradle :core-common:desktopTest :core-common:testDebugUnitTest :core-anime:desktopTest :core-anime:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
+        run: gradle :core-common:desktopTest :core-common:testDebugUnitTest :core-anime:desktopTest :core-anime:testDebugUnitTest :core-music:desktopTest :core-music:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
 
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

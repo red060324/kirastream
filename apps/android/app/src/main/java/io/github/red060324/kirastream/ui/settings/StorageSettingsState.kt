@@ -10,6 +10,7 @@ data class DomainStorageCardState(
     val usage: DomainStorageUsage,
     val streamQuotaBytes: Long = StreamCacheQuotaPresets.DEFAULT_BYTES,
     val hasOfflineEngine: Boolean = false,
+    val hasStreamCache: Boolean = false,
     val isClearing: Boolean = false,
 )
 
