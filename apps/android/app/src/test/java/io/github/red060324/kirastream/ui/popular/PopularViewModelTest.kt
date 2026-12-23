@@ -115,4 +115,63 @@ class PopularViewModelTest {
         assertEquals(2, recentCalls)
         assertTrue(lastForceRefresh)
     }
+
+    @Test
+    fun coldStartPreviewShowsStaleItemsSilentlyWithoutPullToRefreshSpinner() = runTest {
+        val initialNetworkGate = CompletableDeferred<PopularPage>()
+        val manualRefreshGate = CompletableDeferred<PopularPage>()
+        var callCount = 0
+
+        val repo = object : CatalogRepository {
+            override suspend fun previewPopular(sort: String, tag: String): PopularPage =
+                PopularPage(listOf(anime(10, "旧缓存番")), hasMore = true)
+
+            override suspend fun getCalendar(forceRefresh: Boolean): CatalogResult<List<CalendarDay>> =
+                CatalogResult.Success(emptyList())
+
+            override suspend fun getPopular(
+                sort: String,
+                tag: String,
+                limit: Int,
+                offset: Int,
+                forceRefresh: Boolean,
+            ): CatalogResult<PopularPage> {
+                callCount++
+                return if (!forceRefresh) {
+                    CatalogResult.Success(initialNetworkGate.await())
+                } else {
+                    CatalogResult.Success(manualRefreshGate.await())
+                }
+            }
+
+            override suspend fun getAnimeDetail(bgmId: Long, forceRefresh: Boolean): CatalogResult<AnimeDetail> =
+                CatalogResult.Failure(CatalogError.NotFound())
+
+            override suspend fun searchAnimes(query: String, limit: Int, tag: String): CatalogResult<List<AnimeSummary>> =
+                CatalogResult.Success(emptyList())
+        }
+
+        val vm = PopularViewModel(repo)
+        // Let previewPopular run while getPopular stays suspended
+        testScheduler.runCurrent()
+        assertEquals(listOf(10L), vm.uiState.value.items.map { it.bgmId })
+        assertFalse(vm.uiState.value.isLoading)
+        assertFalse("cold-start background revalidation must NOT show pull-to-refresh spinner", vm.uiState.value.isRefreshing)
+
+        initialNetworkGate.complete(PopularPage(listOf(anime(11, "最新番")), hasMore = false))
+        advanceUntilIdle()
+        assertEquals(listOf(11L), vm.uiState.value.items.map { it.bgmId })
+        assertFalse(vm.uiState.value.isRefreshing)
+
+        // Manual pull-to-refresh MUST show spinner while in-flight and dismiss on completion
+        vm.refresh()
+        assertTrue(vm.uiState.value.isRefreshing)
+        assertEquals(listOf(11L), vm.uiState.value.items.map { it.bgmId })
+
+        manualRefreshGate.complete(PopularPage(listOf(anime(12, "手刷最新番")), hasMore = false))
+        advanceUntilIdle()
+        assertEquals(2, callCount)
+        assertEquals(listOf(12L), vm.uiState.value.items.map { it.bgmId })
+        assertFalse(vm.uiState.value.isRefreshing)
+    }
 }

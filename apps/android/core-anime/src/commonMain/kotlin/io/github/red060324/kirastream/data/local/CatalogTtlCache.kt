@@ -500,7 +500,7 @@ class CatalogTtlCache(
         const val DIR_NAME = "kirastream_catalog_ttl"
         const val CALENDAR_TTL_MS = 6L * 3600L * 1000L // 6 hours
         const val SEASON_CALENDAR_TTL_MS = 6L * 3600L * 1000L // 6 hours
-        const val POPULAR_TTL_MS = 15L * 60L * 1000L // 15 minutes
+        const val POPULAR_TTL_MS = 2L * 3600L * 1000L // 2 hours
         const val DETAIL_TTL_MS = 24L * 3600L * 1000L // 24 hours
         const val RELATIONS_TTL_MS = 7L * 24L * 3600L * 1000L // 7 days
         const val CHARACTERS_TTL_MS = 7L * 24L * 3600L * 1000L // 7 days
