@@ -22,44 +22,71 @@ const (
 	DefaultBangumiBaseURL    = "https://api.bgm.tv"
 	DefaultBangumiImageProxy = "https://proxy.redverse.top/img"
 	DefaultBangumiUserAgent  = "red060324/kirastream/1.4.0 (https://github.com/red060324/kirastream)"
-	defaultHTTPTimeout       = 3500 * time.Millisecond
-	bangumiDialTimeout       = 2000 * time.Millisecond
-	bangumiTLSHandshakeLimit = 2000 * time.Millisecond
-	bangumiHeaderTimeout     = 2800 * time.Millisecond
-	bangumiMaxAttempts       = 3
-	bangumiRetryBackoff      = 120 * time.Millisecond
+	defaultHTTPTimeout       = 5000 * time.Millisecond
+	bangumiDialTimeout       = 2500 * time.Millisecond
+	bangumiTLSHandshakeLimit = 2500 * time.Millisecond
+	bangumiHeaderTimeout     = 4500 * time.Millisecond
+	bangumiIdleConnTimeout   = 15 * time.Second
+	bangumiMaxAttempts       = 2
+	bangumiRetryBackoff      = 200 * time.Millisecond
+	bangumiMaxConcurrent     = 2
 )
 
-// NewDefaultBangumiTransport builds an HTTP/1.1 short-lived transport tuned for
-// cross-border Mainland China -> Cloudflare proxy requests so a single stalled
-// HTTP/2 keep-alive connection never blocks concurrent or follow-up requests.
+// NewDefaultBangumiTransport builds an HTTP/1.1 short-lived keep-alive transport tuned for
+// cross-border Mainland China -> Cloudflare proxy requests:
+//   - Disables HTTP/2 multiplexing so one stalled socket cannot block concurrent requests.
+//   - Keeps a small HTTP/1.1 connection pool with IdleConnTimeout (15s) shorter than
+//     Cloudflare edge idle closure to avoid ~500ms per-request TCP+TLS handshake overhead.
+//   - Enforces bounded dial/TLS/header timeouts and resets idle connections on retry.
 func NewDefaultBangumiTransport() *http.Transport {
 	return &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
 			Timeout:   bangumiDialTimeout,
-			KeepAlive: -1,
+			KeepAlive: 15 * time.Second,
 		}).DialContext,
 		ForceAttemptHTTP2:     false,
 		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
-		DisableKeepAlives:     true,
+		DisableKeepAlives:     false,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       bangumiIdleConnTimeout,
 		TLSHandshakeTimeout:   bangumiTLSHandshakeLimit,
 		ResponseHeaderTimeout: bangumiHeaderTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 }
 
-// BangumiClient fetches public anime metadata from api.bgm.tv with compliant UA headers.
+func parseBangumiBaseURLs(raw string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		trimmed := strings.TrimRight(strings.TrimSpace(part), "/")
+		if trimmed == "" {
+			continue
+		}
+		if _, exists := seen[trimmed]; exists {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		out = []string{DefaultBangumiBaseURL}
+	}
+	return out
+}
+
+// BangumiClient fetches public anime metadata from api.bgm.tv (or comma-separated proxy mirrors)
+// with compliant UA headers, bounded concurrency, and retry/failover across configured upstreams.
 type BangumiClient struct {
-	baseURL    string
+	baseURLs   []string
 	userAgent  string
 	httpClient *http.Client
+	sem        chan struct{}
 }
 
 func NewBangumiClient(baseURL, userAgent string, httpClient *http.Client) *BangumiClient {
-	if baseURL == "" {
-		baseURL = DefaultBangumiBaseURL
-	}
 	if userAgent == "" {
 		userAgent = DefaultBangumiUserAgent
 	}
@@ -70,9 +97,10 @@ func NewBangumiClient(baseURL, userAgent string, httpClient *http.Client) *Bangu
 		}
 	}
 	return &BangumiClient{
-		baseURL:    strings.TrimRight(baseURL, "/"),
+		baseURLs:   parseBangumiBaseURLs(baseURL),
 		userAgent:  userAgent,
 		httpClient: httpClient,
+		sem:        make(chan struct{}, bangumiMaxConcurrent),
 	}
 }
 
@@ -568,13 +596,18 @@ func (c *BangumiClient) postJSON(ctx context.Context, path string, body any, out
 }
 
 func (c *BangumiClient) doJSON(ctx context.Context, method, path string, rawBody []byte, out any) error {
+	attempts := bangumiMaxAttempts
+	if len(c.baseURLs) > attempts {
+		attempts = len(c.baseURLs)
+	}
 	var lastErr error
-	for attempt := 1; attempt <= bangumiMaxAttempts; attempt++ {
+	for attempt := 1; attempt <= attempts; attempt++ {
+		targetBase := c.baseURLs[(attempt-1)%len(c.baseURLs)]
 		var bodyReader io.Reader
 		if rawBody != nil {
 			bodyReader = bytes.NewReader(rawBody)
 		}
-		req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
+		req, err := http.NewRequestWithContext(ctx, method, targetBase+path, bodyReader)
 		if err != nil {
 			return fmt.Errorf("%w: build request: %v", domain.ErrUpstreamUnavailable, err)
 		}
@@ -584,10 +617,10 @@ func (c *BangumiClient) doJSON(ctx context.Context, method, path string, rawBody
 			req.Header.Set("Content-Type", "application/json")
 		}
 
-		resp, err := c.httpClient.Do(req)
+		resp, err := c.doThrottled(ctx, req)
 		if err != nil {
 			lastErr = fmt.Errorf("%w: %v", domain.ErrUpstreamUnavailable, err)
-			if ctx.Err() != nil || attempt == bangumiMaxAttempts {
+			if ctx.Err() != nil || attempt == attempts {
 				return lastErr
 			}
 			c.closeIdleConnections()
@@ -619,7 +652,7 @@ func (c *BangumiClient) doJSON(ctx context.Context, method, path string, rawBody
 			return fmt.Errorf("%w: unexpected status %d", domain.ErrUpstreamUnavailable, status)
 		}
 
-		if !isRetryableBangumiStatus(status) || ctx.Err() != nil || attempt == bangumiMaxAttempts {
+		if !isRetryableBangumiStatus(status) || ctx.Err() != nil || attempt == attempts {
 			return lastErr
 		}
 		c.closeIdleConnections()
@@ -628,6 +661,19 @@ func (c *BangumiClient) doJSON(ctx context.Context, method, path string, rawBody
 		}
 	}
 	return lastErr
+}
+
+func (c *BangumiClient) doThrottled(ctx context.Context, req *http.Request) (*http.Response, error) {
+	if c.sem == nil {
+		return c.httpClient.Do(req)
+	}
+	select {
+	case c.sem <- struct{}{}:
+		defer func() { <-c.sem }()
+		return c.httpClient.Do(req)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (c *BangumiClient) closeIdleConnections() {

@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -56,6 +57,7 @@ fun DetailHeader(
     onOpenFavoritePicker: () -> Unit,
     onFindSimilarWithAi: () -> Unit,
     onCopyTitle: () -> Unit,
+    onTitleBlockHeightChanged: (Int) -> Unit = {},
 ) {
     KiraBackdropHeader(coverUrl = posterUrl) {
         Column(
@@ -68,24 +70,30 @@ fun DetailHeader(
                     bottom = 12.dp,
                 ),
         ) {
-            Text(
-                text = detailData.anime.displayTitle,
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (detailData.anime.title.isNotBlank() &&
-                detailData.anime.title != detailData.anime.displayTitle
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onSizeChanged { onTitleBlockHeightChanged(it.height) },
             ) {
-                Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = detailData.anime.title,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    text = detailData.anime.displayTitle,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (detailData.anime.title.isNotBlank() &&
+                    detailData.anime.title != detailData.anime.displayTitle
+                ) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = detailData.anime.title,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             Spacer(modifier = Modifier.height(12.dp))
             Row(

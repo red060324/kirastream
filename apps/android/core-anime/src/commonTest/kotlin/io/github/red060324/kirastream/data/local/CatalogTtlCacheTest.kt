@@ -48,6 +48,7 @@ class CatalogTtlCacheTest {
             // Consecutive second overwrite exercises atomicMove overwrite path
             cache.putPopularPage("recent", "百合", page)
 
+            assertEquals(2L * 3600L * 1000L, CatalogTtlCache.POPULAR_TTL_MS)
             val fresh = cache.getPopularPage("recent", "百合", maxAgeMs = CatalogTtlCache.POPULAR_TTL_MS)
             assertNotNull(fresh)
             assertEquals(1, fresh.items.size)
