@@ -140,10 +140,10 @@ class M25PlaybackStreamAndQueueTest {
 
     private class FakeBackend : MusicPlayerBackend {
         val playedTracks = CopyOnWriteArrayList<AudioTrack>()
-        var lastStartPos = 0L
-        var positionMs = 0L
-        var playing = false
-        var hasMediaFlag = false
+        @Volatile var lastStartPos = 0L
+        @Volatile var positionMs = 0L
+        @Volatile var playing = false
+        @Volatile var hasMediaFlag = false
 
         override fun playMedia(
             track: AudioTrack, uri: String, headers: Map<String, String>,
@@ -542,44 +542,51 @@ class M25PlaybackStreamAndQueueTest {
             await { controller.state.value.isPlaying && controller.state.value.currentTrack == tX }
 
             // 9) Raw legacy v1 JSON literal (NO queueContextId key) restores cleanly + bidirectional sanitization!
-            val legacyV1Json = """
-                {
-                  "version": 1,
-                  "queue": [{
-                    "key": {"providerId": "lx_script", "sourceCode": "wy", "trackId": "A"},
-                    "title": "Song A",
-                    "artist": "Artist",
-                    "album": "",
-                    "coverUrl": "",
-                    "durationMs": 180000,
-                    "extra": {}
-                  }],
-                  "index": 0,
-                  "trackKey": "lx_script:wy:A",
-                  "position": 42000,
-                  "mode": "SEQUENTIAL",
-                  "quality": "Q320K",
-                  "scriptId": "s1",
-                  "scriptVersion": "${scriptVersionHash("//s1")}"
-                }
-            """.trimIndent()
-            File(dir, "music-queue-v1.json").writeText(legacyV1Json)
-            val restoredLegacy = queueStore.restore()
-            assertNotNull(restoredLegacy)
-            assertNull(restoredLegacy!!.queueContextId)
-            assertEquals(42_000L, restoredLegacy.positionMs)
+            // Use an isolated directory so the active controller's async MusicQueueStore writer from step 8 cannot race.
+            val legacyDir = Files.createTempDirectory("m25_legacy_").toFile()
+            try {
+                val legacyStore = MusicQueueStore(legacyDir, scope)
+                val legacyV1Json = """
+                    {
+                      "version": 1,
+                      "queue": [{
+                        "key": {"providerId": "lx_script", "sourceCode": "wy", "trackId": "A"},
+                        "title": "Song A",
+                        "artist": "Artist",
+                        "album": "",
+                        "coverUrl": "",
+                        "durationMs": 180000,
+                        "extra": {}
+                      }],
+                      "index": 0,
+                      "trackKey": "lx_script:wy:A",
+                      "position": 42000,
+                      "mode": "SEQUENTIAL",
+                      "quality": "Q320K",
+                      "scriptId": "s1",
+                      "scriptVersion": "${scriptVersionHash("//s1")}"
+                    }
+                """.trimIndent()
+                File(legacyDir, "music-queue-v1.json").writeText(legacyV1Json)
+                val restoredLegacy = legacyStore.restore()
+                assertNotNull(restoredLegacy)
+                assertNull(restoredLegacy!!.queueContextId)
+                assertEquals(42_000L, restoredLegacy.positionMs)
 
-            // Dirty queueContextId containing secret query is stripped on BOTH write and read
-            val dirtyState = restoredLegacy.copy(queueContextId = "playlist:1?token=SECRET#frag")
-            assertNull(MusicQueueSnapshot.from(dirtyState).queueContextId)
-            val dirtyJson = legacyV1Json.replace(
-                "\"scriptVersion\":",
-                "\"queueContextId\": \"https://evil.com/x?a=1\", \"scriptVersion\":",
-            )
-            File(dir, "music-queue-v1.json").writeText(dirtyJson)
-            val restoredDirty = queueStore.restore()
-            assertNotNull(restoredDirty)
-            assertNull(restoredDirty!!.queueContextId)
+                // Dirty queueContextId containing secret query is stripped on BOTH write and read
+                val dirtyState = restoredLegacy.copy(queueContextId = "playlist:1?token=SECRET#frag")
+                assertNull(MusicQueueSnapshot.from(dirtyState).queueContextId)
+                val dirtyJson = legacyV1Json.replace(
+                    "\"scriptVersion\":",
+                    "\"queueContextId\": \"https://evil.com/x?a=1\", \"scriptVersion\":",
+                )
+                File(legacyDir, "music-queue-v1.json").writeText(dirtyJson)
+                val restoredDirty = legacyStore.restore()
+                assertNotNull(restoredDirty)
+                assertNull(restoredDirty!!.queueContextId)
+            } finally {
+                legacyDir.deleteRecursively()
+            }
         } finally {
             scope.cancel()
             dir.deleteRecursively()
