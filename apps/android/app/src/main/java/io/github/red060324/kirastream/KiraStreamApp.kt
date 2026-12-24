@@ -85,8 +85,11 @@ import io.github.red060324.kirastream.music.port.JsSandboxPort
 import io.github.red060324.kirastream.music.port.LxScriptStore
 import io.github.red060324.kirastream.music.port.MusicPlaylistStore
 import io.github.red060324.kirastream.music.port.MusicPreferences
+import io.github.red060324.kirastream.music.provider.AudioResolutionPipeline
+import io.github.red060324.kirastream.music.provider.DefaultAudioResolutionPipeline
 import io.github.red060324.kirastream.music.provider.LxScriptProvider
 import io.github.red060324.kirastream.music.provider.MusicHttpGuard
+import io.github.red060324.kirastream.music.provider.OneClickRecommendedSourceUseCase
 import io.github.red060324.kirastream.music.provider.QuickJsSandboxAdapter
 import io.github.red060324.kirastream.ui.player.KiraMediaCache
 import io.ktor.client.HttpClient
@@ -292,6 +295,23 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
         )
     }
 
+    val audioResolutionPipeline: AudioResolutionPipeline by lazy {
+        DefaultAudioResolutionPipeline(
+            scriptStore = lxScriptStore,
+            scriptProvider = lxScriptProvider,
+            preferences = musicPreferences,
+        )
+    }
+
+    val oneClickRecommendedSourceUseCase: OneClickRecommendedSourceUseCase by lazy {
+        OneClickRecommendedSourceUseCase(
+            scriptStore = lxScriptStore,
+            scriptProvider = lxScriptProvider,
+            preferences = musicPreferences,
+            onConfigChanged = { audioResolutionPipeline.notifyConfigChanged() },
+        )
+    }
+
     val musicLyricsRepository: MusicLyricsRepository by lazy {
         MusicLyricsRepository(
             lrclibClient = LrclibClient(
@@ -310,6 +330,7 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
             sourceProvider = lxScriptProvider,
             httpClient = MusicHttpGuard.createCookieFreeClient(),
             scope = appScope,
+            resolutionPipeline = audioResolutionPipeline,
         )
     }
 
@@ -319,7 +340,7 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
 
     val musicPlaybackController: MusicPlaybackController by lazy {
         MusicPlaybackController(
-            sourceProvider = lxScriptProvider,
+            resolutionPipeline = audioResolutionPipeline,
             lyricsRepository = musicLyricsRepository,
             offlineManager = musicOfflineManager,
             preferences = musicPreferences,

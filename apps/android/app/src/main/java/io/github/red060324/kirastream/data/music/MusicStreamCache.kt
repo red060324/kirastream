@@ -9,11 +9,13 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheSpan
 import io.github.red060324.kirastream.music.domain.ResolvedAudioStream
+import io.github.red060324.kirastream.music.provider.AudioResponseGuard
 import kotlinx.coroutines.runBlocking
 import java.io.EOFException
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.io.PushbackInputStream
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -25,6 +27,7 @@ import okhttp3.Response
 internal class MusicHoleException : IOException("缺失分段解析失败")
 class MusicStreamHttpException(val statusCode: Int) : IOException("HTTP $statusCode")
 class MusicStreamVersionException : IOException("音频版本或范围不匹配")
+class MusicStreamNonAudioException(reason: String = "音源返回非音频内容") : IOException(reason)
 
 /** Only random resource keys reach SimpleCache. Each factory pins one representation across seeks. */
 @OptIn(UnstableApi::class)
@@ -212,6 +215,30 @@ class MusicStreamCache(private val cache: Cache?, client: OkHttpClient) {
                 mismatch()
             }
             if (part.end < minOf(limit, part.total) && part.etag == null) mismatch()
+            val bodyStream: InputStream = if (position == 0L && AudioResponseGuard.requiresMagicSniff(reply.header("Content-Type"))) {
+                val pushback = PushbackInputStream(reply.body!!.byteStream(), AudioResponseGuard.MAX_MAGIC_SNIFF_BYTES)
+                val maxProbe = minOf(AudioResponseGuard.MAX_MAGIC_SNIFF_BYTES.toLong(), part.end - position).toInt()
+                val probeBuf = ByteArray(maxProbe.coerceAtLeast(0))
+                var readTotal = 0
+                while (readTotal < probeBuf.size) {
+                    val n = pushback.read(probeBuf, readTotal, probeBuf.size - readTotal)
+                    if (n < 0) break
+                    readTotal += n
+                }
+                if (readTotal > 0 && AudioResponseGuard.isTextPayloadSignature(probeBuf, readTotal)) {
+                    call?.cancel()
+                    runCatching { reply.close() }
+                    response = null
+                    entry.invalid = true
+                    throw MusicStreamNonAudioException("音源返回非音频内容")
+                }
+                if (readTotal > 0) {
+                    pushback.unread(probeBuf, 0, readTotal)
+                }
+                pushback
+            } else {
+                reply.body!!.byteStream()
+            }
             synchronized(entry) {
                 val current = entry.version
                 if (current != null && !current.matches(part)) {
@@ -225,7 +252,7 @@ class MusicStreamCache(private val cache: Cache?, client: OkHttpClient) {
             limit = minOf(limit, part.total)
             responseEnd = part.end
             segmentEnd = minOf(limit, part.end)
-            stream = reply.body!!.byteStream()
+            stream = bodyStream
             if (cache != null && !entry.invalid && entry.version?.fresh() == true) {
                 writer = SpanWriter.create(cache, entry.key, position, segmentEnd - position)
             }

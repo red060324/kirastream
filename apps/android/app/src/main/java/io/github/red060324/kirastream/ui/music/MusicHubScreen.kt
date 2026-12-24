@@ -42,6 +42,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -50,11 +51,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.red060324.kirastream.music.catalog.MusicCatalogService
 import io.github.red060324.kirastream.music.domain.MusicChartSummary
 import io.github.red060324.kirastream.music.domain.MusicDiscoverPlaylist
 import io.github.red060324.kirastream.music.domain.MusicPlatform
+import io.github.red060324.kirastream.music.port.LxScriptStore
+import io.github.red060324.kirastream.music.provider.MusicHttpGuard
+import io.github.red060324.kirastream.music.provider.OneClickRecommendedSourceUseCase
 import io.github.red060324.kirastream.ui.designsystem.KiraStateView
+import kotlinx.coroutines.launch
 
 private enum class MusicHubTab(val label: String) {
     DISCOVER("发现"),
@@ -69,10 +75,21 @@ fun MusicHubScreen(
     onOpenDiscoverPlaylist: (sourceCode: String, listId: String) -> Unit,
     onOpenChart: (sourceCode: String, chartId: String) -> Unit,
     modifier: Modifier = Modifier,
+    scriptStore: LxScriptStore? = null,
+    oneClickUseCase: OneClickRecommendedSourceUseCase? = null,
 ) {
     var activeTab by rememberSaveable { mutableStateOf(MusicHubTab.DISCOVER) }
     var selectedPlatform by rememberSaveable { mutableStateOf(MusicPlatform.WY) }
     var reloadNonce by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
+    val installedScripts = if (scriptStore != null) {
+        scriptStore.observeScripts().collectAsStateWithLifecycle(initialValue = emptyList()).value
+    } else {
+        null
+    }
+    var emptySourceDismissed by rememberSaveable { mutableStateOf(false) }
+    var isEnablingRecommended by remember { mutableStateOf(false) }
+    var enableError by remember { mutableStateOf<String?>(null) }
 
     val cache = remember(catalogService) { mutableStateMapOf<MusicPlatform, List<MusicDiscoverPlaylist>>() }
     val discovering = activeTab == MusicHubTab.DISCOVER
@@ -171,6 +188,40 @@ fun MusicHubScreen(
                     modifier = Modifier.testTag("music_hub_platform_${platform.code}"),
                 )
             }
+        }
+
+        if (installedScripts != null && installedScripts.isEmpty() && !emptySourceDismissed) {
+            EmptySourceQuickEnableBar(
+                tagPrefix = "music_hub",
+                isEnabling = isEnablingRecommended,
+                errorMessage = enableError,
+                onOneClickEnable = {
+                    val useCase = oneClickUseCase
+                    if (useCase == null) {
+                        onOpenSources()
+                        return@EmptySourceQuickEnableBar
+                    }
+                    scope.launch {
+                        isEnablingRecommended = true
+                        enableError = null
+                        try {
+                            val outcome = useCase.execute()
+                            if (outcome.hasFailures && outcome.installedCount == 0) {
+                                enableError = outcome.failures.first().second
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (err: Throwable) {
+                            enableError = MusicHttpGuard.redactSecrets(err.message).ifBlank { "一键启用失败，请重试或前往音源配置" }
+                        } finally {
+                            isEnablingRecommended = false
+                        }
+                    }
+                },
+                onOpenSources = onOpenSources,
+                onDismiss = { emptySourceDismissed = true },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
         }
 
         if (discoverPlaylists.isNotEmpty() && (isLoading || errorMessage != null)) {

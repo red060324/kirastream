@@ -518,8 +518,19 @@ class LxScriptProvider(
         val active = scriptStore.getActiveScript()
         scriptStore.deleteScript(scriptId)
         preferences.removeScriptMeta(scriptId)
+        preferences.removeFromScriptPriorityOrder(scriptId)
+        preferences.removeTrackSourceBindingsForScript(scriptId)
         if (active?.id == scriptId) {
-            preferences.setActiveScriptId(null)
+            val remaining = scriptStore.getScripts()
+            if (remaining.isEmpty()) {
+                preferences.setActiveScriptId(null)
+            } else {
+                val order = preferences.getScriptPriorityOrder()
+                val nextPrimary = order.firstNotNullOfOrNull { id -> remaining.firstOrNull { it.id == id } }
+                    ?: remaining.first()
+                scriptStore.setActiveScript(nextPrimary.id)
+                preferences.setActiveScriptId(nextPrimary.id)
+            }
         }
         runCatching { sandboxProvider().evictScript(scriptId) }
         runCatching { sandboxProvider().clearCircuit(scriptId) }

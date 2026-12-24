@@ -196,7 +196,7 @@ fun KiraNavGraph(
     val miniVisibility = MiniPlayerVisibilityPolicy.evaluate(
         route = currentRoute,
         hasActiveTrack = musicState.hasActiveTrack,
-        isPlaying = musicState.isPlaying,
+        isPlaying = musicState.isPlaybackActiveOrLoading,
         dismissedWhilePlaying = musicState.dismissedWhilePlaying,
         isExclusiveForegroundActive = isExclusiveForegroundActive,
     )
@@ -409,6 +409,8 @@ fun KiraNavGraph(
                                     if (app != null) {
                                         MusicHubScreen(
                                             catalogService = app.musicCatalogService,
+                                            scriptStore = app.lxScriptStore,
+                                            oneClickUseCase = app.oneClickRecommendedSourceUseCase,
                                             onOpenSearch = { navController.navigate("music_search") { launchSingleTop = true } },
                                             onOpenSources = { navController.navigate("music_sources") { launchSingleTop = true } },
                                             onOpenDiscoverPlaylist = { sourceCode, listId ->
@@ -439,6 +441,8 @@ fun KiraNavGraph(
                                         onConsumePrefillQuery = { pendingMusicSearchQuery = null },
                                         onOpenSources = { navController.navigate("music_sources") { launchSingleTop = true } },
                                         onBack = { navController.popBackStack() },
+                                        resolutionPipeline = app.audioResolutionPipeline,
+                                        oneClickUseCase = app.oneClickRecommendedSourceUseCase,
                                     )
                                 }
                             }
@@ -451,6 +455,8 @@ fun KiraNavGraph(
                                     catalogService = app.musicCatalogService,
                                     preferences = app.musicPreferences,
                                     onBack = { navController.popBackStack() },
+                                    oneClickUseCase = app.oneClickRecommendedSourceUseCase,
+                                    onConfigChanged = { app.audioResolutionPipeline.notifyConfigChanged() },
                                 )
                             }
                         }
@@ -716,6 +722,39 @@ fun KiraNavGraph(
                 }
             }
 
+            // Global floating music notice host (exclusive with MusicPlayerScreen)
+            if (app != null && currentRoute != "music_player") {
+                val activeNotice = musicState.statusNoticeEvent
+                LaunchedEffect(activeNotice?.id) {
+                    if (activeNotice != null) {
+                        kotlinx.coroutines.delay(2_600L)
+                        app.musicPlaybackController.clearStatusNotice(activeNotice.id)
+                    }
+                }
+                if (activeNotice != null && activeNotice.message.isNotBlank()) {
+                    val noticeBottomPad = effectiveBarHeight + effectiveMiniPlayerHeight + 12.dp
+                    androidx.compose.material3.Surface(
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(18.dp),
+                        color = androidx.compose.material3.MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.94f),
+                        tonalElevation = 4.dp,
+                        shadowElevation = 4.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 20.dp)
+                            .padding(bottom = noticeBottomPad)
+                            .testTag("music_global_notice_pill"),
+                    ) {
+                        Text(
+                            text = activeNotice.message,
+                            style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
+                            color = androidx.compose.material3.MaterialTheme.colorScheme.inverseOnSurface,
+                            maxLines = 2,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+            }
+
             // Global floating MiniPlayer overlay (Expanded or minimal text-free CollapsedHandle)
             if (app != null) {
                 MiniPlayerHostOverlay(
@@ -743,8 +782,13 @@ fun KiraNavGraph(
                     fallbackAnimeTitle = ostRequest.second,
                     catalogService = app.musicCatalogService,
                     scriptStore = app.lxScriptStore,
-                    onPlayCandidate = { selected, all ->
-                        app.musicPlaybackController.playTrack(selected, all)
+                    resolutionPipeline = app.audioResolutionPipeline,
+                    oneClickUseCase = app.oneClickRecommendedSourceUseCase,
+                    onPlayCandidate = { selected, _ ->
+                        app.musicPlaybackController.playSingleInsert(selected)
+                    },
+                    onPlayNextCandidate = { selected ->
+                        app.musicPlaybackController.playNext(selected)
                     },
                     onOpenSources = {
                         navController.navigate("music_sources") { launchSingleTop = true }

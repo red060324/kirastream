@@ -116,6 +116,10 @@ fun MiniPlayerHostOverlay(
             }
             is MiniPlayerVisibilityState.Expanded -> {
                 val track = playbackState.currentTrack ?: return
+                val debouncedBusy = rememberDebouncedLoading(
+                    isBusy = playbackState.isResolving || playbackState.isBuffering,
+                    key = playbackState.instance,
+                )
                 ExpandedMiniPlayerCard(
                     title = track.title,
                     subtitle = if (visibilityState.controls == MiniPlayerControlsMode.PAUSED_PLAY_AND_CLOSE_X) {
@@ -126,7 +130,7 @@ fun MiniPlayerHostOverlay(
                     },
                     coverUrl = track.coverUrl,
                     controlsMode = visibilityState.controls,
-                    isBusy = playbackState.isResolving || playbackState.isBuffering,
+                    isBusy = debouncedBusy,
                     onClickCard = onOpenFullPlayer,
                     onTogglePlayPause = onTogglePlayPause,
                     onSwipeDownDismiss = {
@@ -331,7 +335,9 @@ private fun ExpandedMiniPlayerCard(
                             if (isBusy) {
                                 CircularProgressIndicator(
                                     strokeWidth = 2.dp,
-                                    modifier = Modifier.size(20.dp),
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .testTag("mini_player_play_spinner"),
                                 )
                             } else {
                                 Icon(

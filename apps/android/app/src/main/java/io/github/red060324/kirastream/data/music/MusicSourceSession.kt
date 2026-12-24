@@ -6,11 +6,11 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import io.github.red060324.kirastream.music.domain.AudioQuality
 import io.github.red060324.kirastream.music.domain.AudioTrack
-import io.github.red060324.kirastream.music.domain.LxScriptRecord
 import io.github.red060324.kirastream.music.domain.MusicDomainException
 import io.github.red060324.kirastream.music.domain.MusicError
 import io.github.red060324.kirastream.music.domain.ResolvedAudioStream
-import io.github.red060324.kirastream.music.provider.LxScriptProvider
+import io.github.red060324.kirastream.music.provider.AudioResolutionCandidate
+import io.github.red060324.kirastream.music.provider.AudioResolutionPipeline
 import io.github.red060324.kirastream.music.provider.MusicHttpGuard
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
@@ -19,18 +19,19 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
-import java.security.MessageDigest
 
-internal data class ScriptRef(val id: String, val version: String) {
-    companion object {
-        fun of(script: LxScriptRecord): ScriptRef {
-            val bytes = MessageDigest.getInstance("SHA-256").digest(script.rawScript.encodeToByteArray())
-            return ScriptRef(script.id, android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
-        }
-    }
-}
+internal data class ScriptRef(val id: String, val version: String)
 
-internal data class MusicSelection(val ref: ScriptRef, val quality: AudioQuality, val identity: String, val preferred: AudioQuality)
+internal data class MusicSelection(
+    val ref: ScriptRef,
+    val scriptName: String,
+    val quality: AudioQuality,
+    val identity: String,
+    val preferred: AudioQuality,
+    val isFallback: Boolean = false,
+    val isPrimary: Boolean = true,
+    val fromTrackBinding: Boolean = false,
+)
 
 internal class StreamLinks(private val now: () -> Long = System::currentTimeMillis) {
     private val links = LinkedHashMap<String, ResolvedAudioStream>(32, 0.75f, true)
@@ -56,8 +57,13 @@ internal class StreamLinks(private val now: () -> Long = System::currentTimeMill
     @Synchronized fun clear() = links.clear()
 }
 
+/**
+ * Android-side playback session wrapping [AudioResolutionPipeline] with [StreamLinks]
+ * and [MusicStreamCache] bypass/identity isolation. Strictly decoupled from concrete
+ * `LxScriptProvider`.
+ */
 internal class MusicSourceSession(
-    private val provider: LxScriptProvider,
+    private val pipeline: AudioResolutionPipeline,
     private val cache: (() -> MusicStreamCache)?,
 ) {
     val links = StreamLinks()
@@ -66,47 +72,87 @@ internal class MusicSourceSession(
     @Synchronized fun changeContext() {
         epoch++
         links.clear()
+        pipeline.clearFailureCache()
     }
 
-    suspend fun select(
-        track: AudioTrack, preferred: AudioQuality, id: String?, version: String?,
+    fun toSelection(track: AudioTrack, candidate: AudioResolutionCandidate, preferred: AudioQuality): MusicSelection {
+        val ref = ScriptRef(candidate.scriptId, candidate.scriptVersion)
+        val identity = listOf(
+            track.key.stableCacheKey(candidate.quality),
+            ref.id,
+            ref.version,
+            preferred.code,
+            epoch.toString(),
+        ).joinToString("") { "${it.length}:$it" }
+        return MusicSelection(
+            ref = ref,
+            scriptName = candidate.scriptName,
+            quality = candidate.quality,
+            identity = identity,
+            preferred = preferred,
+            isFallback = candidate.isFallback,
+            isPrimary = candidate.isPrimary,
+            fromTrackBinding = candidate.fromTrackBinding,
+        )
+    }
+
+    suspend fun planSelections(
+        track: AudioTrack,
+        preferred: AudioQuality,
+        manualOverrideScriptId: String?,
+        excludeScriptIds: Set<String> = emptySet(),
+    ): List<MusicSelection> = withContext(Dispatchers.IO) {
+        pipeline.planCandidates(
+            track = track,
+            preferredQuality = preferred,
+            manualOverrideScriptId = manualOverrideScriptId,
+            excludeScriptIds = excludeScriptIds,
+        ).map { toSelection(track, it, preferred) }
+    }
+
+    suspend fun selectPinned(
+        track: AudioTrack,
+        preferred: AudioQuality,
+        scriptId: String,
+        pinnedVersion: String?,
         onSelected: (ScriptRef) -> Unit = {},
     ): MusicSelection {
-        val (script, ref) = withContext(Dispatchers.IO) {
-            val script = provider.selectedScript(id) ?: throw MusicDomainException(MusicError.NoActiveScript())
-            val ref = ScriptRef.of(script)
-            if (version != null && ref.version != version) {
-                throw MusicDomainException(MusicError.NoActiveScript("原音源已更新，请重新选择音源"))
-            }
-            script to ref
+        val candidate = withContext(Dispatchers.IO) {
+            pipeline.selectPinnedCandidate(track, preferred, scriptId, pinnedVersion)
         }
-        onSelected(ref)
-        val quality = provider.chooseQuality(script, track, preferred)
-        val identity = listOf(track.key.stableCacheKey(quality), ref.id, ref.version, preferred.code, epoch.toString())
-                .joinToString("") { "${it.length}:$it" }
-        return MusicSelection(ref, quality, identity, preferred)
+        val selection = toSelection(track, candidate, preferred)
+        onSelected(selection.ref)
+        return selection
     }
 
     suspend fun resolve(
-        track: AudioTrack, selection: MusicSelection, retry: Boolean = false,
-        background: Boolean = false, exact: Boolean = false, fillingHole: Boolean = false,
-    ): ResolvedAudioStream? = withContext(Dispatchers.IO) {
-        val (ref, quality, key) = selection
+        track: AudioTrack,
+        selection: MusicSelection,
+        retry: Boolean = false,
+        exact: Boolean = false,
+        fillingHole: Boolean = false,
+    ): ResolvedAudioStream = withContext(Dispatchers.IO) {
+        val (ref, scriptName, quality, key) = selection
         if (retry) {
             links.remove(key)
             cache?.invoke()?.invalidate(key)
         } else if (!fillingHole && (cache?.invoke()?.lookup(key) != null ||
-                !background && cache?.invoke()?.hasPrefix(key) == true)) {
+                cache?.invoke()?.hasPrefix(key) == true)) {
             return@withContext ResolvedAudioStream("", quality)
         }
         if (cache?.invoke()?.allowsLinkReuse(key) == false) links.remove(key)
-        val stream = links.get(key) ?: when {
-            background -> provider.preResolveStream(track, quality, ref.id) ?: return@withContext null
-            exact -> provider.resolveStreamExactQuality(track, quality, ref.id)
-            else -> provider.resolveStream(track, quality, ref.id)
-        }
+        val candidate = AudioResolutionCandidate(
+            scriptId = ref.id,
+            scriptName = scriptName,
+            scriptVersion = ref.version,
+            quality = quality,
+            isFallback = selection.isFallback,
+            isPrimary = selection.isPrimary,
+            fromTrackBinding = selection.fromTrackBinding,
+        )
+        val stream = links.get(key) ?: pipeline.resolveCandidate(track, candidate, exactQuality = exact)
         currentCoroutineContext().ensureActive()
-        if (provider.selectedScript(ref.id)?.let(ScriptRef::of) != ref) {
+        if (!pipeline.verifyScriptUnchanged(ref.id, ref.version)) {
             throw MusicDomainException(MusicError.NoActiveScript("原音源不可用，请重新选择音源"))
         }
         MusicHttpGuard.validateResolvedStreamUrl(stream.url)
@@ -118,9 +164,25 @@ internal class MusicSourceSession(
     }
 
     suspend fun prefetch(track: AudioTrack, preferred: AudioQuality) {
-        val selection = select(track, preferred, null, null)
-        val stream = resolve(track, selection, background = true) ?: return
-        withContext(Dispatchers.IO) { cache?.invoke()?.preload(selection.identity, stream.url, stream.headers, stream.expiresAtEpochMs) }
+        val (candidate, preResolved) = withContext(Dispatchers.IO) {
+            val first = pipeline.peekPrimaryCandidate(track, preferred) ?: return@withContext null
+            val sel = toSelection(track, first, preferred)
+            if (cache?.invoke()?.lookup(sel.identity) != null) return@withContext null
+            if (cache?.invoke()?.allowsLinkReuse(sel.identity) == false) links.remove(sel.identity)
+            val cachedLink = links.get(sel.identity)
+            if (cachedLink != null) return@withContext first to cachedLink
+            pipeline.preResolveForNext(track, preferred)
+        } ?: return
+        val selection = toSelection(track, candidate, preferred)
+        if (!pipeline.verifyScriptUnchanged(selection.ref.id, selection.ref.version)) return
+        MusicHttpGuard.validateResolvedStreamUrl(preResolved.url)
+        if (preResolved.quality != selection.quality ||
+            preResolved.expiresAtEpochMs?.let { it <= System.currentTimeMillis() } == true
+        ) return
+        links.put(selection.identity, preResolved)
+        withContext(Dispatchers.IO) {
+            cache?.invoke()?.preload(selection.identity, preResolved.url, preResolved.headers, preResolved.expiresAtEpochMs)
+        }
     }
 }
 

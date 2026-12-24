@@ -23,11 +23,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.QueuePlayNext
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -64,7 +69,11 @@ import io.github.red060324.kirastream.music.domain.MusicSearchResult
 import io.github.red060324.kirastream.music.offline.MusicOfflineManager
 import io.github.red060324.kirastream.music.port.LxScriptStore
 import io.github.red060324.kirastream.music.port.MusicPlaylistStore
+import io.github.red060324.kirastream.music.provider.AudioResolutionPipeline
+import io.github.red060324.kirastream.music.provider.MusicHttpGuard
+import io.github.red060324.kirastream.music.provider.OneClickRecommendedSourceUseCase
 import io.github.red060324.kirastream.ui.designsystem.KiraStateView
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -79,8 +88,11 @@ fun MusicSearchScreen(
     onConsumePrefillQuery: () -> Unit = {},
     onOpenSources: () -> Unit,
     onBack: () -> Unit,
+    resolutionPipeline: AudioResolutionPipeline? = null,
+    oneClickUseCase: OneClickRecommendedSourceUseCase? = null,
 ) {
     val activeScript by scriptStore.observeActiveScript().collectAsStateWithLifecycle(initialValue = null)
+    val installedScripts by scriptStore.observeScripts().collectAsStateWithLifecycle(initialValue = emptyList())
     val favoriteKeys by playlistStore.observeFavoriteTrackKeys().collectAsStateWithLifecycle(initialValue = emptySet())
     val scope = rememberCoroutineScope()
     val miniPlayerPadding = LocalMiniPlayerBottomPadding.current
@@ -90,6 +102,15 @@ fun MusicSearchScreen(
     var isSearching by remember { mutableStateOf(false) }
     var resultsByPlatform by remember { mutableStateOf<Map<MusicPlatform, MusicSearchResult>>(emptyMap()) }
     var playHint by remember { mutableStateOf<String?>(null) }
+    var emptySourceDismissed by rememberSaveable { mutableStateOf(false) }
+    var isEnablingRecommended by remember { mutableStateOf(false) }
+    var enableError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(installedScripts.size) {
+        if (installedScripts.isNotEmpty() && playHint == "尚未配置音源脚本") {
+            playHint = null
+        }
+    }
 
     fun triggerSearch(keyword: String) {
         val clean = keyword.trim()
@@ -167,6 +188,42 @@ fun MusicSearchScreen(
                 }
             }
 
+            if (installedScripts.isEmpty() && !emptySourceDismissed) {
+                EmptySourceQuickEnableBar(
+                    tagPrefix = "music_search",
+                    isEnabling = isEnablingRecommended,
+                    errorMessage = enableError,
+                    onOneClickEnable = {
+                        val useCase = oneClickUseCase
+                        if (useCase == null) {
+                            onOpenSources()
+                            return@EmptySourceQuickEnableBar
+                        }
+                        scope.launch {
+                            isEnablingRecommended = true
+                            enableError = null
+                            try {
+                                val outcome = useCase.execute()
+                                if (outcome.installedCount > 0) {
+                                    playHint = null
+                                } else if (outcome.hasFailures) {
+                                    enableError = outcome.failures.first().second
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (err: Throwable) {
+                                enableError = MusicHttpGuard.redactSecrets(err.message).ifBlank { "一键启用失败，请重试或前往音源配置" }
+                            } finally {
+                                isEnablingRecommended = false
+                            }
+                        }
+                    },
+                    onOpenSources = onOpenSources,
+                    onDismiss = { emptySourceDismissed = true },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
+
             playHint?.let { msg ->
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -238,14 +295,37 @@ fun MusicSearchScreen(
                                     track = track,
                                     isFavorite = track.key.serialized in favoriteKeys,
                                     onPlay = {
-                                        val script = activeScript
-                                        when {
-                                            script == null -> playHint = "尚未配置音源脚本"
-                                            !script.supportsPlatform(track.key.sourceCode) ->
-                                                playHint = "当前脚本不支持${selectedPlatform.displayName}"
-                                            else -> {
+                                        scope.launch {
+                                            val canPlay = when {
+                                                installedScripts.isEmpty() -> {
+                                                    playHint = "尚未配置音源脚本"
+                                                    false
+                                                }
+                                                resolutionPipeline != null -> {
+                                                    val allowed = resolutionPipeline.canPlayTrack(track)
+                                                    if (!allowed) {
+                                                        playHint = "当前可用音源不支持${selectedPlatform.displayName}"
+                                                    }
+                                                    allowed
+                                                }
+                                                else -> {
+                                                    val script = activeScript
+                                                    when {
+                                                        script == null -> {
+                                                            playHint = "尚未配置音源脚本"
+                                                            false
+                                                        }
+                                                        !script.supportsPlatform(track.key.sourceCode) -> {
+                                                            playHint = "当前脚本不支持${selectedPlatform.displayName}"
+                                                            false
+                                                        }
+                                                        else -> true
+                                                    }
+                                                }
+                                            }
+                                            if (canPlay) {
                                                 playHint = null
-                                                controller.playTrack(track, currentResult.tracks)
+                                                controller.playSingleInsert(track)
                                             }
                                         }
                                     },
@@ -256,6 +336,9 @@ fun MusicSearchScreen(
                                         scope.launch {
                                             offlineManager.enqueueTrack(track, controller.state.value.activeQuality)
                                         }
+                                    },
+                                    onPlayNext = {
+                                        controller.playNext(track)
                                     },
                                 )
                             }
@@ -274,15 +357,20 @@ internal fun MusicTrackListItem(
     onPlay: () -> Unit,
     onToggleFavorite: () -> Unit,
     onDownload: () -> Unit,
+    onPlayNext: (() -> Unit)? = null,
+    onRemoveFromPlaylist: (() -> Unit)? = null,
     trailingExtra: (@Composable () -> Unit)? = null,
+    rowTestTag: String? = null,
 ) {
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    val tagKey = "${track.key.sourceCode}_${track.key.trackId}"
     Surface(
         shape = RoundedCornerShape(12.dp),
         tonalElevation = 1.dp,
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onPlay)
-            .testTag("music_track_${track.key.sourceCode}_${track.key.trackId}"),
+            .testTag(rowTestTag ?: "music_track_$tagKey"),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -327,6 +415,81 @@ internal fun MusicTrackListItem(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(18.dp),
                 )
+            }
+            if (onPlayNext != null && onRemoveFromPlaylist != null) {
+                Box {
+                    IconButton(
+                        onClick = { showOverflowMenu = true },
+                        modifier = Modifier
+                            .size(34.dp)
+                            .testTag("music_track_more_$tagKey"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.MoreVert,
+                            contentDescription = "更多操作",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = showOverflowMenu,
+                        onDismissRequest = { showOverflowMenu = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("下一首播放") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.QueuePlayNext, contentDescription = null, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onPlayNext()
+                            },
+                            modifier = Modifier.testTag("music_track_play_next_$tagKey"),
+                        )
+                        DropdownMenuItem(
+                            text = { Text("移出歌单") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onRemoveFromPlaylist()
+                            },
+                            modifier = Modifier.testTag("music_track_remove_$tagKey"),
+                        )
+                    }
+                }
+            } else {
+                if (onPlayNext != null) {
+                    IconButton(
+                        onClick = onPlayNext,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .testTag("music_track_play_next_$tagKey"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QueuePlayNext,
+                            contentDescription = "下一首播放",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                if (onRemoveFromPlaylist != null) {
+                    IconButton(
+                        onClick = onRemoveFromPlaylist,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .testTag("music_track_remove_$tagKey"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Delete,
+                            contentDescription = "移出歌单",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
             }
             trailingExtra?.invoke()
         }

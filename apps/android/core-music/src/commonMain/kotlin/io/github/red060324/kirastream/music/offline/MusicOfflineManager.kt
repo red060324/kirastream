@@ -18,6 +18,9 @@ import io.github.red060324.kirastream.music.domain.MusicOfflinePayload
 import io.github.red060324.kirastream.music.domain.MusicPlatform
 import io.github.red060324.kirastream.music.domain.ResolvedAudioStream
 import io.github.red060324.kirastream.music.port.AudioSourceProvider
+import io.github.red060324.kirastream.music.provider.AudioResolutionCandidate
+import io.github.red060324.kirastream.music.provider.AudioResolutionPipeline
+import io.github.red060324.kirastream.music.provider.AudioResponseGuard
 import io.github.red060324.kirastream.music.provider.MusicHttpGuard
 import io.github.red060324.kirastream.music.provider.Sha256
 import io.ktor.client.HttpClient
@@ -47,6 +50,7 @@ class MusicOfflineManager(
     private val scope: CoroutineScope,
     private val onProgressCommitIntervalMs: Long = 350L,
     private val maxConcurrentDownloads: Int = 2,
+    private val resolutionPipeline: AudioResolutionPipeline? = null,
 ) : OfflineDownloadEngine {
 
     override val domainId: DomainId = MusicDomainId
@@ -303,7 +307,13 @@ class MusicOfflineManager(
         )
         if (!commitIfNotCancelled(current)) return
 
-        // Resolve fresh stream URL via same-source provider (no cross-source substitution)
+        val pipeline = resolutionPipeline
+        if (pipeline != null) {
+            runPipelineManagedDownload(id, current, payload, partName, finalName, pipeline)
+            return
+        }
+
+        // Legacy single-provider mode (when no AudioResolutionPipeline is injected)
         var resolved: ResolvedAudioStream = try {
             sourceProvider.resolveStream(payload.track, payload.quality)
         } catch (e: CancellationException) {
@@ -318,7 +328,6 @@ class MusicOfflineManager(
 
         if (isCancelledOrPaused(id)) return
 
-        // Try downloading; if first URL returns 403/404/410, re-resolve once from the same source
         for (attempt in 0..1) {
             val outcome = executeStreamingDownload(
                 item = current,
@@ -329,6 +338,13 @@ class MusicOfflineManager(
             when (outcome) {
                 is DownloadAttemptOutcome.Completed -> return
                 is DownloadAttemptOutcome.Cancelled -> return
+                is DownloadAttemptOutcome.NonAudioResponse -> {
+                    if (!isCancelledOrPaused(id)) {
+                        filePort.deletePart(partName)
+                        markFailed(current, outcome.reason, clearProgress = true)
+                    }
+                    return
+                }
                 is DownloadAttemptOutcome.ExpiredUrl -> {
                     if (attempt == 0 && !isCancelledOrPaused(id)) {
                         resolved = try {
@@ -372,6 +388,162 @@ class MusicOfflineManager(
         }
     }
 
+    private suspend fun runPipelineManagedDownload(
+        id: String,
+        initialCurrent: OfflineDownloadItem,
+        payload: MusicOfflinePayload,
+        partName: String,
+        finalName: String,
+        pipeline: AudioResolutionPipeline,
+    ) {
+        var current = initialCurrent
+        val attemptedScriptIds = linkedSetOf<String>()
+        var lastErrorMessage = "解析音频地址失败"
+        var sawNonAudio = false
+
+        while (!isCancelledOrPaused(id)) {
+            val candidates: List<AudioResolutionCandidate> = try {
+                pipeline.planCandidates(
+                    track = payload.track,
+                    preferredQuality = payload.quality,
+                    manualOverrideScriptId = null,
+                    excludeScriptIds = attemptedScriptIds,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: MusicDomainException) {
+                if (attemptedScriptIds.isEmpty()) {
+                    markFailed(current, e.error.userMessage)
+                    return
+                }
+                break
+            } catch (e: Throwable) {
+                if (attemptedScriptIds.isEmpty()) {
+                    markFailed(current, MusicHttpGuard.redactSecrets(e.message).ifBlank { "解析音频地址失败" })
+                    return
+                }
+                break
+            }
+
+            val candidate = candidates.firstOrNull() ?: break
+            val isCrossScriptFallback = attemptedScriptIds.isNotEmpty()
+            attemptedScriptIds += candidate.scriptId
+
+            if (isCrossScriptFallback) {
+                if (isCancelledOrPaused(id)) return
+                // NEVER splice bytes from two different scripts: clear previous script's .part
+                filePort.deletePart(partName)
+                current = (store.findById(id) ?: current).copy(
+                    state = DownloadState.RESOLVING,
+                    downloadedBytes = 0L,
+                    totalBytes = 0L,
+                    errorReason = null,
+                    updatedAtEpochMs = currentTimeMillis(),
+                )
+                if (!commitIfNotCancelled(current)) return
+            }
+
+            var resolved = try {
+                pipeline.resolveCandidate(payload.track, candidate, exactQuality = false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: MusicDomainException) {
+                lastErrorMessage = e.error.userMessage
+                pipeline.reportStreamFailure(payload.track.key, candidate.scriptId, candidate.scriptVersion, nonAudio = false)
+                if (!pipeline.isAutoFallbackEnabled()) break
+                continue
+            } catch (e: Throwable) {
+                lastErrorMessage = MusicHttpGuard.redactSecrets(e.message).ifBlank { "解析音频地址失败" }
+                pipeline.reportStreamFailure(payload.track.key, candidate.scriptId, candidate.scriptVersion, nonAudio = false)
+                if (!pipeline.isAutoFallbackEnabled()) break
+                continue
+            }
+
+            if (isCancelledOrPaused(id)) return
+
+            var shouldFallback = false
+            for (attempt in 0..1) {
+                val outcome = executeStreamingDownload(
+                    item = current,
+                    stream = resolved,
+                    partName = partName,
+                    finalName = finalName,
+                )
+                when (outcome) {
+                    is DownloadAttemptOutcome.Completed -> {
+                        if (candidate.isFallback) {
+                            pipeline.recordTrackBinding(payload.track.key, candidate.scriptId, candidate.scriptVersion)
+                        }
+                        return
+                    }
+                    is DownloadAttemptOutcome.Cancelled -> return
+                    is DownloadAttemptOutcome.NonAudioResponse -> {
+                        sawNonAudio = true
+                        lastErrorMessage = outcome.reason
+                        pipeline.reportStreamFailure(payload.track.key, candidate.scriptId, candidate.scriptVersion, nonAudio = true)
+                        shouldFallback = pipeline.isAutoFallbackEnabled()
+                        break
+                    }
+                    is DownloadAttemptOutcome.ExpiredUrl -> {
+                        if (attempt == 0 && !isCancelledOrPaused(id)) {
+                            resolved = try {
+                                pipeline.resolveCandidate(payload.track, candidate, exactQuality = false)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: MusicDomainException) {
+                                lastErrorMessage = e.error.userMessage
+                                pipeline.reportStreamFailure(payload.track.key, candidate.scriptId, candidate.scriptVersion, nonAudio = false)
+                                shouldFallback = pipeline.isAutoFallbackEnabled()
+                                break
+                            } catch (e: Throwable) {
+                                lastErrorMessage = "刷新音频地址失败"
+                                pipeline.reportStreamFailure(payload.track.key, candidate.scriptId, candidate.scriptVersion, nonAudio = false)
+                                shouldFallback = pipeline.isAutoFallbackEnabled()
+                                break
+                            }
+                            current = store.findById(id) ?: return
+                            continue
+                        } else {
+                            lastErrorMessage = "音频链接已失效 (HTTP ${outcome.statusCode})"
+                            pipeline.reportStreamFailure(payload.track.key, candidate.scriptId, candidate.scriptVersion, nonAudio = false)
+                            shouldFallback = pipeline.isAutoFallbackEnabled()
+                            break
+                        }
+                    }
+                    is DownloadAttemptOutcome.NetworkPaused -> {
+                        if (!isCancelledOrPaused(id)) {
+                            val partLen = filePort.partLength(partName)
+                            val latest = store.findById(id) ?: current
+                            commitIfNotCancelled(
+                                latest.copy(
+                                    state = DownloadState.PAUSED,
+                                    downloadedBytes = partLen,
+                                    errorReason = outcome.reason,
+                                    updatedAtEpochMs = currentTimeMillis(),
+                                ),
+                            )
+                        }
+                        return
+                    }
+                    is DownloadAttemptOutcome.FatalFailed -> {
+                        markFailed(current, outcome.reason)
+                        return
+                    }
+                }
+            }
+            if (!shouldFallback) break
+        }
+
+        if (!isCancelledOrPaused(id)) {
+            if (sawNonAudio) {
+                filePort.deletePart(partName)
+                markFailed(current, lastErrorMessage, clearProgress = true)
+            } else {
+                markFailed(current, lastErrorMessage)
+            }
+        }
+    }
+
     private suspend fun executeStreamingDownload(
         item: OfflineDownloadItem,
         stream: ResolvedAudioStream,
@@ -409,6 +581,13 @@ class MusicOfflineManager(
                     return@execute DownloadAttemptOutcome.FatalFailed("下载失败 (HTTP $status)")
                 }
 
+                val contentType = response.headers[HttpHeaders.ContentType]
+                if (AudioResponseGuard.isRejectedContentType(contentType)) {
+                    return@execute DownloadAttemptOutcome.NonAudioResponse("音源返回无效音频内容")
+                }
+
+                val pendingKnownTotal: Long
+                val shouldTruncateFor200: Boolean
                 if (status == 206) {
                     val contentRange = response.headers[HttpHeaders.ContentRange].orEmpty()
                     val parsed = parseContentRange(contentRange)
@@ -416,22 +595,47 @@ class MusicOfflineManager(
                     if (parsed.start != resumeOffset) {
                         return@execute DownloadAttemptOutcome.FatalFailed("断点续传偏移不匹配")
                     }
-                    if (parsed.total > 0L) {
+                    pendingKnownTotal = if (parsed.total > 0L) {
                         if (knownTotal > 0L && knownTotal != parsed.total) {
                             return@execute DownloadAttemptOutcome.FatalFailed("断点续传文件总长发生冲突")
                         }
-                        knownTotal = parsed.total
+                        parsed.total
+                    } else {
+                        knownTotal
                     }
+                    shouldTruncateFor200 = false
                 } else {
-                    // HTTP 200 OK: truncate existing .part and rewrite from byte 0
-                    if (resumeOffset > 0L) {
-                        filePort.truncatePart(partName)
-                        resumeOffset = 0L
-                    }
                     val contentLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull() ?: 0L
-                    if (contentLength > 0L) {
-                        knownTotal = contentLength
+                    pendingKnownTotal = if (contentLength > 0L) contentLength else knownTotal
+                    shouldTruncateFor200 = resumeOffset > 0L
+                }
+
+                val channel = response.bodyAsChannel()
+                // Strictly at logical offset 0, sniff up to 64 bytes (loop-accumulating small chunks)
+                // BEFORE truncating any existing .part or committing DOWNLOADING.
+                var sniffBuf: ByteArray? = null
+                var sniffLen = 0
+                val isLogicalOffsetZero = (status == 200) || (status == 206 && resumeOffset == 0L)
+                if (isLogicalOffsetZero && AudioResponseGuard.requiresMagicSniff(contentType)) {
+                    val probe = ByteArray(AudioResponseGuard.MAX_MAGIC_SNIFF_BYTES)
+                    while (sniffLen < probe.size) {
+                        if (isCancelledOrPaused(item.id)) return@execute DownloadAttemptOutcome.Cancelled
+                        val n = channel.readAvailable(probe, sniffLen, probe.size - sniffLen)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        sniffLen += n
                     }
+                    if (isCancelledOrPaused(item.id)) return@execute DownloadAttemptOutcome.Cancelled
+                    if (sniffLen > 0 && AudioResponseGuard.isTextPayloadSignature(probe, sniffLen)) {
+                        return@execute DownloadAttemptOutcome.NonAudioResponse("音源返回无效音频内容")
+                    }
+                    sniffBuf = probe
+                }
+
+                knownTotal = pendingKnownTotal
+                if (shouldTruncateFor200) {
+                    filePort.truncatePart(partName)
+                    resumeOffset = 0L
                 }
 
                 var written = resumeOffset
@@ -444,7 +648,12 @@ class MusicOfflineManager(
                 )
                 if (!commitIfNotCancelled(latestItem)) return@execute DownloadAttemptOutcome.Cancelled
 
-                val channel = response.bodyAsChannel()
+                if (sniffBuf != null && sniffLen > 0) {
+                    if (isCancelledOrPaused(item.id)) return@execute DownloadAttemptOutcome.Cancelled
+                    filePort.appendPart(partName, sniffBuf, sniffLen)
+                    written += sniffLen
+                }
+
                 val buf = ByteArray(16 * 1024)
                 var lastCommitMs = currentTimeMillis()
                 while (true) {
@@ -505,13 +714,19 @@ class MusicOfflineManager(
         }
     }
 
-    private suspend fun markFailed(item: OfflineDownloadItem, reason: String) {
+    private suspend fun markFailed(
+        item: OfflineDownloadItem,
+        reason: String,
+        clearProgress: Boolean = false,
+    ) {
         if (isCancelledOrPaused(item.id)) return
         val latest = store.findById(item.id) ?: return
         if (latest.state == DownloadState.COMPLETED) return
         commitIfNotCancelled(
             latest.copy(
                 state = DownloadState.FAILED,
+                downloadedBytes = if (clearProgress) 0L else latest.downloadedBytes,
+                totalBytes = if (clearProgress) 0L else latest.totalBytes,
                 errorReason = reason,
                 updatedAtEpochMs = currentTimeMillis(),
             ),
@@ -546,6 +761,7 @@ class MusicOfflineManager(
     private sealed interface DownloadAttemptOutcome {
         data object Completed : DownloadAttemptOutcome
         data object Cancelled : DownloadAttemptOutcome
+        data class NonAudioResponse(val reason: String) : DownloadAttemptOutcome
         data class ExpiredUrl(val statusCode: Int) : DownloadAttemptOutcome
         data class NetworkPaused(val reason: String) : DownloadAttemptOutcome
         data class FatalFailed(val reason: String) : DownloadAttemptOutcome
