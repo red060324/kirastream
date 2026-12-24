@@ -1,16 +1,35 @@
 package io.github.red060324.kirastream.ui.detail
 
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 import io.github.red060324.kirastream.KiraStreamApp
 import io.github.red060324.kirastream.core.domain.model.DownloadState
 import io.github.red060324.kirastream.core.domain.model.OfflineDownloadItem
@@ -524,5 +543,155 @@ class DetailAndSearchUiTest {
         composeRule.onNodeWithTag("detail_start_batch_download_btn").performClick()
         assertEquals(1, batchReceived.size)
         assertEquals("第1话", batchReceived.first().second.title)
+    }
+
+    /**
+     * V-1.a, V-1.b, V-2.a, V-2.b, V-4.a, V-5.a:
+     * Kazumi-style transparent-to-background TopAppBar collapse lifecycle:
+     * - Expanded (scroll == 0): single title only (DetailHeader), TopAppBar title absent, transparent bar.
+     * - Collapsed (scrolled past measured title block): TopAppBar title displayed, container color matches
+     *   pure page background (no grey elevation tint), back button works in both states.
+     * - Scrolling back to 0 hides TopAppBar title again.
+     * - Switching bgmId resets scroll position & TopAppBar back to expanded state.
+     */
+    @Test
+    fun detailTopBar_fullDetailScrollLifecycle_andAnimeSwitchReset() {
+        var currentBgmId by mutableLongStateOf(100L)
+        var backClicks = 0
+        var activeScrollState: ScrollState? = null
+        var scrollRunner: ((Int) -> Unit)? = null
+        var capturedPageBg: Color = Color.Unspecified
+
+        composeRule.setContent {
+            KiraStreamTheme {
+                capturedPageBg = MaterialTheme.colorScheme.background
+                val detail = remember(currentBgmId) {
+                    if (currentBgmId == 100L) {
+                        sampleDetail(100L, "在超市后门吸烟的二人", rank = 3645)
+                    } else {
+                        sampleDetail(200L, "葬送的芙莉莲", rank = 1)
+                    }
+                }
+                val contentScrollState = rememberSaveable(currentBgmId, saver = ScrollState.Saver) {
+                    ScrollState(0)
+                }
+                var headerTitleHeightPx by remember(currentBgmId) { mutableIntStateOf(0) }
+                val scope = rememberCoroutineScope()
+                activeScrollState = contentScrollState
+                scrollRunner = { targetPx -> scope.launch { contentScrollState.scrollTo(targetPx) } }
+
+                androidx.compose.material3.Scaffold(
+                    topBar = {
+                        DetailTopBar(
+                            title = detail.anime.displayTitle,
+                            mode = DetailTopBarCollapsePolicy.modeFor(hasDetailData = true, hasSeed = false),
+                            scrollPxProvider = { contentScrollState.value },
+                            measuredTitleHeightPx = headerTitleHeightPx,
+                            onBack = { backClicks += 1 },
+                        )
+                    },
+                ) { innerPadding ->
+                    androidx.compose.foundation.layout.Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(contentScrollState),
+                    ) {
+                        DetailHeader(
+                            detailData = detail,
+                            posterUrl = "",
+                            topPadding = innerPadding.calculateTopPadding(),
+                            currentFavoriteStatus = null,
+                            detailPoster = {},
+                            onOpenFavoritePicker = {},
+                            onFindSimilarWithAi = {},
+                            onCopyTitle = {},
+                            onTitleBlockHeightChanged = { h ->
+                                if (h > 0 && headerTitleHeightPx != h) headerTitleHeightPx = h
+                            },
+                        )
+                        Box(modifier = Modifier.fillMaxWidth().height(1600.dp))
+                    }
+                }
+            }
+        }
+
+        // V-1.a: At top (scroll == 0), TopAppBar title does not exist -> only 1 title node on screen.
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("detail_topbar_title").assertDoesNotExist()
+        composeRule.onAllNodesWithText("在超市后门吸烟的二人").assertCountEquals(1)
+
+        // V-1.b: Container color at scroll == 0 is transparent (alpha == 0f).
+        val expandedColor = resolveDetailTopBarContainerColor(
+            pageBackground = capturedPageBg,
+            visualState = DetailTopBarCollapsePolicy.resolve(DetailTopBarMode.FULL_DETAIL, scrollPx = 0, titleSpanPx = 120),
+        )
+        assertEquals(0f, expandedColor.alpha, 0.0001f)
+
+        // V-5.a: Back button clickable while expanded.
+        composeRule.onNodeWithTag("detail_topbar_back").performClick()
+        assertEquals(1, backClicks)
+
+        // V-2.a & V-2.b: Scroll past measured header title -> TopAppBar title becomes displayed & pure background color.
+        composeRule.runOnIdle { scrollRunner?.invoke(400) }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("detail_topbar_title").assertIsDisplayed()
+        val collapsedColor = resolveDetailTopBarContainerColor(
+            pageBackground = capturedPageBg,
+            visualState = DetailTopBarCollapsePolicy.resolve(DetailTopBarMode.FULL_DETAIL, scrollPx = 400, titleSpanPx = 120),
+        )
+        assertEquals(capturedPageBg, collapsedColor)
+
+        // V-5.a: Back button clickable while collapsed.
+        composeRule.onNodeWithTag("detail_topbar_back").performClick()
+        assertEquals(2, backClicks)
+
+        // V-2.a: Scroll back to 0 -> TopAppBar title disappears again.
+        composeRule.runOnIdle { scrollRunner?.invoke(0) }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("detail_topbar_title").assertDoesNotExist()
+        composeRule.onAllNodesWithText("在超市后门吸烟的二人").assertCountEquals(1)
+
+        // V-4.a: Deep-scroll then switch bgmId -> resets scroll to 0 and hides TopAppBar title for new anime.
+        composeRule.runOnIdle { scrollRunner?.invoke(400) }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("detail_topbar_title").assertIsDisplayed()
+
+        composeRule.runOnIdle { currentBgmId = 200L }
+        composeRule.waitForIdle()
+        assertEquals(0, activeScrollState?.value)
+        composeRule.onNodeWithTag("detail_topbar_title").assertDoesNotExist()
+        composeRule.onAllNodesWithText("葬送的芙莉莲").assertCountEquals(1)
+    }
+
+    /**
+     * V-4.b: Non-detail states:
+     * - Pure loading / error (no seed): TopAppBar displays fallback title "番剧详情".
+     * - Seed preview (inline seed.title visible): TopAppBar hides title to avoid duplication.
+     */
+    @Test
+    fun detailTopBar_nonFullDetailModes_fallbackAndSeedPreview() {
+        var hasSeed by mutableStateOf(false)
+        composeRule.setContent {
+            KiraStreamTheme {
+                val mode = DetailTopBarCollapsePolicy.modeFor(hasDetailData = false, hasSeed = hasSeed)
+                DetailTopBar(
+                    title = "番剧详情",
+                    mode = mode,
+                    scrollPxProvider = { 0 },
+                    measuredTitleHeightPx = 0,
+                    onBack = {},
+                )
+            }
+        }
+
+        // Loading / error without seed -> fallback title visible
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("detail_topbar_title").assertIsDisplayed()
+        composeRule.onNodeWithText("番剧详情").assertIsDisplayed()
+
+        // Seed preview -> TopAppBar title hidden
+        composeRule.runOnIdle { hasSeed = true }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("detail_topbar_title").assertDoesNotExist()
     }
 }
