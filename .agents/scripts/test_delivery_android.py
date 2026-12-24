@@ -1,0 +1,205 @@
+"""V-28/V-29. Temporary keys and repositories, no GitHub credentials or requests."""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import android_notes as notes
+import android_preview as preview
+import delivery as d
+import release as r
+import test_delivery as fixture
+
+
+class AndroidNotes(unittest.TestCase):
+    def test_paths_and_attribution(self):
+        app = "apps/android/core-music/src/commonMain/Playback.kt"
+        for path in ("apps/android/app/build.gradle.kts", "apps/android/gradle/libs.versions.toml", app):
+            self.assertEqual(notes.impact([path]), "client")
+        for path in ("services/api/main.go", ".agents/test.py", "docs/index.md", "apps/web/page.ts",
+                     "apps/android/core-common/src/commonTest/Test.kt"):
+            self.assertEqual(notes.impact([path]), "other")
+            self.assertEqual(notes.impact([path, app]), "mixed")
+        for changed in ([], ["unclassified"], ["apps/android/foo"]):
+            with self.assertRaises(ValueError):
+                notes.impact(changed)
+        for items in ([], ["English"], ["服务端升级"], ["[Android] English"], ["[Android] "],
+                      ["[Android] 修复播放", "[Android " + "a"*40 + "] 不存在的历史"]):
+            with self.assertRaises(ValueError):
+                notes.aggregate([], "mixed", items)
+        sha = "f"*40
+        history = [(sha, "client", ["保留中文", "English"])]
+        with self.assertRaises(ValueError):
+            notes.aggregate(history, "client", ["修复列表"])
+        self.assertEqual(notes.aggregate(history, "client", ["修复列表", f"[Android {sha}] 修复播放"]),
+                         ["保留中文", "修复播放", "修复列表"])
+
+
+class AndroidRelease(unittest.TestCase):
+    setUp = fixture.GitFixture.setUp
+    merge = fixture.GitFixture.merge
+
+    def add(self, path, content):
+        file = Path(path)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(content)
+        d.git("add", path)
+
+    def sign(self, rows, extra):
+        args = self.args[:self.args.index("--note")] + extra
+        args[args.index("--base")+1] = self.base
+        for row in rows:
+            args.extend(["--note", row])
+        with patch("sys.argv", args):
+            d.authorize()
+        self.sha = d.git("rev-parse", "HEAD")
+
+    def branch(self, name):
+        d.git("update-ref", "refs/remotes/origin/main", self.base)
+        d.git("switch", "-c", "feat/"+name)
+
+    def history(self):
+        d.git("tag", "v1.5.11", self.base)
+        self.base = self.merge()
+        self.prs = {self.base: dict(number=1, body="## 用户更新说明\n- 修复列表")}
+        self.branch("api")
+        self.add("services/api/server.go", "backend")
+        d.git("commit", "-qm", "fix(api): Backend only")
+        self.sign(["服务更新"], ["--deploy"])
+        self.base = self.merge()
+        self.prs[self.base] = dict(number=2, body="## 用户更新说明\n- 服务更新")
+        self.branch("rename")
+        d.git("mv", self.source, "services/api/moved")
+        d.git("commit", "-qm", "fix(ui): English")
+        self.sign(["English", "仅后端"], ["--deploy"])
+        self.base = self.merge()
+        self.prs[self.base] = dict(number=3, body="## 用户更新说明\n- English\n- 仅后端")
+        self.branch("new")
+        self.add(self.source, "new")
+        self.add("docs/index.md", "docs")
+        d.git("commit", "-qm", "feat(ui): English title")
+        self.rows = ["[Android] 修复列表", "工程更新", f"[Android {self.base}] 修复播放", "[Android] 新增菜单"]
+        self.expected = ["修复列表", "修复播放", "新增菜单"]
+
+    def simulate_publish(self, data):
+        apk = Path("apps/android/app/build/outputs/apk/release/app-release.apk")
+        apk.parent.mkdir(parents=True)
+        apk.write_bytes(b"apk")
+        with patch.object(r, "guard"), patch.object(r, "latest", return_value="v1.5.11"), \
+                patch.object(r, "api", return_value=[]), patch.object(r, "check_apk"), \
+                patch.object(r, "run", return_value="") as run:
+            r.publish(data, Path("."), "")
+            self.assertEqual(run.call_args.args[:3], ("gh", "release", "edit"))
+            self.assertIn("--notes=- 修复列表\n- 修复播放\n- 新增菜单", run.call_args.args)
+
+    def test_automatic(self):
+        self.history()
+        args = ["--policy", "patch", "--version", "1.5.12", "--code", "162"]
+        with patch.dict(os.environ, DELIVERY_SIGNERS=self.signers, GITHUB_EVENT_NAME="push",
+                        GITHUB_ACTIONS="true", GITHUB_EVENT_PATH="../event"), \
+                patch.object(r, "REPO", fixture.REPO), patch.object(r, "latest", return_value="v1.5.11"):
+            before = d.git("rev-parse", "HEAD")
+            for rows in ([], ["[Android] 新增菜单"]):
+                with self.assertRaises(ValueError):
+                    self.sign(rows, args)
+                self.assertEqual(d.git("rev-parse", "HEAD"), before)
+            self.sign(self.rows, args)
+            sha = self.merge()
+            record = d.merged_intent(sha, fixture.REPO, self.signers)
+            self.assertEqual(record["aggregate"], d.digest(self.expected))
+            with self.assertRaises(ValueError):
+                d.preview(dict(record, aggregate=d.digest(self.rows)), fixture.REPO, self.signers, sha)
+            os.environ["GITHUB_SHA"] = sha
+            Path("../event").write_text("{}")
+            with patch("delivery_guard.guard", return_value=record):
+                r.plan()
+                data = json.loads(r.PLAN.read_text())
+                self.assertEqual(data["changes"], self.expected)
+                self.simulate_publish(data)
+                with patch.object(r, "metadata", return_value=data), patch.object(d, "preview") as recompute:
+                    r.plan()
+                    recompute.assert_not_called()
+                    self.assertEqual(json.loads(r.PLAN.read_text()), data)
+
+    def test_manual(self):
+        self.history()
+        self.sha = d.git("rev-parse", "HEAD")
+        pr = dict(number=4, head=dict(sha=self.sha, repo=dict(full_name=r.REPO)),
+                  base=dict(ref="main", sha=self.base), state="open",
+                  labels=[dict(name="release:patch")], body="## 用户更新说明\n- " + "\n- ".join(self.rows))
+        d.git("switch", "main")
+        d.git("remote", "add", "origin", ".")
+        d.git("update-ref", "refs/pull/4/head", self.sha)
+        event = "../event"
+        Path(event).write_text("{}")
+        run = dict(id=7, repository=dict(full_name=r.REPO), path=".github/workflows/android-preview.yml",
+                   head_branch="main", event="workflow_dispatch", conclusion="success", run_attempt=1,
+                   head_sha=self.base)
+        artifact = dict(id=8, workflow_run=dict(id=7), name=preview.NAME, expired=False)
+        endpoints = {"pulls/4": pr, "actions/runs/7": run, "actions/artifacts/8": artifact}
+        with patch.dict(os.environ, GITHUB_SHA=self.base, GITHUB_REPOSITORY=r.REPO, PR_NUMBER="4",
+                        GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_EVENT_PATH=event), \
+                patch.object(r, "guard"), patch.object(preview, "preflight"), \
+                patch.object(r, "merged_pr", side_effect=self.prs.get), \
+                patch.object(r, "api", side_effect=endpoints.__getitem__), \
+                patch.object(r, "latest", return_value="v1.5.11"):
+            preview.create()
+            frozen = json.loads(Path(preview.FILE).read_text())
+            self.assertEqual(frozen["changes"], self.expected)
+            self.assertEqual(frozen["aggregate"], d.digest(self.expected))
+            self.assertEqual([item["impact"] for item in frozen["history"]], ["client", "other", "mixed"])
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, "w") as z:
+                z.write(preview.FILE)
+            blob = stream.getvalue()
+            binding = "7:8:" + hashlib.sha256(blob).hexdigest()
+            sha = self.merge()
+            self.prs[sha] = pr
+            os.environ.update(GITHUB_SHA=sha, PREVIEW_BINDING=binding, ANDROID_PREVIEW_APPROVAL=binding)
+            with patch.object(preview, "download", return_value=blob):
+                for target, key, value in [(pr, "body", pr["body"].replace("新增菜单", "新增功能")),
+                                           (self.prs[self.base], "body", "## 用户更新说明\n- 合法中文"),
+                                           (artifact, "id", 9), (artifact, "expired", True),
+                                           (run, "conclusion", "failure"), (run, "head_branch", "other"),
+                                           (os.environ, "PREVIEW_BINDING", "7:9:"+binding[4:]),
+                                           (os.environ, "ANDROID_PREVIEW_APPROVAL", "")]:
+                    with patch.dict(target, {key: value}), self.assertRaises(ValueError):
+                        r.plan()
+                    self.assertFalse(r.PLAN.exists())
+                r.plan()
+                data = json.loads(r.PLAN.read_text())
+                self.assertEqual(data["changes"], self.expected)
+                self.simulate_publish(data)
+                # The release creates a remote tag after checkout. Re-run the
+                # real metadata and remote tag checks against another local repo.
+                d.git("clone", "--bare", ".", "../published")
+                d.git("remote", "set-url", "origin", "../published")
+                d.git("--git-dir=../published", "tag", "v1.5.12", sha)
+                self.assertEqual(d.git("tag", "--list", "v1.5.12"), "")
+                local = r.run
+
+                def read_asset(*args):
+                    return json.dumps(data) if args[0] == "curl" else local(*args)
+
+                with patch.object(r, "run", side_effect=read_asset), \
+                        patch.object(r, "latest", return_value="v1.5.12"), \
+                        patch.object(preview, "snapshot") as rebuild:
+                    self.assertEqual(preview.resolve(), (data, True))
+                    r.plan()
+                    rebuild.assert_not_called()
+                    self.assertEqual(json.loads(r.PLAN.read_text()), data)
+                    d.git("--git-dir=../published", "tag", "-f", "v1.5.12", self.base)
+                    with self.assertRaisesRegex(ValueError, "remote tag"):
+                        preview.resolve()
+
+    def test_no_commit_title_or_control_fallback(self):
+        self.sign([], [])
+        self.assertEqual(d.intent(self.sha, "feat/sample", self.base, fixture.REPO, self.signers)["notes"], [])
+        self.add(".agents/scripts/example.py", "changed")
+        d.git("commit", "-qm", "fix(ui): 修复播放")
+        with self.assertRaisesRegex(ValueError, "交付设施"):
+            self.sign(["修复播放"], [])

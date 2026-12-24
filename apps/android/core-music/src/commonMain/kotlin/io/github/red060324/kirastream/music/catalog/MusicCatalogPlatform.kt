@@ -19,13 +19,25 @@ data class ParsedExternalPlaylistRef(
     val canonicalUrl: String,
 )
 
+enum class PlaylistCompleteness(val warning: String?) {
+    COMPLETE(null),
+    RESTRICTED("部分歌曲访问受限，未同步"),
+    INCOMPLETE("歌单未加载完整，请重试"),
+}
+
 data class ExternalPlaylistDetail(
     val sourceCode: String,
     val playlistId: String,
     val name: String,
     val coverUrl: String,
     val tracks: List<AudioTrack>,
-)
+    val completeness: PlaylistCompleteness = PlaylistCompleteness.COMPLETE,
+) {
+    fun requireComplete(): ExternalPlaylistDetail {
+        check(completeness == PlaylistCompleteness.COMPLETE) { completeness.warning.orEmpty() }
+        return this
+    }
+}
 
 interface MusicCatalogPlatform {
     val platform: MusicPlatform
@@ -35,6 +47,8 @@ interface MusicCatalogPlatform {
     suspend fun fetchCharts(): List<MusicChartSummary>
     suspend fun fetchChartTracks(chartId: String, limit: Int = 50): List<AudioTrack>
     suspend fun fetchPlaylistDetail(playlistId: String): ExternalPlaylistDetail
+    suspend fun fetchPlaylistSample(playlistId: String, limit: Int): List<AudioTrack> =
+        fetchPlaylistDetail(playlistId).tracks.take(limit)
     suspend fun fetchLyrics(track: AudioTrack): LyricsDocument?
 }
 
@@ -117,7 +131,9 @@ class MusicCatalogService(
         val adapter = platformMap[platform]
             ?: throw MusicDomainException(MusicError.UnsupportedPlatform(platform.code))
         return try {
-            adapter.fetchDiscoverPlaylists(limit)
+            adapter.fetchDiscoverPlaylists(limit).onEach {
+                require(it.sourceCode == platform.code && it.id.isNotBlank() && it.name.isNotBlank())
+            }.distinctBy { it.id }
         } catch (e: CancellationException) {
             throw e
         } catch (e: MusicDomainException) {
@@ -155,11 +171,17 @@ class MusicCatalogService(
         }
     }
 
-    suspend fun fetchExternalPlaylist(platform: MusicPlatform, playlistId: String): ExternalPlaylistDetail {
+    suspend fun fetchPlaylistSample(platform: MusicPlatform, playlistId: String, limit: Int): List<AudioTrack> =
+        withPlaylistAdapter(platform) { fetchPlaylistSample(playlistId, limit.coerceIn(1, 100)) }
+
+    suspend fun fetchExternalPlaylist(platform: MusicPlatform, playlistId: String): ExternalPlaylistDetail =
+        withPlaylistAdapter(platform) { fetchPlaylistDetail(playlistId) }
+
+    private suspend fun <T> withPlaylistAdapter(platform: MusicPlatform, load: suspend MusicCatalogPlatform.() -> T): T {
         val adapter = platformMap[platform]
             ?: throw MusicDomainException(MusicError.UnsupportedPlatform(platform.code))
         return try {
-            adapter.fetchPlaylistDetail(playlistId)
+            adapter.load()
         } catch (e: CancellationException) {
             throw e
         } catch (e: MusicDomainException) {

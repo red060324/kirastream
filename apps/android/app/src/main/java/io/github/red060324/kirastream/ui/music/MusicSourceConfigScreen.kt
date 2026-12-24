@@ -113,8 +113,8 @@ fun MusicSourceConfigScreen(
     var pendingDeleteScript by remember { mutableStateOf<LxScriptRecord?>(null) }
 
     var updatingScriptIds by remember { mutableStateOf(emptySet<String>()) }
-    var probingScriptIds by remember { mutableStateOf(emptySet<String>()) }
-    var probeResults by remember { mutableStateOf<Map<String, List<LxPlatformProbeResult>>>(emptyMap()) }
+    var probingScript by remember(scripts) { mutableStateOf<LxScriptRecord?>(null) }
+    var probeResults by remember(scripts) { mutableStateOf<Map<String, List<LxPlatformProbeResult>>>(emptyMap()) }
 
     // Recommended source repository state (manual check only; never auto-fetches on open)
     var repoAddress by remember {
@@ -141,6 +141,26 @@ fun MusicSourceConfigScreen(
                 message = safeMessage,
                 duration = SnackbarDuration.Short,
             )
+        }
+    }
+
+    LaunchedEffect(scripts, probingScript) {
+        val script = probingScript ?: return@LaunchedEffect
+        val unsupported = MusicPlatform.entries.filterNot { script.supportsPlatform(it.code) }
+            .map { LxPlatformProbeResult(it.code, false, errorSummary = "未支持") }
+        probeResults = probeResults + (script.id to unsupported)
+        try {
+            scriptProvider.probeScript(script.id, catalogService) { item ->
+                if (probingScript == script) {
+                    probeResults = probeResults + (script.id to (probeResults[script.id].orEmpty() + item))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            showNotice("测活失败", isError = true)
+        } finally {
+            if (probingScript == script) probingScript = null
         }
     }
 
@@ -375,7 +395,7 @@ fun MusicSourceConfigScreen(
                 items(scripts, key = { it.id }) { script ->
                     val meta = scriptMetaMap[script.id]
                     val isUpdating = script.id in updatingScriptIds
-                    val isProbing = script.id in probingScriptIds
+                    val isProbing = script == probingScript
                     val cardBusy = isUpdating || isProbing
                     val canOnlineUpdate = meta?.importKind == LxScriptImportKind.HTTPS_URL && !meta.sourceUrl.isNullOrBlank()
                     val cardProbeResults = probeResults[script.id]
@@ -513,19 +533,7 @@ fun MusicSourceConfigScreen(
                                             showNotice("该脚本未声明可检测平台", isError = true)
                                             return@TextButton
                                         }
-                                        scope.launch {
-                                            probingScriptIds = probingScriptIds + script.id
-                                            try {
-                                                val res = scriptProvider.probeScript(script.id, catalogService)
-                                                probeResults = probeResults + (script.id to res)
-                                            } catch (e: CancellationException) {
-                                                throw e
-                                            } catch (err: Throwable) {
-                                                showNotice(err.message ?: "测活失败", isError = true)
-                                            } finally {
-                                                probingScriptIds = probingScriptIds - script.id
-                                            }
-                                        }
+                                        probingScript = script
                                     },
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                     modifier = Modifier.testTag("music_script_probe_${script.id}"),
@@ -613,27 +621,27 @@ fun MusicSourceConfigScreen(
                                 ) {
                                     cardProbeResults.forEach { res ->
                                         val pName = MusicPlatform.fromCode(res.sourceCode)?.displayName ?: res.sourceCode
-                                        val label = if (res.reachable) {
-                                            "$pName ✓ ${res.latencyMs}ms"
-                                        } else {
-                                            val reason = res.errorSummary.ifBlank { "失败" }.take(12)
-                                            "$pName ✗ $reason"
+                                        val unsupported = res.errorSummary == "未支持"
+                                        val status = when {
+                                            res.reachable -> "解析可用 ${res.latencyMs}ms"
+                                            res.errorSummary == "目录取样失败" -> "无样本"
+                                            else -> res.errorSummary.ifBlank { "失败" }.take(12)
                                         }
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
-                                            color = if (res.reachable) {
-                                                MaterialTheme.colorScheme.primaryContainer
-                                            } else {
-                                                MaterialTheme.colorScheme.errorContainer
+                                            color = when {
+                                                res.reachable -> MaterialTheme.colorScheme.primaryContainer
+                                                unsupported -> MaterialTheme.colorScheme.surfaceVariant
+                                                else -> MaterialTheme.colorScheme.errorContainer
                                             },
                                         ) {
                                             Text(
-                                                text = label,
+                                                text = "$pName $status",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = if (res.reachable) {
-                                                    MaterialTheme.colorScheme.onPrimaryContainer
-                                                } else {
-                                                    MaterialTheme.colorScheme.onErrorContainer
+                                                color = when {
+                                                    res.reachable -> MaterialTheme.colorScheme.onPrimaryContainer
+                                                    unsupported -> MaterialTheme.colorScheme.onSurfaceVariant
+                                                    else -> MaterialTheme.colorScheme.onErrorContainer
                                                 },
                                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                             )

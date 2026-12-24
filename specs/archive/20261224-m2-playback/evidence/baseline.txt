@@ -1,0 +1,7 @@
+39a4d88 macOS Gradle 9.9.4 apps/android
+gradle :core-music:desktopTest --tests '*QuickJsSandboxNativeTest*' --tests '*LxCatalogAndProviderTest*' --offline
+BUILD SUCCESSFUL in 8s
+<testsuite name="LxCatalogAndProviderTest[desktop]" tests="7" skipped="0" failures="0" errors="0"
+<testsuite name="QuickJsSandboxNativeTest[desktop]" tests="3" skipped="0" failures="0" errors="0"
+List of devices attached
+

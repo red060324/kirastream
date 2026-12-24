@@ -31,4 +31,13 @@ def guard(kind):
 
 
 if __name__ == "__main__":
-    guard(sys.argv[1])
+    if sys.argv[1] == "android" and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+        import android_preview
+        android_preview.preflight()
+        release.output("ship", "true")
+    elif (sys.argv[1] == "android" and os.environ["GITHUB_EVENT_NAME"] == "push"
+          and not any(line.startswith(d.PREFIX) for line in
+                      d.git("show", "-s", "--format=%B", "HEAD^2").splitlines())):
+        release.summary("无签署记录，跳过自动发布")
+    else:
+        guard(sys.argv[1])

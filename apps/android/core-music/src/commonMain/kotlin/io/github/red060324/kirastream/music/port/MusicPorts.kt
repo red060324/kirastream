@@ -52,6 +52,24 @@ interface JsSandboxPort {
         quality: AudioQuality,
     ): ResolvedAudioStream
 
+    /** Implementations without an independent worker skip speculative work. */
+    suspend fun preResolveMusicUrl(
+        script: LxScriptRecord,
+        track: AudioTrack,
+        quality: AudioQuality,
+    ): ResolvedAudioStream? = null
+
+    suspend fun withProbeSession(
+        script: LxScriptRecord,
+        timeoutMs: Long,
+        consume: suspend (suspend (AudioTrack, AudioQuality) -> LxPlatformProbeResult) -> Unit,
+    ) {
+        consume { track, quality ->
+            probeScript(script, listOf(track to quality), timeoutMs).singleOrNull()
+                ?: LxPlatformProbeResult(track.key.sourceCode, false, 0L, "测活未返回结果")
+        }
+    }
+
     suspend fun evictScript(scriptId: String)
 
     fun clearCircuit(scriptId: String) {}

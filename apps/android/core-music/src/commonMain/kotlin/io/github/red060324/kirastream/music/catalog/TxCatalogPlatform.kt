@@ -1,6 +1,8 @@
 package io.github.red060324.kirastream.music.catalog
 
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.arr
+import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.discoverArray
+import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.invalidDiscover
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.asObj
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.formatPlayCount
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.longVal
@@ -82,10 +84,11 @@ class TxCatalogPlatform(
             body = payload,
             headers = txHeaders,
         )
-        val list = root.obj("playlist")?.obj("data")?.arr("v_playlist").orEmpty()
-        return list.mapNotNull { el ->
-            val o = el.asObj() ?: return@mapNotNull null
-            val tid = o.str("tid").ifBlank { return@mapNotNull null }
+        if (listOfNotNull(root, root.obj("playlist")).any { "code" in it && it.str("code") != "0" }) invalidDiscover()
+        val list = root.obj("playlist")?.obj("data").discoverArray("v_playlist")
+        return list.map { el ->
+            val o = el.asObj() ?: invalidDiscover()
+            val tid = o.str("tid").ifBlank { invalidDiscover() }
             MusicDiscoverPlaylist(
                 id = tid,
                 sourceCode = platform.code,

@@ -23,7 +23,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.runtime.mutableStateMapOf
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -70,27 +74,32 @@ fun MusicHubScreen(
     var selectedPlatform by rememberSaveable { mutableStateOf(MusicPlatform.WY) }
     var reloadNonce by remember { mutableIntStateOf(0) }
 
-    var discoverPlaylists by remember { mutableStateOf<List<MusicDiscoverPlaylist>>(emptyList()) }
-    var charts by remember { mutableStateOf<List<MusicChartSummary>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
+    val cache = remember(catalogService) { mutableStateMapOf<MusicPlatform, List<MusicDiscoverPlaylist>>() }
+    val discovering = activeTab == MusicHubTab.DISCOVER
+    val discoverPlaylists = if (discovering) cache[selectedPlatform].orEmpty() else emptyList()
+    val platform = selectedPlatform
+    var charts by remember(platform, activeTab) { mutableStateOf<List<MusicChartSummary>>(emptyList()) }
+    var isLoading by remember(platform, activeTab, reloadNonce) { mutableStateOf(true) }
+    var errorMessage by remember(platform, activeTab, reloadNonce) { mutableStateOf<String?>(null) }
 
     val miniPlayerPadding = LocalMiniPlayerBottomPadding.current
 
-    LaunchedEffect(activeTab, selectedPlatform, reloadNonce) {
-        isLoading = true
-        errorMessage = null
-        runCatching {
-            when (activeTab) {
-                MusicHubTab.DISCOVER -> {
-                    discoverPlaylists = catalogService.fetchDiscoverPlaylists(selectedPlatform)
-                }
-                MusicHubTab.CHARTS -> {
-                    charts = catalogService.fetchCharts(selectedPlatform)
-                }
+    LaunchedEffect(catalogService, activeTab, platform, reloadNonce) {
+        try {
+            if (discovering) {
+                val cards = catalogService.fetchDiscoverPlaylists(platform)
+                ensureActive()
+                cache[platform] = cards
+            } else {
+                val result = catalogService.fetchCharts(platform)
+                ensureActive()
+                charts = result
             }
-        }.onFailure { err ->
-            errorMessage = err.message ?: "${selectedPlatform.displayName}加载失败"
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: Exception) {
+            ensureActive()
+            errorMessage = err.message ?: "${platform.displayName}加载失败"
         }
         isLoading = false
     }
@@ -125,6 +134,15 @@ fun MusicHubScreen(
                     )
                 }
             }
+            if (discovering) {
+                IconButton(
+                    onClick = { reloadNonce++ },
+                    enabled = !isLoading,
+                    modifier = Modifier.testTag("music_discover_refresh"),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = "刷新歌单")
+                }
+            }
             IconButton(
                 onClick = onOpenSearch,
                 modifier = Modifier.testTag("music_hub_search_btn"),
@@ -155,12 +173,19 @@ fun MusicHubScreen(
             }
         }
 
+        if (discoverPlaylists.isNotEmpty() && (isLoading || errorMessage != null)) {
+            Text(
+                text = if (isLoading) "正在刷新…" else "刷新失败，显示上次结果 · 点击重试",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.clickable(enabled = !isLoading) { reloadNonce++ }.padding(16.dp),
+            )
+        }
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when {
-                isLoading -> {
+                isLoading && discoverPlaylists.isEmpty() -> {
                     CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
                 }
-                errorMessage != null -> {
+                errorMessage != null && discoverPlaylists.isEmpty() -> {
                     KiraStateView(
                         icon = Icons.Rounded.CloudOff,
                         title = "${selectedPlatform.displayName}暂不可用",
@@ -170,7 +195,10 @@ fun MusicHubScreen(
                         modifier = Modifier.align(Alignment.Center),
                     )
                 }
-                activeTab == MusicHubTab.DISCOVER -> {
+                discovering && discoverPlaylists.isEmpty() -> {
+                    Text("暂无推荐歌单", modifier = Modifier.align(Alignment.Center))
+                }
+                discovering -> {
                     LazyVerticalGrid(
                         columns = GridCells.Adaptive(minSize = 112.dp),
                         contentPadding = PaddingValues(

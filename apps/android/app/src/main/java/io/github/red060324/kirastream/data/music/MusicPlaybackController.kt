@@ -27,7 +27,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.withContext
+import io.github.red060324.kirastream.music.domain.ResolvedAudioStream
 
 data class MusicPlaybackUiState(
     val queue: List<AudioTrack> = emptyList(),
@@ -35,6 +39,9 @@ data class MusicPlaybackUiState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val isResolving: Boolean = false,
+    val instance: Long = 0L,
+    val bufferedPositionMs: Long = 0L,
+    val scriptVersion: String? = null,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val activeQuality: AudioQuality = AudioQuality.Q320K,
@@ -65,7 +72,11 @@ class MusicPlaybackController(
     private val mediaFocusCoordinator: MediaFocusCoordinator,
     private val backend: MusicPlayerBackend,
     private val scope: CoroutineScope,
-    private val pollIntervalMs: Long = 500L,
+    private val pollIntervalMs: Long = 200L,
+    private val queueStore: MusicQueueStore? = null,
+    streamCache: (() -> MusicStreamCache)? = null,
+    network: Flow<android.net.Network?>? = null,
+    private val now: () -> Long = ::currentTimeMillis,
 ) {
     private val _state = MutableStateFlow(
         MusicPlaybackUiState(
@@ -75,30 +86,114 @@ class MusicPlaybackController(
     )
     val state: StateFlow<MusicPlaybackUiState> = _state.asStateFlow()
 
-    private val resolveGeneration = AtomicLong(0L)
+    private val sources = MusicSourceSession(sourceProvider, streamCache)
+    private var generation = 0L
     private var resolveJob: Job? = null
     private var lyricsJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var progressJob: Job? = null
+    @Volatile private var preloadJob: Job? = null
+    private var candidate: Int? = null
+    private var hasNetwork = false
+    private var wantsPlayback = false
+    private var prepared = false
+    private var refreshing = false
+    private var selection: MusicSelection? = null
+    internal var expires: Long? = null
+        private set
+    @Volatile private var pendingPreference: AudioQuality? = null
+    private var lastSave = 0L
 
-    init {
-        // Observe exclusive foreground focus (e.g., entering anime player pauses music cleanly)
+    private val restoring = queueStore?.let { store ->
         scope.launch {
-            mediaFocusCoordinator.isExclusiveForegroundActive.collect { exclusive ->
-                if (exclusive) {
-                    val cur = _state.value
-                    if (cur.isPlaying || cur.dismissedWhilePlaying) {
-                        backend.setPlayWhenReady(false)
-                        _state.update {
-                            it.copy(
-                                isPlaying = false,
-                                dismissedWhilePlaying = false,
-                            )
-                        }
-                    }
-                }
+            val restored = store.restore() ?: return@launch
+            if (generation == 0L && !_state.value.hasActiveTrack) {
+                _state.value = restored
             }
         }
+    }
+
+    // Media buttons may arrive before the asynchronous queue read has completed.
+    fun resumeFromSystem() {
+        val requested = generation
+        scope.launch {
+            restoring?.join()
+            if (generation == requested) resume()
+        }
+    }
+
+    init {
+        if (network != null) scope.launch {
+            network.collect { value ->
+                if (hasNetwork || value != null && state.value.hasActiveTrack) {
+                    pendingPreference = null
+                    sources.changeContext()
+                }
+                hasNetwork = value != null
+                resetPreload()
+            }
+        }
+        scope.launch {
+            sourceProvider.observeScripts().drop(1).collect {
+                sources.changeContext()
+                pendingPreference = null
+                resetPreload()
+            }
+        }
+        scope.launch {
+            mediaFocusCoordinator.isExclusiveForegroundActive.collect { exclusive ->
+                if (exclusive && state.value.hasActiveTrack) pause()
+            }
+        }
+    }
+
+    private fun resetPreload() {
+        preloadJob?.cancel()
+        preloadJob = null
+        candidate = null
+        schedulePreload()
+    }
+
+    private fun schedulePreload() {
+        val cur = state.value
+        if (!hasNetwork || !cur.isPlaying || cur.isResolving || cur.queue.size < 2 ||
+            cur.playMode == PlayMode.REPEAT_ONE || cur.sleepTimer.preset == SleepTimerPreset.END_OF_TRACK ||
+            preloadJob != null) return
+        val idx = QueueNavigationPolicy.nextIndex(cur.queue.size, cur.currentIndex, cur.playMode, false)
+        candidate = idx
+        preloadJob = scope.launch {
+            delay(1200)
+            val next = cur.queue[idx]
+            try {
+                if (offlineManager.findItemForTrack(next.key)?.state != DownloadState.COMPLETED) {
+                    sources.prefetch(next, preferences.getPreferredQuality())
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Speculative work never changes the foreground playback result.
+            }
+        }
+    }
+
+    // Storage runs on IO. Never wait for the player looper while clearing disk spans.
+    fun clearStreamState() {
+        preloadJob?.cancel()
+        pendingPreference = null
+        sources.changeContext()
+    }
+
+    fun savePosition() {
+        if (!state.value.hasActiveTrack) return
+        samplePosition()
+        queueStore?.save(state.value)
+        lastSave = android.os.SystemClock.elapsedRealtime()
+    }
+
+    fun onServiceDetached() {
+        (backend as? ServiceBackedMusicPlayerBackend)?.detach()
+        prepared = false
+        pause()
     }
 
     fun onServiceAttached(service: KiraMusicService) {
@@ -106,63 +201,63 @@ class MusicPlaybackController(
     }
 
     fun playTrack(track: AudioTrack, queue: List<AudioTrack> = listOf(track)) {
-        val effectiveQueue = if (queue.isEmpty()) listOf(track) else queue
+        val effectiveQueue = if (queue.none { it.key == track.key }) listOf(track) else queue
         val idx = effectiveQueue.indexOfFirst { it.key == track.key }.takeIf { it >= 0 } ?: 0
+        if (samePending(effectiveQueue, idx)) return
         playAtIndex(effectiveQueue, idx, startPositionMs = 0L, overrideScriptId = null, resetSleepTimerIfManual = true)
     }
 
     fun playQueue(queue: List<AudioTrack>, startIndex: Int = 0) {
         if (queue.isEmpty()) return
         val safeIdx = startIndex.coerceIn(0, queue.lastIndex)
+        if (samePending(queue, safeIdx)) return
         playAtIndex(queue, safeIdx, startPositionMs = 0L, overrideScriptId = null, resetSleepTimerIfManual = true)
     }
 
+    private fun samePending(queue: List<AudioTrack>, index: Int): Boolean {
+        val cur = state.value
+        return cur.isResolving && !prepared && cur.queue == queue && cur.currentIndex == index &&
+            pendingPreference == preferences.getPreferredQuality() && !refreshing
+    }
+
     fun togglePlayPause() {
-        val cur = _state.value
-        val track = cur.currentTrack ?: return
-        if (cur.isPlaying) {
-            pause()
-        } else {
-            if (mediaFocusCoordinator.isExclusiveForegroundActive.value) {
-                return
-            }
-            if (cur.error != null || cur.offlineMissingTrack != null) {
-                playAtIndex(cur.queue, cur.currentIndex, cur.positionMs, cur.activeOverrideScriptId, resetSleepTimerIfManual = false)
-            } else {
-                backend.setPlayWhenReady(true)
-                _state.update { it.copy(isPlaying = true, error = null) }
-                ensureProgressPoller()
-            }
-        }
+        if (state.value.run { isPlaying || isResolving || isBuffering }) pause() else resume()
     }
 
     fun pause() {
-        backend.setPlayWhenReady(false)
-        // Entering pause ALWAYS resets dismissedWhilePlaying = false to prevent ghost state
-        _state.update {
-            it.copy(
-                isPlaying = false,
-                dismissedWhilePlaying = false,
-            )
-        }
+        wantsPlayback = false
+        resolveJob?.cancel()
+        generation++
+        if (!backend.hasMedia()) {
+            backend.stopAndClear()
+            prepared = false
+        } else backend.setPlayWhenReady(false)
+        progressJob?.cancel()
+        _state.update { it.copy(isPlaying = false, isResolving = false, isBuffering = false, dismissedWhilePlaying = false) }
+        resetPreload()
+        savePosition()
     }
 
     fun resume(): Boolean {
-        if (mediaFocusCoordinator.isExclusiveForegroundActive.value) {
-            return false
+        val cur = state.value
+        if (!cur.hasActiveTrack || mediaFocusCoordinator.isExclusiveForegroundActive.value) return false
+        wantsPlayback = true
+        if (!prepared || cur.error != null) {
+            if (!cur.isResolving) retryCurrentTrack()
+        } else {
+            backend.setPlayWhenReady(true)
+            if (backend.isRunning()) onBackendIsPlayingChanged(true)
         }
-        val cur = _state.value
-        if (cur.currentTrack == null) return false
-        backend.setPlayWhenReady(true)
-        _state.update { it.copy(isPlaying = true, error = null) }
-        ensureProgressPoller()
         return true
     }
 
-    fun seekTo(positionMs: Long) {
-        val clamped = positionMs.coerceAtLeast(0L)
-        backend.seekTo(clamped)
-        _state.update { it.copy(positionMs = clamped) }
+    fun seekTo(positionMs: Long, instance: Long = state.value.instance) {
+        val cur = state.value
+        if (instance != cur.instance || cur.isResolving || !cur.hasActiveTrack) return
+        val target = positionMs.coerceIn(0, cur.durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE)
+        if (prepared) backend.seekTo(target)
+        _state.update { it.copy(positionMs = target) }
+        queueStore?.save(state.value)
     }
 
     fun skipNext(manual: Boolean = true) {
@@ -171,7 +266,7 @@ class MusicPlaybackController(
         if (manual && cur.sleepTimer.preset == SleepTimerPreset.END_OF_TRACK) {
             cancelSleepTimer()
         }
-        val nextIdx = QueueNavigationPolicy.nextIndex(
+        val nextIdx = candidate ?: QueueNavigationPolicy.nextIndex(
             queueSize = cur.queue.size,
             currentIndex = cur.currentIndex,
             mode = cur.playMode,
@@ -218,18 +313,21 @@ class MusicPlaybackController(
                 _state.update { it.copy(queue = updated) }
             }
         }
+        resetPreload()
+        savePosition()
     }
 
     fun cyclePlayMode(): PlayMode {
         val next = _state.value.playMode.next()
-        preferences.setPlayMode(next)
-        _state.update { it.copy(playMode = next) }
+        setPlayMode(next)
         return next
     }
 
     fun setPlayMode(mode: PlayMode) {
         preferences.setPlayMode(mode)
         _state.update { it.copy(playMode = mode) }
+        resetPreload()
+        savePosition()
     }
 
     fun dismissMiniPlayer() {
@@ -247,32 +345,20 @@ class MusicPlaybackController(
     }
 
     fun clearSession() {
-        resolveGeneration.incrementAndGet()
+        wantsPlayback = false
+        generation++
         resolveJob?.cancel()
         lyricsJob?.cancel()
-        cancelSleepTimer()
+        sleepTimerJob?.cancel()
         progressJob?.cancel()
+        prepared = false
+        selection = null
         backend.stopAndClear()
-        _state.update {
-            it.copy(
-                queue = emptyList(),
-                currentIndex = -1,
-                isPlaying = false,
-                isBuffering = false,
-                isResolving = false,
-                positionMs = 0L,
-                durationMs = 0L,
-                isOfflinePlayback = false,
-                dismissedWhilePlaying = false,
-                lyrics = null,
-                isLyricsLoading = false,
-                error = null,
-                statusNotice = null,
-                offlineMissingTrack = null,
-                activeOverrideScriptId = null,
-                lastCacheKey = null,
-            )
-        }
+        (backend as? ServiceBackedMusicPlayerBackend)?.detach()
+        _state.value = MusicPlaybackUiState(instance = generation, activeQuality = preferences.getPreferredQuality(),
+            playMode = preferences.getPlayMode())
+        resetPreload()
+        queueStore?.save(state.value)
     }
 
     fun clearStatusNotice() {
@@ -282,7 +368,7 @@ class MusicPlaybackController(
     fun retryCurrentTrack() {
         val cur = _state.value
         if (cur.currentTrack == null) return
-        playAtIndex(cur.queue, cur.currentIndex, cur.positionMs, cur.activeOverrideScriptId, resetSleepTimerIfManual = false)
+        playAtIndex(cur.queue, cur.currentIndex, cur.positionMs, cur.activeOverrideScriptId, resetSleepTimerIfManual = false, pinnedVersion = cur.scriptVersion, retry = cur.error != null, preferred = cur.activeQuality)
     }
 
     /**
@@ -299,65 +385,27 @@ class MusicPlaybackController(
         if (targetQuality == cur.activeQuality && cur.error == null) {
             return
         }
-        val prevPosition = backend.currentPositionMs().takeIf { it > 0L } ?: cur.positionMs
-        val gen = resolveGeneration.incrementAndGet()
-        resolveJob?.cancel()
+        if (!prepared || !wantsPlayback || cur.isResolving) return
         _state.update { it.copy(isResolving = true, statusNotice = null) }
-
+        resetPreload()
         resolveJob = scope.launch {
             try {
-                val stream = sourceProvider.resolveStreamExactQuality(
-                    track = track,
-                    exactQuality = targetQuality,
-                    overrideScriptId = cur.activeOverrideScriptId,
-                )
-                if (resolveGeneration.get() != gen) return@launch
-                if (mediaFocusCoordinator.isExclusiveForegroundActive.value) {
-                    _state.update { it.copy(isResolving = false) }
-                    return@launch
-                }
-                val cacheKey = track.key.stableCacheKey(stream.quality)
+                val target = sources.select(track, targetQuality, cur.activeOverrideScriptId, cur.scriptVersion)
+                if (target.quality != targetQuality) throw MusicDomainException(MusicError.UnsupportedQuality(targetQuality))
+                val stream = requireNotNull(sources.resolve(track, target, exact = true))
+                if (!isActive || cur.instance != state.value.instance || mediaFocusCoordinator.isExclusiveForegroundActive.value) return@launch
+                val position = backend.currentPositionMs()
                 preferences.setPreferredQuality(stream.quality)
-                backend.playMedia(
-                    track = track,
-                    uri = stream.url,
-                    headers = stream.headers,
-                    customCacheKey = cacheKey,
-                    isOfflineLocalFile = false,
-                    startPositionMs = prevPosition,
-                )
-                _state.update {
-                    it.copy(
-                        isResolving = false,
-                        isPlaying = true,
-                        activeQuality = stream.quality,
-                        positionMs = prevPosition,
-                        lastCacheKey = cacheKey,
-                        error = null,
-                        statusNotice = "已切换至 ${stream.quality.shortBadge}",
-                    )
-                }
-                ensureProgressPoller()
+                generation++
+                refreshing = false
+                start(track, stream, target, position)
+                _state.update { it.copy(statusNotice = "已切换至 ${stream.quality.shortBadge}") }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: MusicDomainException) {
-                if (resolveGeneration.get() == gen) {
-                    // Keep existing audio playing uninterrupted!
-                    _state.update {
-                        it.copy(
-                            isResolving = false,
-                            statusNotice = e.error.userMessage,
-                        )
-                    }
-                }
-            } catch (_: Throwable) {
-                if (resolveGeneration.get() == gen) {
-                    _state.update {
-                        it.copy(
-                            isResolving = false,
-                            statusNotice = "切换 ${targetQuality.shortBadge} 失败，保持当前音质",
-                        )
-                    }
+            } catch (_: Exception) {
+                if (isActive && cur.instance == state.value.instance) {
+                    _state.update { it.copy(isResolving = false, statusNotice = "切换音质失败，保持当前音质") }
+                    schedulePreload()
                 }
             }
         }
@@ -370,7 +418,7 @@ class MusicPlaybackController(
     fun switchCurrentTrackScript(scriptId: String) {
         val cur = _state.value
         if (cur.currentTrack == null) return
-        val prevPosition = backend.currentPositionMs().takeIf { it > 0L } ?: cur.positionMs
+        val prevPosition = if (prepared) backend.currentPositionMs() else cur.positionMs
         playAtIndex(
             queue = cur.queue,
             index = cur.currentIndex,
@@ -406,6 +454,7 @@ class MusicPlaybackController(
         sleepTimerJob?.cancel()
         val initial = SleepTimerPolicy.start(preset, currentTimeMillis())
         _state.update { it.copy(sleepTimer = initial) }
+        resetPreload()
         if (preset == SleepTimerPreset.OFF || preset == SleepTimerPreset.END_OF_TRACK) {
             return
         }
@@ -427,10 +476,26 @@ class MusicPlaybackController(
         sleepTimerJob?.cancel()
         sleepTimerJob = null
         _state.update { it.copy(sleepTimer = SleepTimerState()) }
+        resetPreload()
     }
 
+    internal fun resolveMissingBytes(): (suspend () -> ResolvedAudioStream)? {
+        val source = selection ?: return null
+        val current = state.value
+        val track = current.currentTrack ?: return null
+        return {
+            check(state.value.instance == current.instance)
+            val fresh = sources.select(track, source.preferred, source.ref.id, source.ref.version)
+            check(fresh.identity == source.identity)
+            requireNotNull(sources.resolve(track, source, fillingHole = true))
+        }
+    }
+
+    internal fun acceptsStart(instance: Long) = state.value.instance == instance &&
+        wantsPlayback && !mediaFocusCoordinator.isExclusiveForegroundActive.value
+
     fun onBackendIsPlayingChanged(isPlaying: Boolean) {
-        if (isPlaying && mediaFocusCoordinator.isExclusiveForegroundActive.value) {
+        if (isPlaying && (!wantsPlayback || mediaFocusCoordinator.isExclusiveForegroundActive.value)) {
             backend.setPlayWhenReady(false)
             return
         }
@@ -441,7 +506,15 @@ class MusicPlaybackController(
                 cur.copy(isPlaying = true)
             }
         }
-        if (isPlaying) ensureProgressPoller()
+        if (isPlaying) {
+            ensureProgressPoller()
+            schedulePreload()
+        } else {
+            // End-of-track also emits isPlaying=false. Keep the chosen shuffle index until END.
+            preloadJob?.cancel()
+            preloadJob = null
+            savePosition()
+        }
     }
 
     fun onBackendPlaybackStateChanged(
@@ -455,12 +528,14 @@ class MusicPlaybackController(
                 durationMs = if (durationMs > 0L) durationMs else cur.durationMs,
             )
         }
+        if (isBuffering) ensureProgressPoller()
         if (ended) {
             onTrackEnded()
         }
     }
 
     fun onTrackEnded() {
+        if (!wantsPlayback) return
         val cur = _state.value
         // SleepTimer END_OF_TRACK takes precedence even over PlayMode.REPEAT_ONE
         if (SleepTimerPolicy.shouldPauseOnTrackEnd(cur.sleepTimer)) {
@@ -470,29 +545,46 @@ class MusicPlaybackController(
             return
         }
         if (cur.playMode == PlayMode.REPEAT_ONE) {
-            val track = cur.currentTrack ?: return
             if (cur.isOfflinePlayback || cur.lastCacheKey != null) {
                 backend.seekTo(0L)
                 backend.setPlayWhenReady(true)
                 _state.update { it.copy(positionMs = 0L, isPlaying = true) }
             } else {
-                playAtIndex(cur.queue, cur.currentIndex, 0L, cur.activeOverrideScriptId, resetSleepTimerIfManual = false)
+                playAtIndex(cur.queue, cur.currentIndex, 0L, cur.activeOverrideScriptId, resetSleepTimerIfManual = false, pinnedVersion = cur.scriptVersion, retry = cur.error != null, preferred = cur.activeQuality)
             }
             return
         }
         skipNext(manual = false)
     }
 
-    fun onBackendError(message: String) {
-        _state.update {
-            it.copy(
-                isPlaying = false,
-                isBuffering = false,
-                isResolving = false,
-                dismissedWhilePlaying = false,
-                error = MusicError.NetworkFailure(userMessage = message),
-            )
+    fun onBackendError(httpCode: Int? = null, versionChanged: Boolean = false) {
+        val cur = state.value
+        val expired = httpCode in setOf(401, 403, 410) && expires?.let { it <= now() } == true
+        if (wantsPlayback && (expired || versionChanged) && !refreshing && !cur.isOfflinePlayback && cur.hasActiveTrack) {
+            playAtIndex(cur.queue, cur.currentIndex, cur.positionMs, cur.activeOverrideScriptId,
+                false, forceOnline = true, pinnedVersion = cur.scriptVersion, retry = true,
+                preferred = cur.activeQuality, recovery = true)
+            return
         }
+        resolveJob?.cancel()
+        selection?.let { sources.links.remove(it.identity) }
+        fail(MusicError.NetworkFailure(httpCode, when {
+            cur.isOfflinePlayback -> "本地音频播放失败"
+            httpCode == 403 || httpCode == 401 -> "音频访问被拒绝，请检查音源权限"
+            else -> "音频请求失败，请重试"
+        }))
+    }
+
+    private fun fail(error: MusicError) {
+        wantsPlayback = false
+        prepared = false
+        backend.stopAndClear()
+        progressJob?.cancel()
+        _state.update { it.copy(isPlaying = false, isBuffering = false, isResolving = false,
+            dismissedWhilePlaying = false, error = error,
+            offlineMissingTrack = if (error is MusicError.OfflineFileMissing) it.currentTrack else null) }
+        resetPreload()
+        queueStore?.save(state.value)
     }
 
     private fun playAtIndex(
@@ -502,176 +594,136 @@ class MusicPlaybackController(
         overrideScriptId: String?,
         resetSleepTimerIfManual: Boolean,
         forceOnline: Boolean = false,
+        pinnedVersion: String? = null,
+        retry: Boolean = false,
+        preferred: AudioQuality = preferences.getPreferredQuality(),
+        recovery: Boolean = false,
     ) {
-        if (index !in queue.indices) return
-        val track = queue[index]
-        val gen = resolveGeneration.incrementAndGet()
+        val track = queue.getOrNull(index) ?: return
+        val gen = ++generation
         resolveJob?.cancel()
-        if (resetSleepTimerIfManual && _state.value.sleepTimer.preset == SleepTimerPreset.END_OF_TRACK) {
-            cancelSleepTimer()
+        lyricsJob?.cancel()
+        progressJob?.cancel()
+        prepared = false
+        wantsPlayback = true
+        refreshing = recovery
+        pendingPreference = if (!retry && overrideScriptId == null) preferred else null
+        selection = null
+        expires = null
+        backend.stopAndClear()
+        _state.update { it.copy(
+            instance = gen, queue = queue, currentIndex = index, isPlaying = false,
+            isResolving = true, isBuffering = false, bufferedPositionMs = 0,
+            positionMs = startPositionMs, durationMs = track.durationMs.coerceAtLeast(0),
+            activeQuality = preferred, activeOverrideScriptId = overrideScriptId, scriptVersion = pinnedVersion,
+            isOfflinePlayback = false, lastCacheKey = null, dismissedWhilePlaying = false,
+            lyrics = null, isLyricsLoading = true, error = null, statusNotice = null, offlineMissingTrack = null,
+        ) }
+        if (resetSleepTimerIfManual && state.value.sleepTimer.preset == SleepTimerPreset.END_OF_TRACK) cancelSleepTimer()
+        resetPreload()
+        queueStore?.save(state.value)
+        lyricsJob = scope.launch {
+            val doc = try {
+                withContext(Dispatchers.IO) { lyricsRepository.loadLyrics(track) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) { null }
+            if (isActive && state.value.currentTrack?.key == track.key) {
+                _state.update { it.copy(lyrics = doc, isLyricsLoading = false) }
+            }
         }
-
-        val preferredQuality = preferences.getPreferredQuality()
-        _state.update {
-            it.copy(
-                queue = queue,
-                currentIndex = index,
-                isResolving = true,
-                isBuffering = false,
-                positionMs = startPositionMs,
-                durationMs = track.durationMs.coerceAtLeast(0L),
-                dismissedWhilePlaying = false, // Playing a new track restores MiniPlayer
-                error = null,
-                statusNotice = null,
-                offlineMissingTrack = null,
-                activeOverrideScriptId = overrideScriptId,
-                lyrics = null,
-                isLyricsLoading = true,
-            )
-        }
-
-        loadLyricsAsync(track, gen)
 
         resolveJob = scope.launch {
             try {
-                // 1. Offline-first check (bypasses CacheDataSource and LX script resolution)
-                if (!forceOnline) {
-                    val offlineItem = offlineManager.findItemForTrack(track.key)
-                    if (offlineItem != null && offlineItem.state == DownloadState.COMPLETED) {
-                        val payload = offlineManager.decodePayload(offlineItem.localRef)
-                        val intactFile = offlineManager.findCompletedLocalFile(track.key)
-                        if (intactFile != null && payload != null && offlineManager.isLocalFileIntact(offlineItem)) {
-                            if (resolveGeneration.get() != gen) return@launch
-                            if (mediaFocusCoordinator.isExclusiveForegroundActive.value) {
-                                _state.update { it.copy(isResolving = false, isPlaying = false) }
-                                return@launch
-                            }
-                            backend.playMedia(
-                                track = track,
-                                uri = intactFile.second,
-                                headers = emptyMap(),
-                                customCacheKey = null,
-                                isOfflineLocalFile = true,
-                                startPositionMs = startPositionMs,
-                            )
-                            _state.update {
-                                it.copy(
-                                    isResolving = false,
-                                    isPlaying = true,
-                                    isOfflinePlayback = true,
-                                    activeQuality = payload.quality,
-                                    lastCacheKey = null,
-                                    error = null,
-                                    offlineMissingTrack = null,
-                                )
-                            }
-                            ensureProgressPoller()
-                            return@launch
-                        } else {
-                            // Completed in Room but local file missing or corrupted -> offline recovery prompt
-                            if (resolveGeneration.get() != gen) return@launch
-                            backend.setPlayWhenReady(false)
-                            _state.update {
-                                it.copy(
-                                    isResolving = false,
-                                    isPlaying = false,
-                                    isOfflinePlayback = false,
-                                    offlineMissingTrack = track,
-                                    error = MusicError.OfflineFileMissing(),
-                                )
-                            }
-                            return@launch
+                val local = if (forceOnline) null else withContext(Dispatchers.IO) {
+                    val item = offlineManager.findItemForTrack(track.key)
+                    if (item?.state != DownloadState.COMPLETED) return@withContext null
+                    val file = offlineManager.findCompletedLocalFile(track.key)
+                    val payload = offlineManager.decodePayload(item.localRef)
+                    if (file == null || payload == null || !offlineManager.isLocalFileIntact(item)) {
+                        throw MusicDomainException(MusicError.OfflineFileMissing())
+                    }
+                    ResolvedAudioStream(file.second, payload.quality)
+                }
+                if (!isActive || gen != generation) return@launch
+                val source = if (local != null) null else {
+                    sources.select(track, preferred, overrideScriptId, pinnedVersion) { ref ->
+                        if (isActive && gen == generation) {
+                            _state.update { it.copy(activeOverrideScriptId = ref.id, scriptVersion = ref.version) }
+                            queueStore?.save(state.value)
                         }
                     }
                 }
-
-                // 2. Online resolution via LxScriptProvider (strictly same-source, no cross-source substitution)
-                val stream = sourceProvider.resolveStream(
-                    track = track,
-                    preferredQuality = preferredQuality,
-                    overrideScriptId = overrideScriptId,
-                )
-                if (resolveGeneration.get() != gen) return@launch
+                if (!isActive || gen != generation) return@launch
+                val stream = local ?: requireNotNull(sources.resolve(track, requireNotNull(source), retry))
+                if (!isActive || gen != generation) return@launch
                 if (mediaFocusCoordinator.isExclusiveForegroundActive.value) {
-                    _state.update { it.copy(isResolving = false, isPlaying = false) }
+                    pause()
                     return@launch
                 }
-                val cacheKey = track.key.stableCacheKey(stream.quality)
-                backend.playMedia(
-                    track = track,
-                    uri = stream.url,
-                    headers = stream.headers,
-                    customCacheKey = cacheKey,
-                    isOfflineLocalFile = false,
-                    startPositionMs = startPositionMs,
-                )
-                _state.update {
-                    it.copy(
-                        isResolving = false,
-                        isPlaying = true,
-                        isOfflinePlayback = false,
-                        activeQuality = stream.quality,
-                        lastCacheKey = cacheKey,
-                        error = null,
-                    )
-                }
-                ensureProgressPoller()
+                start(track, stream, source, startPositionMs)
             } catch (e: CancellationException) {
+                if (isActive && gen == generation) fail(MusicError.ScriptTimeout())
                 throw e
-            } catch (e: MusicDomainException) {
-                if (resolveGeneration.get() == gen) {
-                    _state.update {
-                        it.copy(
-                            isResolving = false,
-                            isPlaying = false,
-                            error = e.error,
-                        )
-                    }
-                }
-            } catch (_: Throwable) {
-                if (resolveGeneration.get() == gen) {
-                    _state.update {
-                        it.copy(
-                            isResolving = false,
-                            isPlaying = false,
-                            error = MusicError.Unexpected("音源解析失败"),
-                        )
-                    }
-                }
+            } catch (e: Exception) {
+                if (isActive && gen == generation) fail(safeError((e as? MusicDomainException)?.error))
             }
         }
     }
 
-    private fun loadLyricsAsync(track: AudioTrack, gen: Long) {
-        lyricsJob?.cancel()
-        lyricsJob = scope.launch {
-            val doc = try {
-                lyricsRepository.loadLyrics(track)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                null
-            }
-            if (resolveGeneration.get() == gen) {
-                _state.update { it.copy(lyrics = doc, isLyricsLoading = false) }
-            }
+    private fun safeError(error: MusicError?): MusicError = when (error) {
+        is MusicError.ScriptTimeout -> MusicError.ScriptTimeout(when {
+            "排队" in error.userMessage -> "音源解析排队超时"
+            "初始化" in error.userMessage -> "音源初始化超时"
+            else -> "音源解析超时"
+        })
+        is MusicError.NoActiveScript -> MusicError.NoActiveScript("音源不可用，请重新选择音源")
+        is MusicError.OfflineFileMissing -> MusicError.OfflineFileMissing()
+        is MusicError.ScriptCircuitOpen -> MusicError.ScriptCircuitOpen()
+        is MusicError.UnsupportedPlatform -> MusicError.UnsupportedPlatform(error.sourceCode)
+        is MusicError.UnsupportedQuality -> MusicError.UnsupportedQuality(error.quality)
+        is MusicError.SecurityViolation -> MusicError.SecurityViolation()
+        else -> MusicError.Unexpected("音源解析失败，请重试")
+    }
+
+    private fun start(track: AudioTrack, stream: ResolvedAudioStream, source: MusicSelection?, position: Long) {
+        selection = source
+        expires = stream.expiresAtEpochMs
+        prepared = true
+        _state.update { it.copy(
+            instance = generation, isResolving = false, isPlaying = false, isBuffering = true,
+            positionMs = position, bufferedPositionMs = position, isOfflinePlayback = source == null,
+            activeQuality = stream.quality, activeOverrideScriptId = source?.ref?.id,
+            scriptVersion = source?.ref?.version, error = null,
+            lastCacheKey = source?.let { track.key.stableCacheKey(stream.quality) },
+        ) }
+        backend.playMedia(track, stream.url, stream.headers, source?.identity, source == null, position)
+        if (backend.isRunning()) {
+            _state.update { it.copy(isBuffering = false) }
+            onBackendIsPlayingChanged(true)
+        }
+        queueStore?.save(state.value)
+        lastSave = android.os.SystemClock.elapsedRealtime()
+        ensureProgressPoller()
+    }
+
+    private fun samplePosition() {
+        if (!prepared || !backend.hasMedia()) return
+        val pos = backend.currentPositionMs().coerceAtLeast(0)
+        val dur = backend.currentDurationMs()
+        val buffer = backend.bufferedPositionMs()
+        _state.update { cur ->
+            cur.copy(positionMs = pos, bufferedPositionMs = buffer.coerceAtLeast(pos),
+                durationMs = dur.takeIf { it > 0 } ?: cur.durationMs)
         }
     }
 
     private fun ensureProgressPoller() {
         if (progressJob?.isActive == true) return
         progressJob = scope.launch {
-            while (isActive && _state.value.isPlaying) {
-                val pos = backend.currentPositionMs()
-                val dur = backend.currentDurationMs()
-                if (pos > 0L || dur > 0L) {
-                    _state.update { cur ->
-                        cur.copy(
-                            positionMs = if (pos > 0L) pos else cur.positionMs,
-                            durationMs = if (dur > 0L) dur else cur.durationMs,
-                        )
-                    }
-                }
+            while (isActive && prepared && (state.value.isPlaying || state.value.isBuffering)) {
+                samplePosition()
+                if (android.os.SystemClock.elapsedRealtime() - lastSave >= 5000L) savePosition()
                 delay(pollIntervalMs)
             }
         }

@@ -313,6 +313,10 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
         )
     }
 
+    val musicStreamCache by lazy {
+        io.github.red060324.kirastream.data.music.MusicStreamCache(onlineMusicCache, okhttp3.OkHttpClient())
+    }
+
     val musicPlaybackController: MusicPlaybackController by lazy {
         MusicPlaybackController(
             sourceProvider = lxScriptProvider,
@@ -321,7 +325,10 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
             preferences = musicPreferences,
             mediaFocusCoordinator = mediaFocusCoordinator,
             backend = ServiceBackedMusicPlayerBackend(applicationContext),
-            scope = appScope,
+            scope = CoroutineScope(appScope.coroutineContext + Dispatchers.Main.immediate),
+            queueStore = io.github.red060324.kirastream.data.music.MusicQueueStore(noBackupFilesDir, appScope),
+            streamCache = { musicStreamCache },
+            network = io.github.red060324.kirastream.data.music.unmeteredNetworks(applicationContext),
         )
     }
 
@@ -433,6 +440,10 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
                 MusicDomainId to DomainStorageBinding(
                     registration = MusicStorageRegistration,
                     streamCache = onlineMusicCache,
+                    beforeClearStream = {
+                        musicPlaybackController.clearStreamState()
+                        musicStreamCache.clear()
+                    },
                     streamEvictor = onlineMusicCacheEvictor,
                     catalogTtlCache = null,
                     imageLoader = musicImageLoader,

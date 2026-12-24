@@ -75,7 +75,7 @@ def latest():
     return api("releases/latest")["tag_name"]
 
 
-def metadata(tag):
+def metadata(tag, *, published_sha=None):
     if not tag.startswith("v"):
         raise ValueError("invalid release tag")
     ota.version(tag[1:])
@@ -84,7 +84,13 @@ def metadata(tag):
     data = json.loads(run("curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
                           "--max-time", "30", "--retry", "3", "--retry-all-errors",
                           f"https://github.com/{REPO}/releases/download/{tag}/release.json"))
-    if tag != "v" + data["version"] or data["sha"] != run("git", "rev-parse", tag + "^{commit}"):
+    if tag != "v" + data["version"]:
+        raise ValueError("release metadata mismatch")
+    if published_sha and data["sha"] == published_sha:
+        # Publishing creates the remote tag after checkout. Check its
+        # target directly without fetching or rewriting any local ref.
+        verify_remote_tag(tag, published_sha)
+    elif data["sha"] != run("git", "rev-parse", tag + "^{commit}"):
         raise ValueError("release metadata mismatch")
     return data
 
@@ -116,6 +122,15 @@ def bootstrap_check(base, head, mode):
 
 def plan():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        import android_preview
+        data, resume = android_preview.resolve()
+        PLAN.write_text(json.dumps(data, ensure_ascii=False))
+        output("version", data["version"])
+        output("code", data["code"])
+        output("ready", "true")
+        output("resume", "true" if resume else "false")
+        return
     if "pull_request" not in event and os.getenv("GITHUB_EVENT_NAME") == "push" and os.getenv("GITHUB_ACTIONS") == "true":
         from delivery_guard import guard as preflight
         import delivery
@@ -125,13 +140,14 @@ def plan():
         sha = os.environ["GITHUB_SHA"]
         old = metadata(latest())
         if old.get("sha") == sha:
-            if (old["version"], old["code"], delivery.digest(old["changes"])) != (
-                    approved["version"], approved["code"], approved["aggregate"]):
+            if (old["version"], old["code"], old["previous"], old["text"], delivery.digest(old["changes"])) != (
+                    approved["version"], approved["code"], approved["previous"],
+                    "；".join(old["changes"]), approved["aggregate"]):
                 raise ValueError("published metadata differs from approved delivery")
             data = old
             output("resume", "true")
         else:
-            rows = delivery.preview(approved, REPO, os.environ["DELIVERY_SIGNERS"])
+            rows = delivery.preview(approved, REPO, os.environ["DELIVERY_SIGNERS"], sha)
             data = dict(version=approved["version"], code=approved["code"], sha=sha,
                         previous=approved["previous"], text="；".join(rows), changes=rows)
         PLAN.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -158,36 +174,21 @@ def plan():
             output("resume", "true")
             summary(f"恢复 {tag} 公开附件验证和 OTA 同步")
             return
-    # An approved preview must not silently advance to another baseline.
-    if preview:
-        head = pr["head"]["sha"]
-        subprocess.run(["git", "merge-base", "--is-ancestor", tag, head], check=True)
+        raise ValueError("手工新发布必须核对受保护的预览审批")
+    import android_preview
+    import delivery
+    head, base = pr["head"]["sha"], pr["base"]["sha"]
+    signers = os.getenv("DELIVERY_SIGNERS", "")
+    signed = delivery.intent(head, pr["head"]["ref"], base, REPO, signers)
+    if signed:
+        delivery.require(signed["policy"] == mode and signed["notes"] == notes(pr["body"]),
+                         "PR 与签署不一致")
+        rows = delivery.preview(signed, REPO, signers, head)
     else:
-        comparison = api(f"compare/{tag}...{pr['head']['sha']}")
-        if comparison["status"] not in ("identical", "ahead"):
-            raise ValueError("PR base predates latest release")
+        rows = android_preview.snapshot(pr, base, tag, old)["changes"]
     version, code = bump(old["version"], old["code"], mode)
-    current = notes(pr["body"])
-    if not current:
-        raise ValueError("在 PR 的 ## 用户更新说明 下填写 - 开头的用户可见更新")
-    summary(f"Android · {mode} · {tag} → v{version} · versionCode {code}")
-    if preview:
-        return
-    subprocess.run(["git", "merge-base", "--is-ancestor", tag, sha], check=True)
-    previous = run("git", "rev-list", "--first-parent", "--reverse", f"{tag}..{sha}^")
-    lines = []
-    for commit in previous.splitlines():
-        prior = merged_pr(commit)
-        if prior:
-            lines.extend(notes(prior["body"]))
-    lines = list(dict.fromkeys(lines + current))
-    text = "；".join(lines)
-    ota.validate(text)
-    data = dict(version=version, code=code, sha=sha, previous=tag, text=text, changes=lines)
-    PLAN.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    output("version", version)
-    output("code", code)
-    output("ready", "true")
+    summary(f"Android · {mode} · {tag} → v{version} · versionCode {code} · {delivery.digest(rows)}")
+    summary("\n".join("- " + line for line in rows))
 
 
 def check_certificate(certs):
@@ -303,7 +304,12 @@ if __name__ == "__main__":
         verify_ota(data, url)
         sys.exit()
     data = json.loads(PLAN.read_text())
-    if cmd in ("publish","verify") and os.getenv("GITHUB_ACTIONS") == "true":
+    if cmd in ("publish", "verify") and os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        import android_preview
+        approved, resume = android_preview.resolve()
+        if approved != data or resume != (cmd == "verify"):
+            raise ValueError("手工发布输入变化")
+    elif cmd in ("publish","verify") and os.getenv("GITHUB_ACTIONS") == "true":
         from delivery_guard import guard as preflight
         import delivery
         record = preflight("android")
@@ -313,6 +319,8 @@ if __name__ == "__main__":
                 or delivery.digest(data["changes"]) != record["aggregate"]
                 or data["text"] != "；".join(data["changes"])):
             raise ValueError("release inputs changed")
+        if cmd == "publish":
+            delivery.preview(record, REPO, os.environ["DELIVERY_SIGNERS"], data["sha"])
     if cmd == "publish":
         publish(data, sdk, url)
     elif cmd == "verify":

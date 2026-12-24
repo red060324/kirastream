@@ -666,6 +666,71 @@ class LxCatalogAndProviderTest {
         job.join()
     }
 
+    @Test
+    fun fivePlatformProbeStreamsFastResultsAndRetriesOnlyExpiredOrFailedSamples(): Unit = runBlocking {
+        val store = InMemoryLxScriptStore()
+        val provider = LxScriptProvider(store, { RecordingFakeSandbox() }, MusicPreferences(SimpleKvStore()))
+        val script = LxScriptRecord(
+            "all", LxScriptMetadata("All"), "/* script */",
+            MusicPlatform.entries.map { LxPlatformCapability(it.code, listOf(AudioQuality.Q128K)) }, true,
+        )
+        store.saveScript(script, true)
+        val calls = mutableListOf<MusicPlatform>()
+        var active = 0
+        var peak = 0
+        val catalog = MusicCatalogService(MusicPlatform.entries.map { source ->
+            object : MusicCatalogPlatform {
+                override val platform = source
+                override suspend fun searchTracks(query: String, limit: Int) = emptyList<AudioTrack>()
+                override suspend fun fetchDiscoverPlaylists(limit: Int) = emptyList<MusicDiscoverPlaylist>()
+                override suspend fun fetchCharts(): List<MusicChartSummary> {
+                    calls += source
+                    peak = maxOf(peak, ++active)
+                    try {
+                        if (source == MusicPlatform.WY && calls.size == 1) delay(5_000)
+                        delay(5)
+                        return listOf(MusicChartSummary("chart", source.code, "Top"))
+                    } finally {
+                        active--
+                    }
+                }
+                override suspend fun fetchChartTracks(chartId: String, limit: Int) = listOf(
+                    AudioTrack(AudioTrackKey(SourceProviderId.LX_SCRIPT, source.code, "sample"), "T", "A"),
+                )
+                override suspend fun fetchPlaylistDetail(playlistId: String) = error("no full playlist")
+                override suspend fun fetchLyrics(track: AudioTrack) = null
+            }
+        })
+        val progress = mutableListOf<LxPlatformProbeResult>()
+        val batch = provider.probeScript(script.id, catalog, catalogSampleTimeoutMs = 200) { progress += it }
+        assertEquals(3, peak)
+        assertEquals(0, active)
+        assertEquals(MusicPlatform.entries.map { it.code }, batch.map { it.sourceCode })
+        assertEquals(4, progress.take(4).count { it.reachable })
+        assertEquals("目录取样超时", progress.last().errorSummary)
+        assertTrue(provider.probeScript(script.id, catalog).all { it.reachable })
+        assertEquals(6, calls.size)
+        assertEquals(MusicPlatform.WY, calls.last())
+
+        val deleted = object : MusicCatalogPlatform {
+            override val platform = MusicPlatform.WY
+            override suspend fun searchTracks(query: String, limit: Int) = emptyList<AudioTrack>()
+            override suspend fun fetchDiscoverPlaylists(limit: Int) = emptyList<MusicDiscoverPlaylist>()
+            override suspend fun fetchCharts(): List<MusicChartSummary> {
+                store.deleteScript(script.id)
+                return emptyList()
+            }
+            override suspend fun fetchChartTracks(chartId: String, limit: Int) = emptyList<AudioTrack>()
+            override suspend fun fetchPlaylistDetail(playlistId: String) = error("no full playlist")
+            override suspend fun fetchLyrics(track: AudioTrack) = null
+        }
+        progress.clear()
+        assertFailsWith<CancellationException> {
+            provider.probeScript(script.id, MusicCatalogService(listOf(deleted))) { progress += it }
+        }
+        assertTrue(progress.isEmpty())
+    }
+
     private class InMemoryLxScriptStore : LxScriptStore {
         private val flow = MutableStateFlow<List<LxScriptRecord>>(emptyList())
         fun all(): List<LxScriptRecord> = flow.value
