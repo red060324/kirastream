@@ -27,6 +27,7 @@ internal data class MusicQueueSnapshot(
     val quality: AudioQuality,
     val scriptId: String?,
     val scriptVersion: String?,
+    val queueContextId: String? = null,
 ) {
     fun restore(): MusicPlaybackUiState? {
         val track = queue.getOrNull(index) ?: return null
@@ -34,16 +35,28 @@ internal data class MusicQueueSnapshot(
             queue.any { it.platform == null || it.key.providerId != SourceProviderId.LX_SCRIPT || it != safe(it) }
         ) return null
         return MusicPlaybackUiState(
-            queue = queue, currentIndex = index, playMode = mode, activeQuality = quality,
+            queue = queue,
+            currentIndex = index,
+            playMode = mode,
+            activeQuality = quality,
             positionMs = position.coerceAtMost(track.durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE),
-            durationMs = track.durationMs.coerceAtLeast(0), activeOverrideScriptId = scriptId,
+            durationMs = track.durationMs.coerceAtLeast(0),
+            activeScriptId = scriptId,
             scriptVersion = scriptVersion,
+            queueContextId = sanitizeContextId(queueContextId),
         )
     }
 
     companion object {
         private val ids = setOf("songmid", "hash", "copyrightId", "strMediaMid", "albumMid", "albumId", "hqHash", "sqHash", "resHash")
         private val safeId = Regex("[A-Za-z0-9_.-]{1,256}")
+        private val safeContextId = Regex("^(playlist|online|offline):[A-Za-z0-9_.:-]{1,128}$")
+
+        internal fun sanitizeContextId(raw: String?): String? {
+            val trimmed = raw?.trim() ?: return null
+            if (trimmed.isEmpty() || trimmed.any { it in "?@#" }) return null
+            return trimmed.takeIf { safeContextId.matches(it) }
+        }
 
         private fun safe(track: AudioTrack) = track.copy(
             coverUrl = track.coverUrl.takeIf { it.startsWith("https://") && it.none { c -> c in "?@#" } }.orEmpty(),
@@ -51,8 +64,16 @@ internal data class MusicQueueSnapshot(
         )
 
         fun from(s: MusicPlaybackUiState) = MusicQueueSnapshot(
-            1, s.queue.map(::safe), s.currentIndex, s.currentTrack?.key?.serialized.orEmpty(),
-            s.positionMs, s.playMode, s.activeQuality, s.activeOverrideScriptId, s.scriptVersion,
+            version = 1,
+            queue = s.queue.map(::safe),
+            index = s.currentIndex,
+            trackKey = s.currentTrack?.key?.serialized.orEmpty(),
+            position = s.positionMs,
+            mode = s.playMode,
+            quality = s.activeQuality,
+            scriptId = s.activeScriptId,
+            scriptVersion = s.scriptVersion,
+            queueContextId = sanitizeContextId(s.queueContextId),
         )
     }
 }
@@ -62,12 +83,13 @@ class MusicQueueStore(directory: File, scope: CoroutineScope) {
     private val file = AtomicFile(File(directory, "music-queue-v1.json"))
     private val writes = Channel<MusicPlaybackUiState>(Channel.CONFLATED)
     private val lock = Any()
+    private val json = Json { ignoreUnknownKeys = true }
 
     init {
         scope.launch(Dispatchers.IO) {
             for (state in writes) {
                 try {
-                    val bytes = Json.encodeToString(MusicQueueSnapshot.from(state)).encodeToByteArray()
+                    val bytes = json.encodeToString(MusicQueueSnapshot.from(state)).encodeToByteArray()
                     synchronized(lock) {
                         val out = file.startWrite()
                         try {
@@ -90,7 +112,7 @@ class MusicQueueStore(directory: File, scope: CoroutineScope) {
     suspend fun restore(): MusicPlaybackUiState? = withContext(Dispatchers.IO) {
         try {
             val bytes = synchronized(lock) { file.readFully() }
-            Json.decodeFromString<MusicQueueSnapshot>(bytes.decodeToString()).restore()
+            json.decodeFromString<MusicQueueSnapshot>(bytes.decodeToString()).restore()
         } catch (_: Exception) {
             null
         }

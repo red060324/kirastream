@@ -181,8 +181,9 @@ class KiraMusicService : MediaSessionService() {
                 if (!current()) return
                 val causes = generateSequence<Throwable>(error) { it.cause }.take(12).toList()
                 controller.onBackendError(
-                    causes.filterIsInstance<MusicStreamHttpException>().firstOrNull()?.statusCode,
-                    causes.any { it is MusicStreamVersionException },
+                    httpCode = causes.filterIsInstance<MusicStreamHttpException>().firstOrNull()?.statusCode,
+                    versionChanged = causes.any { it is MusicStreamVersionException },
+                    nonAudio = causes.any { it is MusicStreamNonAudioException },
                 )
             }
         }
@@ -342,17 +343,24 @@ class KiraMusicService : MediaSessionService() {
             }
 
             return ProgressiveMediaSource.Factory(dataSourceFactory)
-                .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy() {
-                    override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
-                        // Expiry and representation changes belong to the controller's one-shot recovery.
-                        val cause = info.exception
-                        if (cause is MusicStreamVersionException || cause is MusicHoleException ||
-                            cause is MusicStreamHttpException && cause.statusCode in 400..499
-                        ) return C.TIME_UNSET
-                        return super.getRetryDelayMsFor(info)
-                    }
-                })
+                .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy())
                 .createMediaSource(mediaItemBuilder.build())
+        }
+
+        internal fun loadErrorHandlingPolicy(): LoadErrorHandlingPolicy = object : DefaultLoadErrorHandlingPolicy() {
+            override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                // Expiry, representation changes, client HTTP errors, and non-audio payloads belong to controller recovery.
+                val noRetry = generateSequence<Throwable>(info.exception) { it.cause }
+                    .take(8)
+                    .any { cause ->
+                        cause is MusicStreamNonAudioException ||
+                            cause is MusicStreamVersionException ||
+                            cause is MusicHoleException ||
+                            (cause is MusicStreamHttpException && cause.statusCode in 400..499)
+                    }
+                if (noRetry) return C.TIME_UNSET
+                return super.getRetryDelayMsFor(info)
+            }
         }
     }
 }

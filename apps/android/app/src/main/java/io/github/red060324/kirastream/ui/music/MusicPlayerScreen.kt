@@ -145,13 +145,13 @@ fun MusicPlayerScreen(
         )
     }
 
-    LaunchedEffect(state.statusNotice) {
-        val notice = state.statusNotice
-        if (!notice.isNullOrBlank()) {
-            transientBanner = notice
+    LaunchedEffect(state.statusNoticeEvent?.id) {
+        val event = state.statusNoticeEvent
+        if (event != null && event.message.isNotBlank()) {
+            transientBanner = event.message
             delay(2_600L)
             transientBanner = null
-            controller.clearStatusNotice()
+            controller.clearStatusNotice(event.id)
         }
     }
 
@@ -533,6 +533,10 @@ fun MusicPlayerScreen(
                     IconButton(onClick = { controller.skipPrevious() }) {
                         Icon(Icons.Rounded.SkipPrevious, contentDescription = "上一首", tint = Color.White, modifier = Modifier.size(34.dp))
                     }
+                    val showPlaySpinner = rememberDebouncedLoading(
+                        isBusy = state.isResolving || state.isBuffering,
+                        key = state.instance,
+                    )
                     Surface(
                         shape = CircleShape,
                         color = Color.White,
@@ -542,16 +546,19 @@ fun MusicPlayerScreen(
                             onClick = { controller.togglePlayPause() },
                             modifier = Modifier.testTag("music_player_play_pause"),
                         ) {
-                            if (state.isResolving || state.isBuffering) {
+                            if (showPlaySpinner) {
                                 CircularProgressIndicator(
                                     strokeWidth = 2.5.dp,
                                     color = Color(0xFF10131C),
-                                    modifier = Modifier.size(26.dp),
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .testTag("music_player_play_spinner"),
                                 )
                             } else {
+                                val activeIntent = state.isPlaybackActiveOrLoading
                                 Icon(
-                                    imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = if (state.isPlaying) "暂停" else "播放",
+                                    imageVector = if (activeIntent) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (activeIntent) "暂停" else "播放",
                                     tint = Color(0xFF10131C),
                                     modifier = Modifier.size(34.dp),
                                 )
@@ -633,7 +640,7 @@ fun MusicPlayerScreen(
                     currentIndex = state.currentIndex,
                     onSelectIndex = { idx ->
                         showQueueSheet = false
-                        controller.playQueue(state.queue, idx)
+                        controller.playQueueIndex(idx)
                     },
                     onRemoveIndex = { idx -> controller.removeFromQueue(idx) },
                     onDismiss = { showQueueSheet = false },

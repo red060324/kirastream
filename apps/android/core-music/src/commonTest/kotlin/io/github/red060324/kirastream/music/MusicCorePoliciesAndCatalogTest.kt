@@ -354,6 +354,12 @@ class MusicCorePoliciesAndCatalogTest {
         )
         prefs.setSourceRepoUrl("https://raw.githubusercontent.com/red060324/kirastream-rules/main/music/index.json")
         prefs.setSourceRepoMirrorEnabled(false)
+        prefs.setScriptPriorityOrder(listOf("lx_1", "lx_2"))
+        prefs.setAutoFallbackEnabled(true)
+        prefs.putTrackSourceBinding(
+            "lx_script:wy:123",
+            io.github.red060324.kirastream.music.domain.TrackSourceBinding("lx_1", "ver1", 1000L),
+        )
 
         val expectedMusicKeys = setOf(
             "music_preferred_quality",
@@ -362,8 +368,12 @@ class MusicCorePoliciesAndCatalogTest {
             "music_script_meta_json",
             "music_source_repo_url",
             "music_source_repo_mirror",
+            "music_script_order_json",
+            "music_auto_fallback_enabled",
+            "music_track_source_overrides_json",
         )
         assertEquals(expectedMusicKeys, writtenKeys)
+        assertEquals(MusicPreferences.ALL_KEYS, expectedMusicKeys)
 
         val legacyDeviceSettingsKeys = setOf(
             "profile_id",

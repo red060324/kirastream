@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -379,7 +380,8 @@ fun MusicPlaylistDetailScreen(
             ) {
                 Button(
                     enabled = pl.tracks.isNotEmpty(),
-                    onClick = { controller.playQueue(pl.tracks, 0) },
+                    onClick = { controller.playAllFromContext("playlist:${pl.id}", pl.tracks) },
+                    modifier = Modifier.testTag("playlist_play_all_btn"),
                 ) {
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(4.dp))
@@ -448,26 +450,20 @@ fun MusicPlaylistDetailScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                items(pl.tracks, key = { it.key.serialized }) { track ->
+                itemsIndexed(pl.tracks, key = { idx, track -> "$idx:${track.key.serialized}" }) { idx, track ->
                     MusicTrackListItem(
                         track = track,
                         isFavorite = track.key.serialized in favoriteKeys,
-                        onPlay = { controller.playTrack(track, pl.tracks) },
+                        onPlay = { controller.playFromContext("playlist:${pl.id}", pl.tracks, idx) },
                         onToggleFavorite = { scope.launch { playlistStore.toggleFavorite(track) } },
                         onDownload = {
                             scope.launch {
                                 offlineManager.enqueueTrack(track, controller.state.value.activeQuality)
                             }
                         },
-                        trailingExtra = if (!pl.isReadOnly) {
-                            {
-                                IconButton(
-                                    onClick = { scope.launch { playlistStore.removeTrack(pl.id, track.key) } },
-                                    modifier = Modifier.size(34.dp),
-                                ) {
-                                    Icon(Icons.Rounded.Delete, contentDescription = "移出歌单", modifier = Modifier.size(18.dp))
-                                }
-                            }
+                        onPlayNext = { controller.playNext(track) },
+                        onRemoveFromPlaylist = if (!pl.isReadOnly) {
+                            { scope.launch { playlistStore.removeTrack(pl.id, track.key) } }
                         } else {
                             null
                         },
@@ -597,7 +593,10 @@ fun MusicCollectionPreviewScreen(
                         ) {
                             Button(
                                 enabled = tracks.isNotEmpty(),
-                                onClick = { controller.playQueue(tracks, 0) },
+                                onClick = {
+                                    controller.playAllFromContext("online:$sourceCode:$collectionId", tracks)
+                                },
+                                modifier = Modifier.testTag("online_preview_play_all_btn"),
                             ) {
                                 Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
@@ -646,17 +645,21 @@ fun MusicCollectionPreviewScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxSize(),
                         ) {
-                            items(tracks, key = { it.key.serialized }) { track ->
+                            itemsIndexed(tracks, key = { idx, track -> "$idx:${track.key.serialized}" }) { idx, track ->
                                 MusicTrackListItem(
                                     track = track,
                                     isFavorite = track.key.serialized in favoriteKeys,
-                                    onPlay = { controller.playTrack(track, tracks) },
+                                    onPlay = {
+                                        controller.playFromContext("online:$sourceCode:$collectionId", tracks, idx)
+                                    },
                                     onToggleFavorite = { scope.launch { playlistStore.toggleFavorite(track) } },
                                     onDownload = {
                                         scope.launch {
                                             offlineManager.enqueueTrack(track, controller.state.value.activeQuality)
                                         }
                                     },
+                                    onPlayNext = { controller.playNext(track) },
+                                    rowTestTag = "online_track_${idx}_${track.key.sourceCode}_${track.key.trackId}",
                                 )
                             }
                         }

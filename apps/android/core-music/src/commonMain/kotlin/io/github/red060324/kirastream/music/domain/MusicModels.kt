@@ -189,6 +189,13 @@ data class LxScriptOriginMeta(
 )
 
 @Serializable
+data class TrackSourceBinding(
+    val scriptId: String,
+    val scriptVersion: String,
+    val updatedAtEpochMs: Long = 0L,
+)
+
+@Serializable
 data class MusicSourceCatalogItem(
     val id: String,
     val name: String,

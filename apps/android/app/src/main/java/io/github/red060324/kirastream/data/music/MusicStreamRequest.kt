@@ -1,5 +1,6 @@
 package io.github.red060324.kirastream.data.music
 
+import io.github.red060324.kirastream.music.provider.AudioResponseGuard
 import java.io.IOException
 import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -37,7 +38,13 @@ internal data class MusicStreamRequest(val uri: String, val headers: Map<String,
             }
             val reply = http.newCall(request).also(onCall).execute()
             if (!reply.isRedirect) {
-                if (reply.code in listOf(200, 206)) return reply
+                if (reply.code in listOf(200, 206)) {
+                    if (AudioResponseGuard.isRejectedContentType(reply.header("Content-Type"))) {
+                        reply.close()
+                        throw MusicStreamNonAudioException("音源返回非音频内容")
+                    }
+                    return reply
+                }
                 reply.close()
                 throw MusicStreamHttpException(reply.code)
             }

@@ -41,6 +41,7 @@ import io.github.red060324.kirastream.music.port.JsSandboxPort
 import io.github.red060324.kirastream.music.port.LxScriptStore
 import io.github.red060324.kirastream.music.port.LxScriptValidationResult
 import io.github.red060324.kirastream.music.port.MusicPreferences
+import io.github.red060324.kirastream.music.provider.DefaultAudioResolutionPipeline
 import io.github.red060324.kirastream.music.provider.LxScriptProvider
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
@@ -203,8 +204,12 @@ class MusicServiceAndControllerTest {
             override suspend fun evictScript(scriptId: String) = Unit
             override fun close() = Unit
         }
-        val session = MusicSourceSession(LxScriptProvider(scripts, { sandbox }, MusicPreferences(InMemoryKvStore())), null)
-        suspend fun select(quality: AudioQuality = AudioQuality.FLAC) = session.select(track, quality, null, null)
+        val prefs = MusicPreferences(InMemoryKvStore())
+        val provider = LxScriptProvider(scripts, { sandbox }, prefs)
+        val pipeline = DefaultAudioResolutionPipeline(scripts, provider, prefs)
+        val session = MusicSourceSession(pipeline, null)
+        suspend fun select(quality: AudioQuality = AudioQuality.FLAC) =
+            session.planSelections(track, quality, null).first()
         val high = select()
         assertTrue(runCatching { session.resolve(track, high) }.exceptionOrNull() is MusicDomainException)
         actual = AudioQuality.FLAC
@@ -344,8 +349,11 @@ class MusicServiceAndControllerTest {
                 override fun close() = Unit
             }
 
-            val prefs = MusicPreferences(InMemoryKvStore())
+            val prefs = MusicPreferences(InMemoryKvStore()).apply {
+                setAutoFallbackEnabled(false)
+            }
             val provider = LxScriptProvider(scriptStore, { sandbox }, prefs)
+            val pipeline = DefaultAudioResolutionPipeline(scriptStore, provider, prefs)
             val offlineStore = InMemoryOfflineStore()
             val offlineFiles = FakeOfflineFilePort()
             val offlineMgr = MusicOfflineManager(
@@ -354,6 +362,7 @@ class MusicServiceAndControllerTest {
                 sourceProvider = provider,
                 httpClient = HttpClient(MockEngine { respond(ByteArray(0), HttpStatusCode.OK) }),
                 scope = scope,
+                resolutionPipeline = pipeline,
             )
             val lyricsRepo = MusicLyricsRepository(
                 lrclibClient = LrclibClient(HttpClient(MockEngine { respond("", HttpStatusCode.NotFound) })),
@@ -361,7 +370,7 @@ class MusicServiceAndControllerTest {
             )
 
             val controller = MusicPlaybackController(
-                sourceProvider = provider,
+                resolutionPipeline = pipeline,
                 lyricsRepository = lyricsRepo,
                 offlineManager = offlineMgr,
                 preferences = prefs,
@@ -455,7 +464,7 @@ class MusicServiceAndControllerTest {
             assertTrue(controller.state.value.error is MusicError.NoActiveScript)
             assertEquals(attempts, resolvedScriptIds.size)
 
-            // Unsupported before the first invocation still pins the initial script.
+            // Unsupported before the first invocation still pins the initial script when auto-fallback is disabled.
             controller.playTrack(sampleTrack("kw", "unsupported"))
             awaitCondition { controller.state.value.error is MusicError.UnsupportedPlatform }
             scriptStore.saveScript(s2.copy(supportedSources = listOf(LxPlatformCapability("kw", emptyList()))), true)
@@ -589,7 +598,7 @@ class MusicServiceAndControllerTest {
                     }
                 }
                 val delayed = MusicPlaybackController(
-                    provider, lyricsRepo, offlineMgr, prefs, focus, RecordingBackend(),
+                    pipeline, lyricsRepo, offlineMgr, prefs, focus, RecordingBackend(),
                     CoroutineScope(scope.coroutineContext + ui), queueStore = store,
                 )
                 turns.remove().run()
