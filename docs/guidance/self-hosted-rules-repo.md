@@ -108,3 +108,23 @@ jobs:
 2. 填入你的仓库索引地址：
    `https://raw.githubusercontent.com/<你的用户名>/<你的规则仓库名>/main/index.json`
 3. 保持 **「规则仓库镜像加速」** 开启：App 会自动按 `gh-proxy.org` → `ghfast.top` → `直连` 的顺序容灾拉取，即使单个公共加速站临时不可用也能无感切换。
+
+---
+
+## 5. 音乐推荐音源仓库（`music/index.json`）
+
+自 `v1.7.0` 起，同一个自托管仓库可并行提供洛雪 v2 `.js` 音乐音源推荐索引：
+
+```text
+kirastream-rules/
+├── index.json                  # 番剧规则索引
+└── music/
+    ├── index.json              # 音乐音源标准 JSON 数组索引
+    └── sources/
+        └── example.js          # 洛雪 v2 音源脚本
+```
+
+1. App **「音乐 → 音源配置 → 推荐音源仓库」** 默认指向：
+   `https://raw.githubusercontent.com/red060324/kirastream-rules/main/music/index.json`
+2. 索引条目需包含 `id`、`name`、`version`、`url`（相对路径或 `https://` 链接）、`author`、`description`、`platforms` 与原始脚本字节的 64 位十六进制 `sha256`（可用 `shasum -a 256` 生成）。
+3. 镜像加速默认关闭；开启镜像或使用默认仓库下载 `.js` 时，客户端会强制校验响应原始字节的 `sha256` 防篡改。
