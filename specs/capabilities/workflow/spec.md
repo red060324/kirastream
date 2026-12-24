@@ -86,3 +86,8 @@ Hook 分阶段只提醒。显式命令核对来源、必要性字段、独立范
 保持既有 Android 自动发版与 OTA 产物路径（`apps/android/app/build/outputs/apk/release/app-release.apk`）及 `make pre-merge`（含现有 `apps/desktop` Electron）零退化；`proguard-rules.pro` 补齐 Ktor/`slf4j`/`kotlinx.io`/`kotlin.Metadata` 与全部迁移后 DTO 保护规则，使 `:app:assembleRelease` R8 混淆构建成功、R8 映射核验关键序列化器与 `KiraSniffJsBridge` 留存、且 Release APK 的 `classes*.dex` 仍包含注入的生产 API URL；`.github/workflows/ci.yml` 的 `android-gate`（由 `release-android.yml` `publish.needs` 依赖）在 Ubuntu 宿主机增量运行 `:core-anime:desktopTest :core-anime:testDebugUnitTest` 与既有 `:app` 任务
 - 正常 | 传入带正式域名 `-PKIRASTREAM_API_URL=https://api.example.com/` 执行 `:app:assembleRelease` 并运行 `make pre-merge` | 检查 Release APK 构建、R8 `usage.txt`/`mapping.txt`、`classes*.dex` 与 `make pre-merge` | R8 混淆构建成功且关键 DTO 序列化器与 `KiraSniffJsBridge` 留存，`classes*.dex` 包含 `https://api.example.com/`，`make pre-merge` 全绿
 - 保留 | 在 Ubuntu Linux CI（`android-gate`）环境下执行 `.github/workflows/ci.yml` 配置的 Gradle 任务集合 | 核查 `ci.yml` 任务配置并在本地预演相同命令序列 | `:core-anime:desktopTest`、`:core-anime:testDebugUnitTest`、`:app:testDebugUnitTest`、`:app:assembleDebug`、`:app:assembleRelease` 全部执行且不在 Linux 强跑 iOS 编译任务
+
+### workflow.android-notes
+Android 用户更新说明只含客户端影响的中文内容，签署、预览与发布结果一致。
+- 正常 | 有纯后端、客户端、混合及重复历史条目 | 在隔离仓库执行自动和手工发布预览及模拟发布 | 排除纯服务和工程项，混合只留客户端，按先后去重，签名摘要与展示一致
+- 边界 | 英文标题、缺说明、篡改、不可读差异或旧版续发 | 模拟签署、改聚合结果及恢复已发布版本 | 新发布缺合格说明或核验失败即阻断，不回填提交标题，不改已发布元数据

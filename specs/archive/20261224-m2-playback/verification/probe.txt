@@ -1,0 +1,106 @@
+毫秒。old 为五平台各延迟 1 s 的串行取样对照，记录总耗时。false 同延迟并行，true 网易 1.8 s 其余 1 s。0 冷、1 热，记录首项和整批。每组 20 轮，模拟脚本立即返回，逐批断言五项均可解析。小于 1 ms 向下取整。
+false-0 (P50,P90) [(1005.0, 1006), (2008.0, 2010)]
+false-0 1018 2024
+false-0 1002 2008
+false-0 1006 2012
+false-0 1006 2008
+false-0 1005 2007
+false-0 1005 2010
+false-0 1005 2010
+false-0 1005 2010
+false-0 1002 2007
+false-0 1005 2009
+false-0 1005 2008
+false-0 1005 2008
+false-0 1000 2006
+false-0 1002 2008
+false-0 1005 2007
+false-0 1004 2005
+false-0 1001 2004
+false-0 1000 2005
+false-0 1001 2002
+false-0 1003 2004
+false-1 (P50,P90) [(0.0, 0), (0.0, 1)]
+false-1 3 4
+false-1 0 1
+false-1 1 2
+false-1 0 0
+false-1 0 0
+false-1 0 0
+false-1 0 1
+false-1 0 0
+false-1 0 0
+false-1 0 0
+false-1 0 0
+false-1 0 0
+false-1 0 0
+false-1 0 0
+false-1 0 0
+false-1 0 0
+false-1 0 0
+false-1 0 0
+false-1 0 0
+false-1 0 0
+old (P50,P90) [(5018.5, 5023)]
+old 5023
+old 5014
+old 5014
+old 5016
+old 5022
+old 5018
+old 5021
+old 5019
+old 5015
+old 5019
+old 5013
+old 5018
+old 5024
+old 5018
+old 5018
+old 5023
+old 5020
+old 5014
+old 5019
+old 5023
+true-0 (P50,P90) [(1004.0, 1005), (2008.0, 2010)]
+true-0 1005 2010
+true-0 1004 2008
+true-0 1004 2007
+true-0 1003 2009
+true-0 1002 2007
+true-0 1000 2006
+true-0 1005 2010
+true-0 1003 2009
+true-0 1002 2006
+true-0 1005 2008
+true-0 1003 2009
+true-0 1005 2010
+true-0 1005 2010
+true-0 1005 2007
+true-0 1005 2009
+true-0 1002 2006
+true-0 1002 2008
+true-0 1004 2008
+true-0 1003 2005
+true-0 1004 2005
+true-1 (P50,P90) [(0.0, 0), (0.0, 1)]
+true-1 0 0
+true-1 0 0
+true-1 0 0
+true-1 0 0
+true-1 0 1
+true-1 2 5
+true-1 0 0
+true-1 0 0
+true-1 0 2
+true-1 0 0
+true-1 0 0
+true-1 0 0
+true-1 0 0
+true-1 0 0
+true-1 1 1
+true-1 0 0
+true-1 0 0
+true-1 0 0
+true-1 0 0
+true-1 0 0
