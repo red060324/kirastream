@@ -251,7 +251,10 @@ fun MusicSourceConfigScreen(
             )
         },
         snackbarHost = {
-            SnackbarHost(hostState = snackbarHostState) { data ->
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.padding(bottom = miniPlayerPadding),
+            ) { data ->
                 Snackbar(
                     snackbarData = data,
                     containerColor = if (snackbarIsError) {

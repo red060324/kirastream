@@ -86,7 +86,12 @@ internal object QuickJsRuntimeFactory : JsRuntimeFactory {
             private var closed = false
 
             override fun registerFunction(name: String, block: (Array<Any?>) -> Any?) {
-                qjs.function(name) { args -> block(args) }
+                qjs.function(name) { args ->
+                    val res = block(args)
+                    // Never pass kotlin.Unit across quickjs-kt JNI: R8 renames kotlin.Unit in Release builds,
+                    // causing `TypeError: Cannot convert java type '<obfuscated>' to a js value`.
+                    if (res === Unit) null else res
+                }
             }
 
             override suspend fun evaluate(code: String, filename: String): Any? =
