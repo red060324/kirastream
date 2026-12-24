@@ -1,8 +1,16 @@
 name: Release Android APK
 
 on:
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: 'Approved run ID:artifact ID:ZIP SHA-256'
+        required: true
+        type: string
   workflow_call:
     secrets:
+      ANDROID_PREVIEW_APPROVAL:
+        required: false
       ANDROID_KEYSTORE_BASE64:
         required: true
       ANDROID_STORE_PASSWORD:
@@ -39,6 +47,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     outputs:
       ship: ${{ steps.gate.outputs.ship }}
     steps:
@@ -53,10 +62,11 @@ jobs:
   release:
     needs: preflight
     environment: android-production
-    if: needs.preflight.outputs.ship == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: needs.preflight.outputs.ship == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
+      PREVIEW_BINDING: ${{ inputs.preview }}
       API_URL: ${{ vars.KIRASTREAM_API_URL }}
     steps:
       - uses: actions/checkout@v4
@@ -67,6 +77,7 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
         run: python3 -B .agents/scripts/release.py plan
       - name: Check release inputs
         if: steps.plan.outputs.ready == 'true'
@@ -91,6 +102,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then BEFORE=HEAD^1; fi
           git diff --no-renames --name-only "$BEFORE" "$GITHUB_SHA" > "$RUNNER_TEMP/changed"
           if grep -Eq '^(services/api/|deploy/docker-compose\.ecs\.yml$|\.github/workflows/deploy-backend\.yml$)' "$RUNNER_TEMP/changed"; then
             for i in {1..90}; do
@@ -143,12 +155,14 @@ jobs:
         if: steps.plan.outputs.ready == 'true' && steps.plan.outputs.resume != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
         run: python3 -B .agents/scripts/release.py publish
       - name: Verify public assets before OTA
         id: verified
         if: steps.plan.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
         run: python3 -B .agents/scripts/release.py verify
       - name: Sync OTA and roll back on failed health check
         if: steps.plan.outputs.ready == 'true'
