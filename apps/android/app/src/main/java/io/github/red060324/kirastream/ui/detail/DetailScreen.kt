@@ -30,8 +30,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -77,19 +77,24 @@ import io.github.red060324.kirastream.data.offline.AnimeOfflineManager
 import io.github.red060324.kirastream.domain.model.resolveEpisode
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -197,6 +202,10 @@ fun DetailScreen(
     val expandedRules = remember(currentBgmId) { mutableStateMapOf<String, Boolean>() }
 
     var activeTab by remember(currentBgmId) { mutableStateOf(DetailTab.OVERVIEW) }
+    val contentScrollState = rememberSaveable(currentBgmId, saver = ScrollState.Saver) {
+        ScrollState(0)
+    }
+    var headerTitleHeightPx by remember(currentBgmId) { mutableIntStateOf(0) }
     var selectedSource by remember(currentBgmId) { mutableStateOf<SelectedSourceEpisodes?>(null) }
     var showSourceSheet by remember { mutableStateOf(false) }
     var sourceSheetSelectForTab by remember { mutableStateOf(true) }
@@ -876,24 +885,19 @@ fun DetailScreen(
         )
     }
 
+    val topBarMode = DetailTopBarCollapsePolicy.modeFor(
+        hasDetailData = detailData != null,
+        hasSeed = seed != null,
+    )
+
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = detailData?.anime?.displayTitle ?: "番剧详情",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color.Transparent,
-                ),
+            DetailTopBar(
+                title = detailData?.anime?.displayTitle ?: "番剧详情",
+                mode = topBarMode,
+                scrollPxProvider = { contentScrollState.value },
+                measuredTitleHeightPx = headerTitleHeightPx,
+                onBack = onBack,
             )
         },
         floatingActionButton = {
@@ -1004,7 +1008,7 @@ fun DetailScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(contentScrollState)
                         .padding(bottom = innerPadding.calculateBottomPadding() + bottomOverlayPadding + 88.dp),
                 ) {
                     DetailHeader(
@@ -1026,6 +1030,11 @@ fun DetailScreen(
                         onCopyTitle = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(ClipData.newPlainText("番名", detailData.anime.displayTitle))
+                        },
+                        onTitleBlockHeightChanged = { measuredHeight ->
+                            if (measuredHeight > 0 && headerTitleHeightPx != measuredHeight) {
+                                headerTitleHeightPx = measuredHeight
+                            }
                         },
                     )
 
@@ -1168,3 +1177,63 @@ internal fun <T> rankSources(items: List<T>, state: (T) -> Pair<SourceSearchStat
     items.map { it to state(it) }
         .sortedWith(compareBy({ sourceGroup(it.second.first, it.second.second) }, { it.second.second ?: Long.MAX_VALUE }))
         .map { it.first }
+
+internal fun resolveDetailTopBarContainerColor(
+    pageBackground: Color,
+    visualState: DetailTopBarVisualState,
+): Color = pageBackground.copy(alpha = visualState.backgroundAlpha)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun DetailTopBar(
+    title: String,
+    mode: DetailTopBarMode,
+    scrollPxProvider: () -> Int,
+    measuredTitleHeightPx: Int,
+    onBack: () -> Unit,
+) {
+    val density = LocalDensity.current
+    val topGapPx = remember(density) { with(density) { 8.dp.roundToPx() } }
+    val fallbackSpanPx = remember(density) { with(density) { 56.dp.roundToPx() } }
+    val titleSpanPx = if (measuredTitleHeightPx > 0) measuredTitleHeightPx + topGapPx else fallbackSpanPx
+    val visualState by remember(mode, titleSpanPx, scrollPxProvider) {
+        derivedStateOf {
+            DetailTopBarCollapsePolicy.resolve(
+                mode = mode,
+                scrollPx = scrollPxProvider(),
+                titleSpanPx = titleSpanPx,
+            )
+        }
+    }
+    val containerColor = resolveDetailTopBarContainerColor(
+        pageBackground = MaterialTheme.colorScheme.background,
+        visualState = visualState,
+    )
+    TopAppBar(
+        title = {
+            if (visualState.showTopBarTitle) {
+                Text(
+                    text = title,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .testTag("detail_topbar_title")
+                        .graphicsLayer { alpha = visualState.titleAlpha },
+                )
+            }
+        },
+        navigationIcon = {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.testTag("detail_topbar_back"),
+            ) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+            }
+        },
+        colors = TopAppBarDefaults.topAppBarColors(
+            containerColor = containerColor,
+            scrolledContainerColor = containerColor,
+        ),
+        modifier = Modifier.testTag("detail_topbar"),
+    )
+}
