@@ -16,6 +16,7 @@ import io.github.red060324.kirastream.music.domain.MusicDiscoverPlaylist
 import io.github.red060324.kirastream.music.domain.MusicPlatform
 import io.github.red060324.kirastream.music.domain.SourceProviderId
 import io.ktor.client.HttpClient
+import io.ktor.http.HttpHeaders
 import io.ktor.http.encodeURLParameter
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -29,6 +30,11 @@ class KgCatalogPlatform(
         "Referer" to "https://www.kugou.com/",
     )
 
+    private val kgMobileHeaders = mapOf(
+        "Referer" to "https://m.kugou.com/",
+        HttpHeaders.UserAgent to MOBILE_UA,
+    )
+
     override suspend fun searchTracks(query: String, limit: Int): List<AudioTrack> {
         val url = "https://songsearch.kugou.com/song_search_v2?keyword=${query.encodeURLParameter()}&page=1&pagesize=${limit.coerceIn(1, 50)}&userid=0&clientver=&platform=WebFilter&filter=2&iscorrection=1&privilege_filter=0"
         val root = CatalogJsonSupport.getJsonObject(httpClient, url, kgHeaders)
@@ -38,7 +44,7 @@ class KgCatalogPlatform(
 
     override suspend fun fetchDiscoverPlaylists(limit: Int): List<MusicDiscoverPlaylist> {
         val url = "https://m.kugou.com/plist/index?json=true"
-        val root = CatalogJsonSupport.getJsonObject(httpClient, url, kgHeaders)
+        val root = CatalogJsonSupport.getJsonObject(httpClient, url, kgMobileHeaders)
         val list = root.obj("plist")?.obj("list")?.arr("info").orEmpty()
         return list.take(limit.coerceIn(1, 30)).mapNotNull { el ->
             val o = el.asObj() ?: return@mapNotNull null
@@ -59,14 +65,14 @@ class KgCatalogPlatform(
 
     override suspend fun fetchChartTracks(chartId: String, limit: Int): List<AudioTrack> {
         val url = "https://m.kugou.com/rank/info/?rankid=${chartId.encodeURLParameter()}&page=1&json=true"
-        val root = CatalogJsonSupport.getJsonObject(httpClient, url, kgHeaders)
+        val root = CatalogJsonSupport.getJsonObject(httpClient, url, kgMobileHeaders)
         val list = root.obj("songs")?.arr("list").orEmpty()
         return list.take(limit.coerceIn(1, 100)).mapNotNull { it.asObj()?.let(::parseMobileSong) }
     }
 
     override suspend fun fetchPlaylistDetail(playlistId: String): ExternalPlaylistDetail {
-        val url = "https://m.kugou.com/plist/list/${playlistId.encodeURLParameter()}?json=true"
-        val root = CatalogJsonSupport.getJsonObject(httpClient, url, kgHeaders)
+        val url = "https://m.kugou.com/plist/list/${playlistId.encodeURLParameter()}/?json=true"
+        val root = CatalogJsonSupport.getJsonObject(httpClient, url, kgMobileHeaders)
         val info = root.obj("info")?.obj("list")
         val songs = root.obj("list")?.obj("list")?.arr("info").orEmpty()
             .mapNotNull { it.asObj()?.let(::parseMobileSong) }
@@ -97,7 +103,10 @@ class KgCatalogPlatform(
     }
 
     private fun parseSearchSong(o: kotlinx.serialization.json.JsonObject): AudioTrack? {
-        val hash = o.str("FileHash").ifBlank { o.str("SQFileHash") }.ifBlank { return null }
+        val hash = validHash(o.str("FileHash")) ?: validHash(o.str("SQFileHash")) ?: return null
+        val hqHash = validHash(o.str("HQFileHash"))
+        val sqHash = validHash(o.str("SQFileHash"))
+        val resHash = validHash(o.str("ResFileHash"))
         val title = o.str("SongName").replace("<em>", "").replace("</em>", "").ifBlank { return null }
         val artist = o.str("SingerName").replace("<em>", "").replace("</em>", "")
         val album = o.str("AlbumName").replace("<em>", "").replace("</em>", "")
@@ -113,25 +122,34 @@ class KgCatalogPlatform(
             extra = buildMap {
                 put("hash", hash)
                 put("songmid", hash)
+                if (hqHash != null) put("hqHash", hqHash)
+                if (sqHash != null) put("sqHash", sqHash)
+                if (resHash != null) put("resHash", resHash)
                 if (albumId.isNotEmpty()) put("albumId", albumId)
             },
         )
     }
 
     private fun parseMobileSong(o: kotlinx.serialization.json.JsonObject): AudioTrack? {
-        val hash = o.str("hash").ifBlank { return null }
+        val hash = validHash(o.str("hash")) ?: return null
         val filename = o.str("filename")
         val parts = filename.split(" - ", limit = 2)
         val artist = if (parts.size == 2) parts[0].trim() else ""
         val title = if (parts.size == 2) parts[1].trim() else filename.ifBlank { return null }
         val albumId = o.str("album_id")
         val durationSec = o.longVal("duration")
+        val unionCover = o.obj("trans_param")?.str("union_cover").orEmpty()
+        val coverUrl = if (unionCover.isNotBlank()) {
+            normalizeHttpsUrl(unionCover.replace("{size}", "400"))
+        } else {
+            ""
+        }
         return AudioTrack(
             key = AudioTrackKey(SourceProviderId.LX_SCRIPT, platform.code, hash),
             title = title,
             artist = artist,
             album = o.str("remark"),
-            coverUrl = normalizeHttpsUrl(o.str("trans_param")?.let { "" } ?: ""),
+            coverUrl = coverUrl,
             durationMs = durationSec * 1000L,
             extra = buildMap {
                 put("hash", hash)
@@ -141,7 +159,17 @@ class KgCatalogPlatform(
         )
     }
 
+    private fun validHash(raw: String): String? {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return null
+        if (clean.all { it == '0' }) return null
+        return clean
+    }
+
     companion object {
+        const val MOBILE_UA: String =
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
         val DEFAULT_KG_CHARTS: List<MusicChartSummary> = listOf(
             MusicChartSummary("6666", "kg", "酷狗飙升榜", updateFrequency = "每天更新"),
             MusicChartSummary("8888", "kg", "酷狗 TOP500", updateFrequency = "每天更新"),

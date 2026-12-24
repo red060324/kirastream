@@ -2,7 +2,6 @@ package io.github.red060324.kirastream.music.catalog
 
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.arr
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.asObj
-import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.formatPlayCount
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.longVal
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.normalizeHttpsUrl
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.obj
@@ -17,6 +16,9 @@ import io.github.red060324.kirastream.music.domain.MusicPlatform
 import io.github.red060324.kirastream.music.domain.SourceProviderId
 import io.ktor.client.HttpClient
 import io.ktor.http.encodeURLParameter
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 
 class MgCatalogPlatform(
     private val httpClient: HttpClient,
@@ -36,20 +38,45 @@ class MgCatalogPlatform(
     }
 
     override suspend fun fetchDiscoverPlaylists(limit: Int): List<MusicDiscoverPlaylist> {
-        val url = "https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/queryPlaylist.do?pageNo=1&pageSize=${limit.coerceIn(1, 30)}"
+        val maxItems = limit.coerceIn(1, 30)
+        val url = "https://app.c.nf.migu.cn/pc/bmw/page-data/playlist-square-recommend/v1.0?templateVersion=2&pageNo=1"
         val root = CatalogJsonSupport.getJsonObject(httpClient, url, mgHeaders)
-        val items = root.arr("playlist").ifEmpty { root.obj("data")?.arr("contentItemList").orEmpty() }
-        return items.mapNotNull { el ->
-            val o = el.asObj() ?: return@mapNotNull null
-            val id = o.str("playListId").ifBlank { o.str("id") }.ifBlank { return@mapNotNull null }
-            MusicDiscoverPlaylist(
+        val topContents = root.obj("data")?.arr("contents") ?: JsonArray(emptyList())
+        val seenIds = linkedSetOf<String>()
+        val collected = mutableListOf<MusicDiscoverPlaylist>()
+        collectDiscoverItems(topContents, depth = 0, maxItems = maxItems, seenIds = seenIds, out = collected)
+        return collected
+    }
+
+    private fun collectDiscoverItems(
+        nodes: JsonArray,
+        depth: Int,
+        maxItems: Int,
+        seenIds: MutableSet<String>,
+        out: MutableList<MusicDiscoverPlaylist>,
+    ) {
+        if (depth > MAX_DISCOVER_DEPTH || out.size >= maxItems) return
+        for (el in nodes) {
+            if (out.size >= maxItems) break
+            val o = el.asObj() ?: continue
+            val children = o["contents"] as? JsonArray
+            if (children != null && children.isNotEmpty()) {
+                collectDiscoverItems(children, depth + 1, maxItems, seenIds, out)
+                continue
+            }
+            if (o.str("resType") != "2021") continue
+            val id = o.str("resId").ifBlank { o.str("playListId") }
+            if (id.isBlank()) continue
+            if (!seenIds.add(id)) continue
+            val name = o.str("txt").ifBlank { o.str("playListName") }.ifBlank { o.str("title") }
+            if (name.isBlank()) continue
+            out += MusicDiscoverPlaylist(
                 id = id,
                 sourceCode = platform.code,
-                name = o.str("playListName").ifBlank { o.str("title") },
-                coverUrl = normalizeHttpsUrl(o.str("image")),
-                author = o.str("createName"),
-                playCountLabel = formatPlayCount(o.longVal("playCount")),
-                trackCount = o.longVal("contentCount").toInt(),
+                name = name,
+                coverUrl = normalizeHttpsUrl(o.str("img").ifBlank { o.str("image") }),
+                author = o.obj("logEvent")?.str("boxName").orEmpty(),
+                description = o.str("txt2"),
             )
         }
     }
@@ -67,38 +94,87 @@ class MgCatalogPlatform(
     }
 
     override suspend fun fetchPlaylistDetail(playlistId: String): ExternalPlaylistDetail {
-        val url = "https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/queryPlaylistInfo.do?playListId=${playlistId.encodeURLParameter()}"
-        val root = CatalogJsonSupport.getJsonObject(httpClient, url, mgHeaders)
-        val tracks = root.arr("contentList").mapNotNull { it.asObj()?.let(::parseSong) }
+        val encodedId = playlistId.encodeURLParameter()
+        val page1Url = "https://app.c.nf.migu.cn/MIGUM3.0/resource/playlist/song/v2.0?pageNo=1&pageSize=$PLAYLIST_PAGE_SIZE&playlistId=$encodedId"
+        val page1Root = CatalogJsonSupport.getJsonObject(httpClient, page1Url, mgHeaders)
+        val page1Data = page1Root.obj("data") ?: page1Root
+        val totalCount = page1Data.longVal("totalCount")
+        val tracks = page1Data.arr("songList")
+            .ifEmpty { page1Root.arr("contentList") }
+            .mapNotNull { it.asObj()?.let(::parseSong) }
+            .toMutableList()
+
+        if (totalCount > PLAYLIST_PAGE_SIZE && tracks.size < MAX_PLAYLIST_TRACKS) {
+            try {
+                val page2Url = "https://app.c.nf.migu.cn/MIGUM3.0/resource/playlist/song/v2.0?pageNo=2&pageSize=$PLAYLIST_PAGE_SIZE&playlistId=$encodedId"
+                val page2Root = CatalogJsonSupport.getJsonObject(httpClient, page2Url, mgHeaders)
+                val page2List = (page2Root.obj("data") ?: page2Root).arr("songList")
+                val existingKeys = tracks.mapTo(hashSetOf()) { it.key.serialized }
+                for (el in page2List) {
+                    if (tracks.size >= MAX_PLAYLIST_TRACKS) break
+                    val parsed = el.asObj()?.let(::parseSong) ?: continue
+                    if (existingKeys.add(parsed.key.serialized)) {
+                        tracks += parsed
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Gracefully retain page 1 tracks when secondary page fails
+            }
+        }
+
+        var name = ""
+        var coverUrl = ""
+        try {
+            val metaUrl = "https://c.musicapp.migu.cn/MIGUM3.0/resource/playlist/v2.0?playlistId=$encodedId"
+            val metaRoot = CatalogJsonSupport.getJsonObject(httpClient, metaUrl, mgHeaders)
+            val metaData = metaRoot.obj("data")
+            if (metaData != null) {
+                name = metaData.str("title")
+                val img = metaData.obj("imgItem")?.str("img").orEmpty()
+                    .ifBlank { metaData.str("originalImgUrl") }
+                coverUrl = normalizeHttpsUrl(img)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            // Gracefully degrade metadata when songs already succeeded
+        }
+
         return ExternalPlaylistDetail(
             sourceCode = platform.code,
             playlistId = playlistId,
-            name = root.str("playListName").ifBlank { "咪咕歌单 $playlistId" },
-            coverUrl = normalizeHttpsUrl(root.str("image")),
-            tracks = tracks,
+            name = name.ifBlank { "咪咕歌单 $playlistId" },
+            coverUrl = coverUrl.ifBlank { tracks.firstOrNull()?.coverUrl.orEmpty() },
+            tracks = tracks.take(MAX_PLAYLIST_TRACKS),
         )
     }
 
     override suspend fun fetchLyrics(track: AudioTrack): LyricsDocument? {
-        val lyricUrl = track.extra["lyricUrl"].orEmpty()
-        if (lyricUrl.startsWith("http")) {
-            val lrc = CatalogJsonSupport.getText(httpClient, lyricUrl, mgHeaders)
+        val cachedUrl = normalizeHttpsUrl(track.extra["lyricUrl"].orEmpty())
+        if (cachedUrl.startsWith("https://") || cachedUrl.startsWith("http://")) {
+            val lrc = CatalogJsonSupport.getText(httpClient, cachedUrl, mgHeaders)
             if (lrc.isNotBlank()) {
                 return LrcParser.parse(syncedLrc = lrc, sourceLabel = "咪咕")
             }
         }
         val copyrightId = track.extra["copyrightId"].orEmpty().ifBlank { track.key.trackId }
-        val url = "https://music.migu.cn/v3/api/music/audioPlayer/getLyric?copyrightId=${copyrightId.encodeURLParameter()}"
-        val root = CatalogJsonSupport.getJsonObject(httpClient, url, mgHeaders)
-        val lrc = root.str("lyric")
+        val infoUrl = "https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?copyrightId=${copyrightId.encodeURLParameter()}&resourceType=2"
+        val infoRoot = CatalogJsonSupport.getJsonObject(httpClient, infoUrl, mgHeaders)
+        val res0 = infoRoot.arr("resource").firstOrNull()?.asObj() ?: return null
+        val lrcUrl = normalizeHttpsUrl(res0.str("lrcUrl").ifBlank { res0.str("lyricUrl") })
+        if (!lrcUrl.startsWith("https://") && !lrcUrl.startsWith("http://")) return null
+        val lrc = CatalogJsonSupport.getText(httpClient, lrcUrl, mgHeaders)
         if (lrc.isBlank()) return null
         return LrcParser.parse(syncedLrc = lrc, sourceLabel = "咪咕")
     }
 
-    private fun parseSong(o: kotlinx.serialization.json.JsonObject): AudioTrack? {
+    private fun parseSong(o: JsonObject): AudioTrack? {
         val copyrightId = o.str("copyrightId").ifBlank { o.str("id") }.ifBlank { return null }
         val title = o.str("name").ifBlank { o.str("songName") }.ifBlank { return null }
         val singers = o.arr("singers")
+            .ifEmpty { o.arr("singerList") }
             .mapNotNull { it.asObj()?.str("name")?.takeIf(String::isNotBlank) }
             .joinToString(" / ")
             .ifBlank { o.str("singer") }
@@ -106,8 +182,11 @@ class MgCatalogPlatform(
         val albumName = albumObj?.str("name").orEmpty().ifBlank { o.str("album") }
         val albumId = albumObj?.str("id").orEmpty().ifBlank { o.str("albumId") }
         val img = o.arr("imgItems").firstOrNull()?.asObj()?.str("img").orEmpty()
+            .ifBlank { o.str("img1") }
+            .ifBlank { o.str("img2") }
+            .ifBlank { o.str("img3") }
             .ifBlank { o.str("img") }
-        val lyricUrl = o.str("lyricUrl")
+        val lyricUrl = normalizeHttpsUrl(o.str("lyricUrl").ifBlank { o.str("lrcUrl") })
         return AudioTrack(
             key = AudioTrackKey(SourceProviderId.LX_SCRIPT, platform.code, copyrightId),
             title = title,
@@ -125,6 +204,10 @@ class MgCatalogPlatform(
     }
 
     companion object {
+        private const val MAX_DISCOVER_DEPTH: Int = 8
+        private const val PLAYLIST_PAGE_SIZE: Int = 50
+        private const val MAX_PLAYLIST_TRACKS: Int = 100
+
         val DEFAULT_MG_CHARTS: List<MusicChartSummary> = listOf(
             MusicChartSummary("27553319", "mg", "尖叫新歌榜", updateFrequency = "每天更新"),
             MusicChartSummary("27186466", "mg", "尖叫热歌榜", updateFrequency = "每天更新"),

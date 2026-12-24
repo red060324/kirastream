@@ -14,6 +14,7 @@
 -keep class io.github.red060324.kirastream.music.domain.AudioQuality { *; }
 -keep class io.github.red060324.kirastream.music.domain.PlaylistKind { *; }
 -keep class io.github.red060324.kirastream.music.domain.PlayMode { *; }
+-keep class io.github.red060324.kirastream.music.domain.LxScriptImportKind { *; }
 
 # Keep quickjs-kt JNI entrypoints & callbacks
 -keep class com.dokar.quickjs.** { *; }

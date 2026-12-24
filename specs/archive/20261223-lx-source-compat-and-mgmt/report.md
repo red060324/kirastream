@@ -1,0 +1,45 @@
+# 交付记录
+
+Digest: 06c9950c769b070796753f0d7d0f6223854226e39c51856b964d1b4157ebaa51
+
+|测试 ID|环境|输入|实际输出|证据|结果|
+|---|---|---|---|---|---|
+|V-1.a|macOS Apple Silicon / OpenJDK 17 / Gradle 9.9.4 `:core-music:desktopTest`|合成社区模式脚本（`console.*`、`setTimeout`/`clearTimeout`、Latin-1 `atob`/`btoa` 含 `\u0080\u00ff\u00fe\u0000` 与 `btoa("中")`、`URL`/`URLSearchParams`、`Buffer`、`lx.on` Promise、`lx.send(updateAlert)`、`currentScriptInfo.rawScript`、`musicInfo.{title,artist,album,_types}`、`HEAD` 35MB FLAC）+ `actions` 过滤 + ~850KB 实代码合成包|五平台校验与解析全绿；Latin-1 往返无损；`HEAD` 35MB 返回 `200`/`36700160`；省略 `actions` 保留、`["lyric"]` 过滤；~850KB 实代码包在 `MEMORY_LIMIT_BYTES = 32MB` 下总耗时 4.71s（`< 10s`）通过|`QuickJsCompatibilityAndProbeTest.v1a_communityPolyfills_head35Mb_actionsFilter_and850KbExecutableScript` (PASS, 4.709s)|PASS|
+|V-2.a|macOS `:core-music:desktopTest` 原生 QuickJS + 裸 `HttpClient(MockEngine)`|同槽并发解析中途取消 A 与排队 B；竞速后慢请求/慢定时清理；150 定时器上限与 `setInterval(fn,0)`；`method=" post "`+对象 `body`/对象与字符串 `form`；无 `HttpTimeout` 插件下 `timeout=150` vs `2000` 对照、前导空白 JSON 与 `statusMessage`|A 取消不误伤 B，B 正常返回；竞速落败回调计数 `0`；超 128 定时器被拒、`setInterval` 限频 `>=16ms`；`TextContent` 无重复 `Content-Type`；150ms 超时在 `<800ms` 失败、2000ms 正常成功|`QuickJsCompatibilityAndProbeTest.v2a_concurrencyRaceCleanup_timerLimits_andBareMockEngineHttpFeatures` (PASS, 0.842s)|PASS|
+|V-3.a|macOS `:core-music:commonTest` (`desktopTest` + `testDebugUnitTest`)|`CatalogJsonSupport` GET/POST 自定义 UA；`MgCatalogPlatform` 发现/两页 64 首/歌词回退；`KgCatalogPlatform` `/?json=true`+Mobile UA/`union_cover`/多音质 hash；`KwCatalogPlatform` 主接口命中与空/500 回退|GET/POST 自定义 UA 均仅单头；咪咕发现过滤去重、两页 64 首与 `img1..3`/`lrcUrl` 归一及回退通过；酷狗尾斜杠/Mobile UA/400 封面/过滤全零 hash 通过；酷我主备回退通过|`LxCatalogAndProviderTest` (`catalogJsonSupport_*`, `mgCatalogPlatform_*`, `kgCatalogPlatform_*`, `kwCatalogPlatform_*`) (PASS)|PASS|
+|V-4.a|macOS `:core-music:commonTest`|咪咕 `totalCount=500` 及元数据/第 2 页 500；酷我歌词协程取消；五平台单平台 500 隔离；既有双语 LRC/LRCLIB 测试集|咪咕最多 2 次分页、`<=100` 首且失败局部保留第 1 页；取消异常透传；单平台 500 不影响其余 4 平台；双语 LRC/LRCLIB 全绿|`LxCatalogAndProviderTest` + `MusicCorePoliciesAndCatalogTest` (PASS)|PASS|
+|V-5.a|macOS `:core-music:desktopTest`|`GET` 35MB（含 `Range` 返 `200`）、`HEAD` 302->`file://`、非法方法 `"BAD\r\n"`、>2MB chunked、`Set-Cookie`、敏感凭据脱敏与非法直链|全部越界/非法请求抛 `MusicDomainException`，零 `Cookie` 回传，错误不含凭据原文|`QuickJsCompatibilityAndProbeTest.v5a_*` + `QuickJsSandboxNativeTest.nativeQuickJs_security*` (PASS)|PASS|
+|V-5.b|macOS `:core-music:desktopTest` 受控测试运行时|`lx_http_cb_` 与 `lx_timer_cb_` 持 `evalMutex` 阻塞；3 并发触发排队超时；正常关闭线程校验；`evalMutex` 占用时调用 `evictScript`/`close`|双异步回调阻塞均触发 `markSlotWedged`（不调用双 `close` 防自旋死锁）并熔断；排队超时仅抛 `ScriptTimeout` 不误杀活跃槽；正常关闭落 `slot.dispatcher`；阻塞时短超时返回且不调用双 `close`|`QuickJsCompatibilityAndProbeTest.v5b_callbackWedge_queueTimeoutIsolation_andSafeCloseSerialization` (PASS, 1.055s)|PASS|
+|V-6.a|macOS `:app:testDebugUnitTest` + 四端 KMP 编译 + 边界脚本 + `:app:assembleRelease` + `dexdump`|反射检查 `KiraStreamApp.jsSandboxPort$delegate`；`check_kmp_boundaries.sh`；Android/Desktop/iOSArm64/iOSSimulatorArm64 编译；Release APK `unzip -l` 与 `dexdump`|`jsSandboxPort$delegate.isInitialized() == false`；边界脚本与四端编译全绿；Release APK 含 4 ABI `libquickjs.so`；DEX 保留 `LxScriptOriginMeta$$serializer`、`LxScriptImportKind`（`HTTPS_URL`/`LOCAL_FILE`/`TEXT_PASTE`）、`MusicSourceCatalogItem$$serializer`、`LxPlatformProbeResult$$serializer`、`com.dokar.quickjs.QuickJs` 与 `KiraLocalDatabase_Impl`|`MusicSourceConfigScreenTest.kiraStreamApp_jsSandboxPortRemainsLazyAfterStartup` + `check_kmp_boundaries.sh` + `dexdump` (PASS)|PASS|
+|V-7.a|macOS `:core-music:commonTest` + `:app:testDebugUnitTest`|`MusicSourceConfigScreen` 导入 `github.com/.../blob/...?token=SECRET#L10`、等价 `raw` 重导、非活跃源手动「更新」|规范化为 `raw.githubusercontent.com`；UI 来源仅显干净 `host/path` 隐藏 `SECRET`/`#L10`；重导复用 `scriptId` 驱逐清熔断；非活跃源更新保持 `isActive == false` 不切换活跃源|`LxCatalogAndProviderTest.urlNormalizer_*` + `MusicSourceConfigScreenTest.musicSourceConfigScreen_importUpdateValidationAndDeleteConfirmation` (PASS)|PASS|
+|V-8.a|macOS `:core-music:commonTest` + `:app:testDebugUnitTest`|`http://` 与 `file://` 拒收、不同 URL 同名/无名/粘贴/文件防覆盖、历史 `meta == null` 降级、更新失败与并发删除、损坏 JSON `"{bad"`|非 HTTPS 拒收且弹窗保留原输入；不同来源/粘贴/文件均建独立记录；`meta == null` 隐藏来源标签与更新按钮；更新失败保留旧版、并发删除中止不复活；损坏 JSON 安全降级|`LxCatalogAndProviderTest.urlNormalizer_*` + `MusicSourceConfigScreenTest.musicSourceConfigScreen_importUpdateValidationAndDeleteConfirmation` (PASS)|PASS|
+|V-9.a|macOS `:app:testDebugUnitTest` + `:core-music:commonTest`|活跃与非活跃脚本点击删除 -> 取消 -> 确认|活跃源弹窗提示「暂停直链解析」；取消保留完整；确认后删 Store 与元数据并调用 `evictScript` + `clearCircuit`|`MusicSourceConfigScreenTest.musicSourceConfigScreen_importUpdateValidationAndDeleteConfirmation` + `LxCatalogAndProviderTest` (PASS)|PASS|
+|V-10.a|macOS 全量回归、8 线程并发写、合规扫描、CI 四模块单测 + APK + `make pre-merge`|8 线程 `Dispatchers.IO` 并发写 32 条元数据；`MusicPreferences` 6 键零交集；Room `v2` 与 `2.json` 零改动；源码零 `.js` 扫描；四模块全量单测 + Debug/Release APK + `make pre-merge`|并发写 32/32 零丢写；6 `music_*` 键与 25 既有键零交集；`apps/android/app/schemas/` 零改动；源码零 `.js`；Android 25 测试文件 193 `@Test`（含 4 模块 293 次单测执行全绿）、Go/TS `make pre-merge` 全绿|`QuickJsCompatibilityAndProbeTest.v10a_*` + `MusicCorePoliciesAndCatalogTest` + `make pre-merge` (PASS)|PASS|
+|V-11.a|macOS `:core-music:commonTest` + `:app:testDebugUnitTest`|含相对路径与完整 HTTPS URL 清单（大写 `sha256`）、本地非活跃 `v1.2.0` vs 清单 `v1.10.0`、粘贴同名源、`gh-proxy.org` 502 回退 `ghfast.top` 200、「使用默认仓库」还原|入页零自动联网、镜像默认关；按规范化 `sourceUrl` 匹配（粘贴同名显「添加」、旧版显「更新」）；仓库更新保 `isActive == false` 并清旧测活；镜像回退强校 `Sha256.hex(bodyBytes)` 并落盘无前缀原始 URL；还原默认仓成功|`LxCatalogAndProviderTest.musicSourceCatalog_*` + `MusicSourceConfigScreenTest.musicSourceConfigScreen_repoManualCheck_404_generationGuard_andProbeFlow` (PASS)|PASS|
+|V-12.a|macOS `:core-music:commonTest` + `:app:testDebugUnitTest`|开镜像无 `sha256`、主镜像 200 篡改字节、默认仓无镜像缺 `sha256`、清单代理前缀、相对路径穿越（`..`/`%2e%2e`/`//`/`/`）、404 引导、非法仓库地址、检查中改地址/切镜像|全部安全红线抛 `SecurityViolation`（篡改立即中止绝不回退备用镜像）；路径穿越/重复 `id`/非法 `sha256` 均被拦截；404 显示温和引导；非法地址不覆写旧值；`repoGeneration` 丢弃迟到响应|`LxCatalogAndProviderTest.musicSourceCatalog_*` + `MusicSourceConfigScreenTest.musicSourceConfigScreen_repoManualCheck_404_generationGuard_andProbeFlow` (PASS)|PASS|
+|V-13.a|macOS `:core-music:desktopTest` + `:app:testDebugUnitTest`|后台活跃脚本 A 植入闭包计数器 `.../a/1`；对非活跃脚本 B 测活（`wy` 成功、`tx` 含敏感串失败）；UI 测活、更新清旧结果与空平台提示|原生 QuickJS 测活前后 A 精确返回 `.../a/1 -> .../a/2`（活跃槽关闭 `0` 次、隔离槽关闭 `1` 次）；错误已脱敏；UI 就地展示 `FlowRow` 并在更新后清除；空平台经 `SnackbarHost` 提示|`QuickJsCompatibilityAndProbeTest.v13a_*` + `MusicSourceConfigScreenTest.musicSourceConfigScreen_repoManualCheck_404_generationGuard_andProbeFlow` (PASS)|PASS|
+|V-14.a|macOS `:core-music:desktopTest` + `:core-music:commonTest`|初始化期死循环 + 回调期死循环耗尽 `MAX_PROBE_ORPHANED_THREADS` 后立即解析活跃脚本 A；测活中途取消；单平台目录 500/超时|两类死循环仅限流后续测活，活跃脚本 A 照常解析成功且零驱逐；中途取消重抛 `CancellationException` 并经 `NonCancellable` 关闭隔离槽；目录失败单平台标记「目录取样失败」不阻塞其余平台|`QuickJsCompatibilityAndProbeTest.v13a_and_v14a_*` + `LxCatalogAndProviderTest.probeScript_*` (PASS)|PASS|
+
+|门禁|证据|结果|
+|---|---|---|
+|规格对齐|`spec.md` (`AC-1`–`AC-5`)、`plan.md`、`tasks.md` 与生产实现逐条核对一致；发现并同步闭环 `quickjs-kt:1.0.0-alpha13` 原生 `releaseGlobals` 调用 `_clear_java_vm_cache()` 导致多实例关闭破坏存活槽 JNI 回调的底层缺陷（经 `QuickJsRuntimeFactory` 轻量重锚定与 `acquireActiveSlot` 先关旧槽解决）|PASS|
+|合入任务|`tasks.md` `T-1`–`T-6` 全部 `[x]` 完成，无遗留 `[PRE_MERGE]` 未勾选任务|PASS|
+|需求追踪|`I-1`–`I-8` -> `AC-1`–`AC-5` -> `S-1`–`S-14` -> `V-1.a`–`V-14.a` 全链路闭环，`make spec-check` 校验通过|PASS|
+|合规与资源|`bash .agents/skills/kirastream-kmp-architecture/scripts/check_kmp_boundaries.sh` 通过；源码零第三方 `.js`、零第三方源站硬编码；Room `v2` 与 `apps/android/app/schemas/2.json` 零变动；Release APK 含 4 ABI `libquickjs.so` 与完整 R8 keep 符号；`make pre-merge` 含 `compliance_scan.sh` 全绿|PASS|
+|验证执行|四端 KMP 编译通过；`:core-common` (6+6)、`:core-anime` (78+78)、`:core-music` (25+16)、`:app` (84) 共 293 次 Android/JVM 单测全绿（0 失败 0 跳过）；Debug + Release APK（含 `lintVitalRelease` + R8）构建成功；Go `go vet`/`go test -race` 与 Admin/Desktop `typecheck` + `vitest` 全绿|PASS|
+
+## 实测校准与底层发现
+
+1. **850KB 实代码合成包内存/耗时校准**：在 `MEMORY_LIMIT_BYTES = 32MB` 默认值下，`V-1.a` 完整通过（含 ~850KB 真实函数/对象/字符串可执行脚本初始化与解析，总耗时 4.71s `< 10s`），无需上调至 48MB。
+2. **`quickjs-kt:1.0.0-alpha13` 原生 JNI 多实例关闭缺陷修复**：实测原生 `QuickJs` 发现 `1.0.0-alpha13` 的 `releaseGlobals` 在关闭任一实例时会无条件调用 `_clear_java_vm_cache()` 清空进程级静态 `JavaVM*`（而 `quickjs-kt 1.0.1+` 要求 Kotlin `2.3+`）。已在 `QuickJsRuntimeFactory` 引入受 `PlatformLock` 保护的 `liveInstances` 计数与轻量 `64KB` 空锚点重初始化（当仍有存活实例时恢复 `JavaVM*`，归零即关闭释放零泄漏），并调整 `acquireActiveSlot` 先关旧槽再建新槽、临时槽关闭与活跃槽 `evalMutex` 短超时互斥，彻底消除 `Cannot get jni env because the vm is not cached.`。
+
+## 未测边界、残余风险与回退方案
+
+- **未测边界与残余风险**：
+  1. 本地 macOS 无 Xcode，iOS 仅完成 `iosArm64`/`iosSimulatorArm64` klib 编译校验，未运行 iOS 真机/模拟器运行期单测；
+  2. Android 真机 ARM64 实测峰值内存与低端机 GC 表现需真机冒烟确认；
+  3. 网易/QQ/酷我/酷狗/咪咕五平台公开接口与社区第三方音源服务端受上游风控/策略波动影响；
+  4. 用户自托管默认仓库 `https://raw.githubusercontent.com/red060324/kirastream-rules/main/music/index.json` 在发布前会返回 HTTP 404（UI 已做温和引导，不影响手动 HTTPS/粘贴/文件导入）；
+  5. 开启 GitHub 代理镜像拉取 `index.json` 存在代理信任面（镜像开关默认关闭，UI 已显式提示，且下载可执行 `.js` 强制校验原始字节 `sha256` 防篡改）。
+- **回退方案**：本次零 Room schema 变更、零后端/契约变更；如需回退，直接 `git revert` 本次变更提交即可无损恢复至基线 `093b5bbb`，保留全部既有用户歌单、番剧收藏、离线下载与 25 项设备设置。
+- **后续动作**：等待用户验收确认后再决定是否执行 Spec 归档、推送分支、发起 PR 或发布版本（未获明确授权不推送、不合并、不发版）。

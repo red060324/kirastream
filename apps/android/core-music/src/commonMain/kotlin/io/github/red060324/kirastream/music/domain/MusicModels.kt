@@ -174,6 +174,41 @@ data class LxScriptRecord(
 }
 
 @Serializable
+enum class LxScriptImportKind {
+    HTTPS_URL,
+    TEXT_PASTE,
+    LOCAL_FILE,
+}
+
+@Serializable
+data class LxScriptOriginMeta(
+    val scriptId: String,
+    val importKind: LxScriptImportKind,
+    val sourceUrl: String? = null,
+    val updatedAtEpochMs: Long = 0L,
+)
+
+@Serializable
+data class MusicSourceCatalogItem(
+    val id: String,
+    val name: String,
+    val version: String,
+    val url: String,
+    val author: String = "",
+    val description: String = "",
+    val sha256: String? = null,
+    val platforms: List<String> = emptyList(),
+)
+
+@Serializable
+data class LxPlatformProbeResult(
+    val sourceCode: String,
+    val reachable: Boolean,
+    val latencyMs: Long = 0L,
+    val errorSummary: String = "",
+)
+
+@Serializable
 data class MusicDiscoverPlaylist(
     val id: String,
     val sourceCode: String,

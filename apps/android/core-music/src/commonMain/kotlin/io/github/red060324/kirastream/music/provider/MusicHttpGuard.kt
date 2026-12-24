@@ -5,48 +5,59 @@ import io.github.red060324.kirastream.music.domain.MusicDomainException
 import io.github.red060324.kirastream.music.domain.MusicError
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.pluginOrNull
+import io.ktor.client.plugins.timeout
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareRequest
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsChannel
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.URLBuilder
 import io.ktor.http.Url
+import io.ktor.http.content.TextContent
 import io.ktor.http.takeFrom
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
 
 data class GuardedHttpResponse(
     val statusCode: Int,
     val headers: Map<String, String>,
     val bodyBytes: ByteArray,
     val finalUrl: String,
+    val statusMessage: String = "",
 ) {
     val bodyText: String
         get() = bodyBytes.decodeToString()
 }
 
 /**
- * Shared cookie-free HTTP guard for both `lx.request` and HTTPS script import.
+ * Shared cookie-free HTTP guard for `lx.request`, HTTPS script import, and source repository fetches.
  * Enforces:
  * - HTTP/HTTPS only (including every manual redirect hop; rejects `file://`, `content://`, etc.)
- * - Explicit `requestTimeoutMillis` and `socketTimeoutMillis`
- * - Streaming `bodyAsChannel()` with strict 2 MB hard cap (handles chunked responses without Content-Length)
+ * - HTTP method whitelist
+ * - Per-request clamped total timeout across all redirect hops via outer `withTimeout` + conditional Ktor `HttpTimeout`
+ * - Streaming `bodyAsChannel()` with strict 2 MB hard cap (exempts `Content-Length` precheck ONLY for `HEAD` audio probes)
  * - Zero cookie persistence (never stores or replays `Set-Cookie`)
+ * - Safe `TextContent` handling for `Content-Type`
  * - Redaction of query tokens and sensitive header values in error messages
  */
 object MusicHttpGuard {
     const val MAX_BODY_BYTES: Int = 2 * 1024 * 1024
     const val MAX_URL_LENGTH: Int = 2048
     const val MAX_REDIRECTS: Int = 5
+    const val MIN_REQUEST_TIMEOUT_MS: Long = 100L
     const val DEFAULT_REQUEST_TIMEOUT_MS: Long = 15_000L
     const val DEFAULT_SOCKET_TIMEOUT_MS: Long = 10_000L
 
+    private val ALLOWED_METHODS = setOf("GET", "POST", "PUT", "DELETE", "HEAD", "PATCH", "OPTIONS")
     private val HTTP_OR_HTTPS = Regex("^https?://", RegexOption.IGNORE_CASE)
     private val HTTPS_ONLY = Regex("^https://", RegexOption.IGNORE_CASE)
     private val SENSITIVE_QUERY_PARAM = Regex(
-        """([?&](?:token|key|sign|sig|auth|secret|cookie|session|sid|access_token|ticket)=)[^&\s]+""",
+        """((?:^|[\s?&])(?:token|key|sign|sig|auth|secret|cookie|session|sid|access_token|ticket)\s*[:=]\s*)[^&\s,;]+""",
         RegexOption.IGNORE_CASE,
     )
     private val SENSITIVE_HEADER_INLINE = Regex(
@@ -104,114 +115,150 @@ object MusicHttpGuard {
         body: String? = null,
         requireHttps: Boolean = false,
         maxBytes: Int = MAX_BODY_BYTES,
+        timeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS,
     ): GuardedHttpResponse {
+        val normalizedMethod = method.trim().ifBlank { "GET" }.uppercase()
+        if (normalizedMethod !in ALLOWED_METHODS) {
+            throw MusicDomainException(MusicError.SecurityViolation("不允许的 HTTP 请求方法"))
+        }
+        val clampedTimeoutMs = timeoutMs.coerceIn(MIN_REQUEST_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS)
+        val hasHttpTimeoutPlugin = client.pluginOrNull(HttpTimeout) != null
+
         var currentUrl = validateHttpUrl(url, requireHttps = requireHttps)
-        var currentMethod = HttpMethod.parse(method.uppercase())
+        var currentMethod = HttpMethod.parse(normalizedMethod)
         var currentBody = body
 
-        for (hop in 0..MAX_REDIRECTS) {
-            val result = try {
-                client.prepareRequest(currentUrl) {
-                    this.method = currentMethod
-                    for ((k, v) in headers) {
-                        if (k.equals(HttpHeaders.Host, ignoreCase = true) ||
-                            k.equals(HttpHeaders.ContentLength, ignoreCase = true)
-                        ) {
-                            continue
-                        }
-                        header(k, v)
-                    }
-                    if (currentBody != null && currentMethod != HttpMethod.Get && currentMethod != HttpMethod.Head) {
-                        setBody(currentBody)
-                    }
-                }.execute { response ->
-                    val status = response.status.value
-                    val respHeaders = linkedMapOf<String, String>()
-                    response.headers.forEach { name, values ->
-                        if (!name.equals(HttpHeaders.SetCookie, ignoreCase = true)) {
-                            respHeaders[name.lowercase()] = values.joinToString(", ")
-                        }
-                    }
+        val rawContentType = headers.entries
+            .firstOrNull { it.key.equals(HttpHeaders.ContentType, ignoreCase = true) }
+            ?.value
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
 
-                    if (status in REDIRECT_STATUSES) {
-                        val location = response.headers[HttpHeaders.Location]?.trim().orEmpty()
-                        if (location.isEmpty()) {
-                            throw MusicDomainException(MusicError.NetworkFailure(status, "重定向缺少目标地址"))
-                        }
-                        val nextUrl = resolveRedirectUrl(currentUrl, location)
-                        validateHttpUrl(nextUrl, requireHttps = requireHttps)
-                        return@execute HopOutcome.Redirect(nextUrl, status)
-                    }
+        return try {
+            withTimeout(clampedTimeoutMs) {
+                for (hop in 0..MAX_REDIRECTS) {
+                    val result = try {
+                        client.prepareRequest(currentUrl) {
+                            this.method = currentMethod
+                            if (hasHttpTimeoutPlugin) {
+                                timeout {
+                                    requestTimeoutMillis = clampedTimeoutMs
+                                    socketTimeoutMillis = minOf(clampedTimeoutMs, DEFAULT_SOCKET_TIMEOUT_MS)
+                                }
+                            }
+                            for ((k, v) in headers) {
+                                if (k.equals(HttpHeaders.Host, ignoreCase = true) ||
+                                    k.equals(HttpHeaders.ContentLength, ignoreCase = true) ||
+                                    k.equals(HttpHeaders.ContentType, ignoreCase = true)
+                                ) {
+                                    continue
+                                }
+                                header(k, v)
+                            }
+                            if (currentBody != null && currentMethod != HttpMethod.Get && currentMethod != HttpMethod.Head) {
+                                val resolvedCt = rawContentType?.let { ct ->
+                                    runCatching { ContentType.parse(ct) }.getOrNull()
+                                } ?: ContentType.Text.Plain
+                                setBody(TextContent(currentBody!!, resolvedCt))
+                            }
+                        }.execute { response ->
+                            val status = response.status.value
+                            val statusDesc = response.status.description
+                            val respHeaders = linkedMapOf<String, String>()
+                            response.headers.forEach { name, values ->
+                                if (!name.equals(HttpHeaders.SetCookie, ignoreCase = true)) {
+                                    respHeaders[name.lowercase()] = values.joinToString(", ")
+                                }
+                            }
 
-                    val declaredLen = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
-                    if (declaredLen != null && declaredLen > maxBytes.toLong()) {
+                            if (status in REDIRECT_STATUSES) {
+                                val location = response.headers[HttpHeaders.Location]?.trim().orEmpty()
+                                if (location.isEmpty()) {
+                                    throw MusicDomainException(MusicError.NetworkFailure(status, "重定向缺少目标地址"))
+                                }
+                                val nextUrl = resolveRedirectUrl(currentUrl, location)
+                                validateHttpUrl(nextUrl, requireHttps = requireHttps)
+                                return@execute HopOutcome.Redirect(nextUrl, status)
+                            }
+
+                            if (currentMethod != HttpMethod.Head) {
+                                val declaredLen = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+                                if (declaredLen != null && declaredLen > maxBytes.toLong()) {
+                                    throw MusicDomainException(
+                                        MusicError.SecurityViolation("响应体积超过 2MB 安全上限"),
+                                    )
+                                }
+                            }
+
+                            val channel = response.bodyAsChannel()
+                            val chunks = mutableListOf<ByteArray>()
+                            var total = 0
+                            val buf = ByteArray(8192)
+                            while (true) {
+                                val read = channel.readAvailable(buf, 0, buf.size)
+                                if (read < 0) break
+                                if (read == 0) continue
+                                total += read
+                                if (total > maxBytes) {
+                                    throw MusicDomainException(
+                                        MusicError.SecurityViolation("响应体积超过 2MB 安全上限"),
+                                    )
+                                }
+                                chunks += buf.copyOf(read)
+                            }
+                            val merged = ByteArray(total)
+                            var offset = 0
+                            for (chunk in chunks) {
+                                chunk.copyInto(merged, destinationOffset = offset)
+                                offset += chunk.size
+                            }
+                            HopOutcome.Done(
+                                GuardedHttpResponse(
+                                    statusCode = status,
+                                    headers = respHeaders,
+                                    bodyBytes = merged,
+                                    finalUrl = currentUrl,
+                                    statusMessage = statusDesc,
+                                ),
+                            )
+                        }
+                    } catch (e: TimeoutCancellationException) {
+                        throw e
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: MusicDomainException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        val safe = redactSecrets(e.message)
                         throw MusicDomainException(
-                            MusicError.SecurityViolation("响应体积超过 2MB 安全上限"),
+                            MusicError.NetworkFailure(
+                                userMessage = if (safe.isNotBlank()) "网络请求失败: $safe" else "网络请求失败",
+                            ),
+                            cause = e,
                         )
                     }
 
-                    val channel = response.bodyAsChannel()
-                    val chunks = mutableListOf<ByteArray>()
-                    var total = 0
-                    val buf = ByteArray(8192)
-                    while (true) {
-                        val read = channel.readAvailable(buf, 0, buf.size)
-                        if (read < 0) break
-                        if (read == 0) continue
-                        total += read
-                        if (total > maxBytes) {
-                            throw MusicDomainException(
-                                MusicError.SecurityViolation("响应体积超过 2MB 安全上限"),
-                            )
+                    when (result) {
+                        is HopOutcome.Done -> return@withTimeout result.response
+                        is HopOutcome.Redirect -> {
+                            if (hop == MAX_REDIRECTS) {
+                                throw MusicDomainException(MusicError.SecurityViolation("重定向次数过多"))
+                            }
+                            currentUrl = result.nextUrl
+                            if (result.statusCode == 303 ||
+                                ((result.statusCode == 301 || result.statusCode == 302) && currentMethod == HttpMethod.Post)
+                            ) {
+                                currentMethod = HttpMethod.Get
+                                currentBody = null
+                            }
                         }
-                        chunks += buf.copyOf(read)
-                    }
-                    val merged = ByteArray(total)
-                    var offset = 0
-                    for (chunk in chunks) {
-                        chunk.copyInto(merged, destinationOffset = offset)
-                        offset += chunk.size
-                    }
-                    HopOutcome.Done(
-                        GuardedHttpResponse(
-                            statusCode = status,
-                            headers = respHeaders,
-                            bodyBytes = merged,
-                            finalUrl = currentUrl,
-                        ),
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: MusicDomainException) {
-                throw e
-            } catch (e: Throwable) {
-                val safe = redactSecrets(e.message)
-                throw MusicDomainException(
-                    MusicError.NetworkFailure(
-                        userMessage = if (safe.isNotBlank()) "网络请求失败: $safe" else "网络请求失败",
-                    ),
-                    cause = e,
-                )
-            }
-
-            when (result) {
-                is HopOutcome.Done -> return result.response
-                is HopOutcome.Redirect -> {
-                    if (hop == MAX_REDIRECTS) {
-                        throw MusicDomainException(MusicError.SecurityViolation("重定向次数过多"))
-                    }
-                    currentUrl = result.nextUrl
-                    if (result.statusCode == 303 ||
-                        ((result.statusCode == 301 || result.statusCode == 302) && currentMethod == HttpMethod.Post)
-                    ) {
-                        currentMethod = HttpMethod.Get
-                        currentBody = null
                     }
                 }
+                throw MusicDomainException(MusicError.SecurityViolation("重定向次数过多"))
             }
+        } catch (e: TimeoutCancellationException) {
+            throw MusicDomainException(MusicError.NetworkFailure(userMessage = "网络请求超时"), e)
         }
-        throw MusicDomainException(MusicError.SecurityViolation("重定向次数过多"))
     }
 
     private fun resolveRedirectUrl(baseUrl: String, location: String): String {

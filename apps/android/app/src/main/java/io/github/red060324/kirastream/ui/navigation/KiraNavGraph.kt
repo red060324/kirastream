@@ -448,6 +448,7 @@ fun KiraNavGraph(
                                 MusicSourceConfigScreen(
                                     scriptStore = app.lxScriptStore,
                                     scriptProvider = app.lxScriptProvider,
+                                    catalogService = app.musicCatalogService,
                                     preferences = app.musicPreferences,
                                     onBack = { navController.popBackStack() },
                                 )
