@@ -46,10 +46,18 @@ internal object CatalogJsonSupport {
         contentTypeValue: ContentType = ContentType.Application.Json,
     ): JsonObject {
         val text = try {
+            val hasCustomUa = headers.entries.any {
+                it.key.equals(HttpHeaders.UserAgent, ignoreCase = true) && it.value.isNotBlank()
+            }
             val resp = client.post(url) {
-                header(HttpHeaders.UserAgent, DESKTOP_UA)
+                if (!hasCustomUa) {
+                    header(HttpHeaders.UserAgent, DESKTOP_UA)
+                }
                 contentType(contentTypeValue)
-                for ((k, v) in headers) header(k, v)
+                for ((k, v) in headers) {
+                    if (k.equals(HttpHeaders.UserAgent, ignoreCase = true) && v.isBlank()) continue
+                    header(k, v)
+                }
                 setBody(body)
             }
             if (resp.status.value !in 200..299) {
@@ -71,9 +79,17 @@ internal object CatalogJsonSupport {
         url: String,
         headers: Map<String, String> = emptyMap(),
     ): String = try {
+        val hasCustomUa = headers.entries.any {
+            it.key.equals(HttpHeaders.UserAgent, ignoreCase = true) && it.value.isNotBlank()
+        }
         val resp = client.get(url) {
-            header(HttpHeaders.UserAgent, DESKTOP_UA)
-            for ((k, v) in headers) header(k, v)
+            if (!hasCustomUa) {
+                header(HttpHeaders.UserAgent, DESKTOP_UA)
+            }
+            for ((k, v) in headers) {
+                if (k.equals(HttpHeaders.UserAgent, ignoreCase = true) && v.isBlank()) continue
+                header(k, v)
+            }
         }
         if (resp.status.value !in 200..299) {
             throw MusicDomainException(MusicError.NetworkFailure(resp.status.value, "HTTP ${resp.status.value}"))

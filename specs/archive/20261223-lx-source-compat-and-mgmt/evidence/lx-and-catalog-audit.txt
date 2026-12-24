@@ -1,0 +1,94 @@
+KiraStream LX Source Compatibility & 5-Platform Catalog Live Audit (Rev 2)
+Date: 2026-12-23
+Base Commit: 093b5bbb0c2fdb3b6828efd0f4dc74a0c2106053
+Environment: macOS ARM64, Python 3 urllib live HTTP probes + static audit
+
+=== 1. Audited External Repo Commits (Read-Only Reference, Not Bundled in Git) ===
+- lyswhut/lx-music-desktop: 84b463818107c13933505d937519f3554225f537
+- liuyunss/LX-source:       1c4b3a40599ca9980a01aa3cd78516213dfdd5e6
+- pdone/lx-music-source:    6e1489f1657299c2276da6304f10a9a09370c84d
+
+=== 2. Canonical LX UserApi Preload Contract (lyswhut/lx-music-desktop@84b46381) ===
+File: src/main/modules/userApi/renderer/preload.js
+- lx.on(eventName, handler): returns Promise.resolve() (current QuickJsSandboxAdapter returns undefined)
+- lx.send(EVENT_NAMES.updateAlert, { log, updateUrl }): supported once; log<=1024, updateUrl http(s) <=1024
+- lx.request(url, { method, timeout, headers, body, form, formData }, callback):
+  - respects options.timeout (clamped)
+  - parses resp.body via try { JSON.parse(raw) } catch (_) {}
+  - callback(err, { statusCode, statusMessage, headers, bytes, raw, body }, body)
+- lx.currentScriptInfo includes { name, description, version, author, homepage, rawScript }
+- handleInit filters sources by userSource.type === 'music' and actions.includes('musicUrl')
+- Note: lx.env is 'desktop' in lx-music-desktop and 'mobile' in lx-music-mobile (QuickJsSandboxAdapter sets 'mobile')
+
+=== 3. Community LX .js Scripts Static Audit (9 scripts + fish-music.js size check) ===
+Audited scripts (read-only):
+- pdone/lx-music-source@6e1489f1: huibq/latest.js (2.7KB), juhe/latest.js (1.0KB), changqing/latest.js (27.6KB), xinghai/latest.js (23.3KB)
+- liuyunss/LX-source@1c4b3a40: dialen.js (28.3KB), qingliang.js (24.9KB), xingchen.js (74.5KB), kh.js (61.8KB), juhe.js (808.3KB); repo also contains fish-music.js (639.6KB)
+Observed runtime dependencies:
+- console.{log,info,warn,error,debug,group,groupEnd}: huibq, changqing, xinghai, xingchen, kh, juhe
+- setTimeout / clearTimeout: xinghai, dialen, qingliang, xingchen, juhe
+- atob / btoa (Latin-1 0..255 semantics): xinghai, dialen, xingchen, kh, juhe
+- new URL(...) / URLSearchParams: xinghai, dialen, xingchen, kh, juhe
+- Buffer.from / Buffer.isBuffer: xinghai, dialen, xingchen, juhe
+- HEAD method with audio Content-Length inspection: dialen, qingliang (currently rejected by MusicHttpGuard.kt#L141 declaredLen > 2MB)
+- Range header probing: xingchen
+- musicInfo extra aliases: title, artist, album, _types (alongside name, singer, albumName, songmid, hash, id, copyrightId, strMediaMid, interval)
+
+=== 4. Five-Platform Catalog Live HTTP Audit (All 26 Production Endpoints) ===
+Summary: 21 OK | 4 BROKEN | 1 DEGRADED
+
+[WY - 6/6 OK]
+1. [OK] search (POST music.163.com/api/cloudsearch/pc): HTTP 200, songs=3
+2. [OK] discover (GET music.163.com/api/playlist/list): HTTP 200, playlists=3
+3. [OK] fetchCharts (GET music.163.com/api/toplist): HTTP 200, charts present
+4. [OK] fetchChartTracks / playlistDetail (GET music.163.com/api/v6/playlist/detail?id=19723756&n=50): HTTP 200, tracks=50
+5. [OK] playlistDetail (id=19723756&n=3): HTTP 200, tracks=3
+6. [OK] fetchLyrics (GET music.163.com/api/song/lyric?id=1987729300&lv=-1&tv=-1): HTTP 200
+
+[TX - 5/5 OK]
+7.  [OK] search (POST u.y.qq.com/cgi-bin/musicu.fcg DoSearchForQQMusicDesktop): HTTP 200, list=3
+8.  [OK] discover (POST u.y.qq.com/cgi-bin/musicu.fcg get_playlist_by_tag): HTTP 200, v_playlist=3
+9.  [OK] chartTracks (POST u.y.qq.com/cgi-bin/musicu.fcg ToplistInfoServer.GetDetail): HTTP 200, songInfoList=3
+10. [OK] playlistDetail (GET c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg): HTTP 200, songs=130
+11. [OK] fetchLyrics (GET c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg): HTTP 200, lyric_len=3400
+
+[KW - 4 OK, 1 DEGRADED]
+12. [OK] search (GET search.kuwo.cn/r.s): HTTP 200, abslist=3
+13. [OK] discover (GET wapi.kuwo.cn/.../getRcmPlayList): HTTP 200, data=3
+14. [OK] chartTracks (GET kbangserver.kuwo.cn/ksong.s): HTTP 200, musiclist=3
+15. [OK] playlistDetail (GET nplserver.kuwo.cn/pl.svc): HTTP 200, musiclist=3
+16. [DEGRADED] fetchLyrics (GET m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=228908): HTTP 200, lrclist=0 (works on 324244: 44 lines)
+    -> [FIX VERIFIED] GET https://kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=228908&httpsStatus=1 -> HTTP 200, lrclist=63
+
+[KG - 4 OK, 1 BROKEN (+ 2 Parser Bugs in Source)]
+17. [OK] search (GET songsearch.kugou.com/song_search_v2): HTTP 200, lists=3
+    - Verified response keys: FileHash (128k), HQFileHash (320k), SQFileHash (FLAC), ResFileHash (24bit), Duration, AlbumID
+18. [OK] discover (GET m.kugou.com/plist/index?json=true): HTTP 200, info=30
+19. [OK] chartTracks (GET m.kugou.com/rank/info/?rankid=6666&page=1&json=true): HTTP 200, songs=30
+    - Verified cover field: trans_param.union_cover = "http://imge.kugou.com/stdmusic/{size}/20261220/20261220232226464043.jpg"
+20. [BROKEN] playlistDetail (GET m.kugou.com/plist/list/125032?json=true without trailing slash + desktop UA): HTTP 200 HTML page
+    -> [FIX VERIFIED] GET https://m.kugou.com/plist/list/3823475/?json=true & 125032/?json=true with Mobile UA (requires fixing CatalogJsonSupport double User-Agent bug!):
+       HTTP 200 JSON, info.list.{specialname,imgurl}, list.list.info[0].trans_param.union_cover present
+21. [OK] fetchLyrics (GET krcs.kugou.com/search + lyrics.kugou.com/download): HTTP 200, candidates=12, decoded lrc_len=1936
+
+[MG - 2 OK, 3 BROKEN]
+22. [OK] search (GET pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do): HTTP 200, songs=20 (includes lyricUrl)
+23. [BROKEN] discover (GET app.c.nf.migu.cn/MIGUM2.0/v1.0/content/queryPlaylist.do): HTTP 200 {"code":"299996","info":"路由请求不支持"}
+    -> [FIX VERIFIED] GET https://app.c.nf.migu.cn/pc/bmw/page-data/playlist-square-recommend/v1.0?templateVersion=2&pageNo=1
+       HTTP 200 code="000000", recursively walk data.contents[].contents[] for resType=="2021": 125 items
+       Verified item fields: { "resId": "234249115", "resType": "2021", "txt": "街头漫步 | ...", "txt2": "漫步城市街头...", "img": "https://d.musicapp.migu.cn/..." }
+24. [OK] chartTracks (GET app.c.nf.migu.cn/MIGUM2.0/v1.0/content/querycontentbyId.do?columnId=27553319): HTTP 200, contents=50
+25. [BROKEN] playlistDetail (GET app.c.nf.migu.cn/MIGUM2.0/v1.0/content/queryPlaylistInfo.do): HTTP 200 {"code":"299996","info":"路由请求不支持"}
+    -> [FIX VERIFIED]
+       Songs: GET https://app.c.nf.migu.cn/MIGUM3.0/resource/playlist/song/v2.0?pageNo=1&pageSize=50&playlistId=159248239
+              HTTP 200 code="000000", data.totalCount=64, data.songList.length=50 (server caps pageSize at 50; pageNo=2 fetches remainder)
+              Verified songList[0] fields: copyrightId, songId, songName, singerList:[{id,name}], album, albumId, duration (seconds), img1/img2/img3, lrcUrl (NOTE: uses singerList/img1..img3/lrcUrl, NOT singers/imgItems/lyricUrl!)
+       Meta:  GET https://c.musicapp.migu.cn/MIGUM3.0/resource/playlist/v2.0?playlistId=159248239
+              HTTP 200 code="000000", data.{title, musicListId, summary, imgItem.img, originalImgUrl}
+26. [BROKEN] fetchLyrics fallback (GET music.migu.cn/v3/api/music/audioPlayer/getLyric?copyrightId=60054704965): HTTP 200 HTML page (<!doctype html>)
+    -> [FIX VERIFIED] GET https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?copyrightId=60054704965&resourceType=2
+       HTTP 200 code="000000", resource[0].lrcUrl -> HTTP 200 synced LRC (1070 chars)
+
+=== 5. Repository Index Format Verification ===
+- Self-hosted KiraStream rules repo: https://raw.githubusercontent.com/red060324/kirastream-rules/main/index.json -> HTTP 200, 8 items with sha256
+- pdone/lx-music-source@6e1489f1 site/data.js: after slicing first '{' to last '}', passes strict Python json.loads() with keys ['generatedAt','statusUpdatedAt','sources'] (18 items: {id, zh, en, ver, author, status}); raw script URL pattern in repo is <repoBase>/<id>/latest.js

@@ -7,7 +7,7 @@ import io.github.red060324.kirastream.music.domain.MusicError
 object LxHeaderParser {
     const val MAX_SCRIPT_BYTES: Int = 2 * 1024 * 1024
 
-    private val HEADER_TAG_REGEX = Regex("""^\s*\*?\s*@(\w+)\s+(.*)$""")
+    private val HEADER_TAG_REGEX = Regex("""^\s*[*!]?\s*@(\w+)\s+(.*)$""")
 
     fun parse(rawScript: String): LxScriptMetadata {
         if (rawScript.isBlank()) {

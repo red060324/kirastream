@@ -17,6 +17,8 @@ import io.github.red060324.kirastream.music.domain.MusicPlatform
 import io.github.red060324.kirastream.music.domain.SourceProviderId
 import io.ktor.client.HttpClient
 import io.ktor.http.encodeURLParameter
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.JsonArray
 
 class KwCatalogPlatform(
     private val httpClient: HttpClient,
@@ -74,9 +76,23 @@ class KwCatalogPlatform(
 
     override suspend fun fetchLyrics(track: AudioTrack): LyricsDocument? {
         val rid = track.key.trackId
-        val url = "https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${rid.encodeURLParameter()}"
-        val root = CatalogJsonSupport.getJsonObject(httpClient, url, kwHeaders)
-        val lrcList = root.obj("data")?.arr("lrclist").orEmpty()
+        val encodedRid = rid.encodeURLParameter()
+        val primaryList = try {
+            val primaryUrl = "https://kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=$encodedRid&httpsStatus=1"
+            CatalogJsonSupport.getJsonObject(httpClient, primaryUrl, kwHeaders)
+                .obj("data")?.arr("lrclist").orEmpty()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            JsonArray(emptyList())
+        }
+        val lrcList = if (primaryList.isNotEmpty()) {
+            primaryList
+        } else {
+            val fallbackUrl = "https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=$encodedRid"
+            CatalogJsonSupport.getJsonObject(httpClient, fallbackUrl, kwHeaders)
+                .obj("data")?.arr("lrclist").orEmpty()
+        }
         if (lrcList.isEmpty()) return null
         val formatted = buildString {
             for (el in lrcList) {

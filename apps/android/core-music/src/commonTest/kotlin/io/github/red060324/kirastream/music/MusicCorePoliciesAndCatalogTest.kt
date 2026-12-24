@@ -313,7 +313,7 @@ class MusicCorePoliciesAndCatalogTest {
     // ---- V-8.a: Policies, cache keys, OstSearchQuerySanitizer & MusicPreferences ----
 
     @Test
-    fun policies_cacheKeyStability_sanitizer_andPreferencesOnly3Keys() {
+    fun policies_cacheKeyStability_sanitizer_andPreferencesOnly6KeysDisjointFromLegacy() {
         val key = AudioTrackKey(SourceProviderId.LX_SCRIPT, "wy", "42")
         assertEquals("music:lx_script:wy:42:320k", key.stableCacheKey(AudioQuality.Q320K))
         assertNotEquals(key.stableCacheKey(AudioQuality.Q320K), key.stableCacheKey(AudioQuality.FLAC))
@@ -344,10 +344,56 @@ class MusicCorePoliciesAndCatalogTest {
         prefs.setPreferredQuality(AudioQuality.FLAC)
         prefs.setPlayMode(PlayMode.SHUFFLE)
         prefs.setActiveScriptId("lx_1")
-        assertEquals(
-            setOf("music_preferred_quality", "music_play_mode", "music_active_script_id"),
-            writtenKeys,
+        prefs.putScriptMeta(
+            io.github.red060324.kirastream.music.domain.LxScriptOriginMeta(
+                scriptId = "lx_1",
+                importKind = io.github.red060324.kirastream.music.domain.LxScriptImportKind.HTTPS_URL,
+                sourceUrl = "https://raw.githubusercontent.com/u/r/main/s.js",
+                updatedAtEpochMs = 1000L,
+            ),
         )
+        prefs.setSourceRepoUrl("https://raw.githubusercontent.com/red060324/kirastream-rules/main/music/index.json")
+        prefs.setSourceRepoMirrorEnabled(false)
+
+        val expectedMusicKeys = setOf(
+            "music_preferred_quality",
+            "music_play_mode",
+            "music_active_script_id",
+            "music_script_meta_json",
+            "music_source_repo_url",
+            "music_source_repo_mirror",
+        )
+        assertEquals(expectedMusicKeys, writtenKeys)
+
+        val legacyDeviceSettingsKeys = setOf(
+            "profile_id",
+            "api_base_url",
+            "rule_repo_url",
+            "rule_repo_mirror_enabled",
+            "playback_speed",
+            "auto_play_next",
+            "dm_scale",
+            "dm_speed",
+            "dm_modes",
+            "danmaku_enabled",
+            "danmaku_opacity",
+            "danmaku_area_fraction",
+            "spoiler_shield_enabled",
+            "danmaku_source_bilibili",
+            "danmaku_source_gamer",
+            "danmaku_source_dandan",
+            "danmaku_source_kirastream",
+            "ad_blocker_enabled",
+            "metered_prefetch_saver_enabled",
+            "theme_mode",
+            "theme_seed",
+            "use_dynamic_color",
+            "pure_black_dark_theme",
+            "timeline_sort_mode",
+            "onboarding_completed",
+        )
+        assertEquals(25, legacyDeviceSettingsKeys.size)
+        assertTrue((expectedMusicKeys intersect legacyDeviceSettingsKeys).isEmpty())
     }
 
     // ---- V-14.a / V-15.a / V-16.a: MusicOfflineManager edge cases ----

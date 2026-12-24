@@ -2,19 +2,27 @@ package io.github.red060324.kirastream.music.provider
 
 import io.github.red060324.kirastream.core.currentTimeMillis
 import io.github.red060324.kirastream.core.randomUuid
+import io.github.red060324.kirastream.music.catalog.MusicCatalogService
 import io.github.red060324.kirastream.music.domain.AudioQuality
 import io.github.red060324.kirastream.music.domain.AudioTrack
+import io.github.red060324.kirastream.music.domain.LxPlatformProbeResult
+import io.github.red060324.kirastream.music.domain.LxScriptImportKind
+import io.github.red060324.kirastream.music.domain.LxScriptOriginMeta
 import io.github.red060324.kirastream.music.domain.LxScriptRecord
 import io.github.red060324.kirastream.music.domain.MusicDomainException
 import io.github.red060324.kirastream.music.domain.MusicError
+import io.github.red060324.kirastream.music.domain.MusicPlatform
+import io.github.red060324.kirastream.music.domain.MusicSourceCatalogItem
 import io.github.red060324.kirastream.music.domain.ResolvedAudioStream
 import io.github.red060324.kirastream.music.domain.SourceProviderId
 import io.github.red060324.kirastream.music.port.AudioSourceProvider
 import io.github.red060324.kirastream.music.port.JsSandboxPort
 import io.github.red060324.kirastream.music.port.LxScriptStore
+import io.github.red060324.kirastream.music.port.LxUrlNormalizer
 import io.github.red060324.kirastream.music.port.MusicPreferences
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeout
 
 /**
  * Phase 1 LX Music `.js` script provider.
@@ -100,43 +108,371 @@ class LxScriptProvider(
         )
     }
 
-    suspend fun importFromText(rawScript: String, activate: Boolean = true): LxScriptRecord {
+    suspend fun importFromText(
+        rawScript: String,
+        activate: Boolean = true,
+        importKind: LxScriptImportKind = LxScriptImportKind.TEXT_PASTE,
+    ): LxScriptRecord {
         val validation = sandboxProvider().validateScript(rawScript)
+        val prevActive = scriptStore.getActiveScript()
+        val now = currentTimeMillis()
         val record = LxScriptRecord(
             id = "lx_${randomUuid()}",
             metadata = validation.metadata,
             rawScript = rawScript,
             supportedSources = validation.supportedSources,
             isActive = activate,
-            updatedAtEpochMs = currentTimeMillis(),
+            updatedAtEpochMs = now,
         )
-        scriptStore.saveScript(record, activate = activate)
+        val meta = LxScriptOriginMeta(
+            scriptId = record.id,
+            importKind = importKind,
+            sourceUrl = null,
+            updatedAtEpochMs = now,
+        )
+        preferences.putScriptMeta(meta)
+        try {
+            scriptStore.saveScript(record, activate = activate)
+        } catch (e: Throwable) {
+            preferences.removeScriptMeta(record.id)
+            throw e
+        }
         if (activate) {
             preferences.setActiveScriptId(record.id)
+            if (prevActive != null && prevActive.id != record.id) {
+                runCatching { sandboxProvider().evictScript(prevActive.id) }
+            }
         }
         return record
     }
 
     suspend fun importFromHttpsUrl(url: String, activate: Boolean = true): LxScriptRecord {
-        val validatedUrl = MusicHttpGuard.validateHttpUrl(url, requireHttps = true)
-        val client = importHttpClientProvider()
-        val rawScript = try {
-            val resp = MusicHttpGuard.execute(
-                client = client,
-                url = validatedUrl,
-                method = "GET",
-                requireHttps = true,
+        val normalizedUrl = LxUrlNormalizer.normalizeScriptHttpsUrl(url)
+        val rawScript = downloadHttpsScriptBytes(normalizedUrl).decodeToString()
+        val validation = sandboxProvider().validateScript(rawScript)
+
+        val existingId = preferences.findScriptIdBySourceUrl(normalizedUrl)
+        val existing = existingId?.let { scriptStore.getScriptById(it) }
+        val prevActive = scriptStore.getActiveScript()
+        val now = currentTimeMillis()
+
+        if (existing != null) {
+            val targetActive = existing.isActive || activate
+            val updated = LxScriptRecord(
+                id = existing.id,
+                metadata = validation.metadata,
+                rawScript = rawScript,
+                supportedSources = validation.supportedSources,
+                isActive = targetActive,
+                updatedAtEpochMs = now,
             )
-            if (resp.statusCode !in 200..299) {
-                throw MusicDomainException(MusicError.NetworkFailure(resp.statusCode, "下载脚本失败 (HTTP ${resp.statusCode})"))
+            val prevMeta = preferences.getScriptMeta(existing.id)
+            val newMeta = LxScriptOriginMeta(
+                scriptId = existing.id,
+                importKind = LxScriptImportKind.HTTPS_URL,
+                sourceUrl = normalizedUrl,
+                updatedAtEpochMs = now,
+            )
+            preferences.putScriptMeta(newMeta)
+            try {
+                scriptStore.saveScript(updated, activate = targetActive)
+            } catch (e: Throwable) {
+                if (prevMeta != null) preferences.putScriptMeta(prevMeta) else preferences.removeScriptMeta(existing.id)
+                throw e
             }
-            resp.bodyText
+            if (targetActive) {
+                preferences.setActiveScriptId(existing.id)
+            }
+            runCatching { sandboxProvider().evictScript(existing.id) }
+            runCatching { sandboxProvider().clearCircuit(existing.id) }
+            if (targetActive && prevActive != null && prevActive.id != existing.id) {
+                runCatching { sandboxProvider().evictScript(prevActive.id) }
+            }
+            return updated
+        }
+
+        val record = LxScriptRecord(
+            id = "lx_${randomUuid()}",
+            metadata = validation.metadata,
+            rawScript = rawScript,
+            supportedSources = validation.supportedSources,
+            isActive = activate,
+            updatedAtEpochMs = now,
+        )
+        val meta = LxScriptOriginMeta(
+            scriptId = record.id,
+            importKind = LxScriptImportKind.HTTPS_URL,
+            sourceUrl = normalizedUrl,
+            updatedAtEpochMs = now,
+        )
+        preferences.putScriptMeta(meta)
+        try {
+            scriptStore.saveScript(record, activate = activate)
+        } catch (e: Throwable) {
+            preferences.removeScriptMeta(record.id)
+            throw e
+        }
+        if (activate) {
+            preferences.setActiveScriptId(record.id)
+            if (prevActive != null && prevActive.id != record.id) {
+                runCatching { sandboxProvider().evictScript(prevActive.id) }
+            }
+        }
+        return record
+    }
+
+    /**
+     * Re-fetches and validates an HTTPS-sourced script in place, preserving its `scriptId` and
+     * latest `isActive` state. Returns `null` silently if the script was deleted while updating.
+     */
+    suspend fun updateScriptInPlace(scriptId: String): LxScriptRecord? {
+        val meta = preferences.getScriptMeta(scriptId)
+        val sourceUrl = meta?.sourceUrl?.takeIf { it.isNotBlank() }
+            ?: throw MusicDomainException(MusicError.ScriptInvalid("该音源未记录 HTTPS 来源，无法在线更新"))
+        val normalizedUrl = LxUrlNormalizer.normalizeScriptHttpsUrl(sourceUrl)
+        val rawScript = downloadHttpsScriptBytes(normalizedUrl).decodeToString()
+        val validation = sandboxProvider().validateScript(rawScript)
+
+        // Re-check existence and latest active state before saving to prevent resurrecting deleted scripts
+        val latest = scriptStore.getScriptById(scriptId) ?: return null
+        val now = currentTimeMillis()
+        val updated = LxScriptRecord(
+            id = latest.id,
+            metadata = validation.metadata,
+            rawScript = rawScript,
+            supportedSources = validation.supportedSources,
+            isActive = latest.isActive,
+            updatedAtEpochMs = now,
+        )
+        val newMeta = LxScriptOriginMeta(
+            scriptId = latest.id,
+            importKind = LxScriptImportKind.HTTPS_URL,
+            sourceUrl = normalizedUrl,
+            updatedAtEpochMs = now,
+        )
+        preferences.putScriptMeta(newMeta)
+        try {
+            scriptStore.saveScript(updated, activate = latest.isActive)
+        } catch (e: Throwable) {
+            preferences.putScriptMeta(meta)
+            throw e
+        }
+        runCatching { sandboxProvider().evictScript(latest.id) }
+        runCatching { sandboxProvider().clearCircuit(latest.id) }
+        return updated
+    }
+
+    suspend fun fetchSourceCatalog(
+        repoUrl: String,
+        useMirror: Boolean = false,
+    ): List<MusicSourceCatalogItem> {
+        val normalizedRepoUrl = MusicSourceCatalogParser.validateAndNormalizeRepoUrl(repoUrl)
+        val candidates = MusicSourceCatalogParser.buildCandidateUrls(normalizedRepoUrl, useMirror)
+        val resp = fetchWithFallback(candidates)
+        return MusicSourceCatalogParser.parseIndex(resp.bodyText, normalizedRepoUrl)
+    }
+
+    suspend fun installFromCatalogItem(
+        item: MusicSourceCatalogItem,
+        repoUrl: String,
+        useMirror: Boolean = false,
+        activateForNew: Boolean = true,
+    ): LxScriptRecord {
+        val normalizedItemUrl = LxUrlNormalizer.normalizeScriptHttpsUrl(
+            MusicSourceCatalogParser.stripMirrorPrefix(item.url),
+        )
+        val expectedSha = item.sha256?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val requireSha256 = useMirror ||
+            expectedSha != null ||
+            MusicSourceCatalogParser.isDefaultRepo(repoUrl) ||
+            MusicSourceCatalogParser.isDefaultRepo(normalizedItemUrl)
+        if (requireSha256 && expectedSha == null) {
+            throw MusicDomainException(
+                MusicError.SecurityViolation("通过镜像或默认仓库安装可执行脚本必须提供有效 sha256 校验值"),
+            )
+        }
+
+        val candidates = MusicSourceCatalogParser.buildCandidateUrls(normalizedItemUrl, useMirror)
+        val resp = fetchWithFallback(
+            candidates = candidates,
+            expectedSha256 = if (requireSha256) expectedSha else null,
+            requireShaOnMirror = true,
+        )
+        val rawScript = resp.bodyText
+        val validation = sandboxProvider().validateScript(rawScript)
+
+        val existingId = preferences.findScriptIdBySourceUrl(normalizedItemUrl)
+        val existing = existingId?.let { scriptStore.getScriptById(it) }
+        val now = currentTimeMillis()
+
+        if (existing != null) {
+            // Repository UPDATE strictly preserves the existing script's latest isActive state
+            val latest = scriptStore.getScriptById(existing.id) ?: existing
+            val updated = LxScriptRecord(
+                id = latest.id,
+                metadata = validation.metadata,
+                rawScript = rawScript,
+                supportedSources = validation.supportedSources,
+                isActive = latest.isActive,
+                updatedAtEpochMs = now,
+            )
+            val prevMeta = preferences.getScriptMeta(latest.id)
+            val newMeta = LxScriptOriginMeta(
+                scriptId = latest.id,
+                importKind = LxScriptImportKind.HTTPS_URL,
+                sourceUrl = normalizedItemUrl,
+                updatedAtEpochMs = now,
+            )
+            preferences.putScriptMeta(newMeta)
+            try {
+                scriptStore.saveScript(updated, activate = latest.isActive)
+            } catch (e: Throwable) {
+                if (prevMeta != null) preferences.putScriptMeta(prevMeta) else preferences.removeScriptMeta(latest.id)
+                throw e
+            }
+            runCatching { sandboxProvider().evictScript(latest.id) }
+            runCatching { sandboxProvider().clearCircuit(latest.id) }
+            return updated
+        }
+
+        val prevActive = scriptStore.getActiveScript()
+        val record = LxScriptRecord(
+            id = "lx_${randomUuid()}",
+            metadata = validation.metadata,
+            rawScript = rawScript,
+            supportedSources = validation.supportedSources,
+            isActive = activateForNew,
+            updatedAtEpochMs = now,
+        )
+        val meta = LxScriptOriginMeta(
+            scriptId = record.id,
+            importKind = LxScriptImportKind.HTTPS_URL,
+            sourceUrl = normalizedItemUrl,
+            updatedAtEpochMs = now,
+        )
+        preferences.putScriptMeta(meta)
+        try {
+            scriptStore.saveScript(record, activate = activateForNew)
+        } catch (e: Throwable) {
+            preferences.removeScriptMeta(record.id)
+            throw e
+        }
+        if (activateForNew) {
+            preferences.setActiveScriptId(record.id)
+            if (prevActive != null && prevActive.id != record.id) {
+                runCatching { sandboxProvider().evictScript(prevActive.id) }
+            }
+        }
+        return record
+    }
+
+    /**
+     * Probes each platform claimed by [scriptId] using public catalog tracks and an isolated
+     * ephemeral sandbox slot (never evicting or interfering with the active playback slot).
+     */
+    suspend fun probeScript(
+        scriptId: String,
+        catalogService: MusicCatalogService,
+        perPlatformTimeoutMs: Long = JsSandboxPort.DEFAULT_PROBE_TIMEOUT_MS,
+        catalogSampleTimeoutMs: Long = DEFAULT_CATALOG_SAMPLE_TIMEOUT_MS,
+    ): List<LxPlatformProbeResult> {
+        val script = scriptStore.getScriptById(scriptId)
+            ?: throw MusicDomainException(MusicError.NoActiveScript("指定的音源脚本不存在"))
+        val declaredPlatforms = script.supportedSources
+            .mapNotNull { MusicPlatform.fromCode(it.sourceCode) }
+            .distinct()
+        if (declaredPlatforms.isEmpty()) return emptyList()
+
+        val sampledPairs = mutableListOf<Pair<AudioTrack, AudioQuality>>()
+        val sampleErrors = linkedMapOf<String, LxPlatformProbeResult>()
+
+        for (platform in declaredPlatforms) {
+            val sampleTrack = try {
+                withTimeout(catalogSampleTimeoutMs) {
+                    samplePublicTrack(catalogService, platform)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            if (sampleTrack == null) {
+                sampleErrors[platform.code] = LxPlatformProbeResult(
+                    sourceCode = platform.code,
+                    reachable = false,
+                    latencyMs = 0L,
+                    errorSummary = "目录取样失败",
+                )
+            } else {
+                val qualities = script.qualitiesFor(platform.code)
+                val probeQuality = if (AudioQuality.Q128K in qualities || qualities.isEmpty()) {
+                    AudioQuality.Q128K
+                } else {
+                    qualities.first()
+                }
+                sampledPairs += sampleTrack to probeQuality
+            }
+        }
+
+        val probeByCode = if (sampledPairs.isNotEmpty()) {
+            sandboxProvider()
+                .probeScript(script, sampledPairs, perPlatformTimeoutMs)
+                .associateBy { it.sourceCode.lowercase() }
+        } else {
+            emptyMap()
+        }
+
+        return declaredPlatforms.map { platform ->
+            sampleErrors[platform.code]
+                ?: probeByCode[platform.code]
+                ?: LxPlatformProbeResult(
+                    sourceCode = platform.code,
+                    reachable = false,
+                    latencyMs = 0L,
+                    errorSummary = "测活未返回结果",
+                )
+        }
+    }
+
+    private suspend fun samplePublicTrack(
+        catalogService: MusicCatalogService,
+        platform: MusicPlatform,
+    ): AudioTrack? {
+        val charts = try {
+            catalogService.fetchCharts(platform)
         } catch (e: CancellationException) {
             throw e
-        } finally {
-            client.close()
+        } catch (_: Throwable) {
+            emptyList()
         }
-        return importFromText(rawScript, activate = activate)
+        val firstChartId = charts.firstOrNull()?.id
+        if (!firstChartId.isNullOrBlank()) {
+            val chartTrack = try {
+                catalogService.fetchChartTracks(platform, firstChartId, limit = 3).firstOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            if (chartTrack != null) return chartTrack
+        }
+        val discoverId = try {
+            catalogService.fetchDiscoverPlaylists(platform, limit = 3).firstOrNull()?.id
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        if (!discoverId.isNullOrBlank()) {
+            return try {
+                catalogService.fetchExternalPlaylist(platform, discoverId).tracks.firstOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        return null
     }
 
     suspend fun activateScript(scriptId: String) {
@@ -151,9 +487,100 @@ class LxScriptProvider(
     suspend fun deleteScript(scriptId: String) {
         val active = scriptStore.getActiveScript()
         scriptStore.deleteScript(scriptId)
+        preferences.removeScriptMeta(scriptId)
         if (active?.id == scriptId) {
             preferences.setActiveScriptId(null)
-            runCatching { sandboxProvider().evictScript(scriptId) }
         }
+        runCatching { sandboxProvider().evictScript(scriptId) }
+        runCatching { sandboxProvider().clearCircuit(scriptId) }
+    }
+
+    private suspend fun downloadHttpsScriptBytes(normalizedUrl: String): ByteArray {
+        val client = importHttpClientProvider()
+        return try {
+            val resp = MusicHttpGuard.execute(
+                client = client,
+                url = normalizedUrl,
+                method = "GET",
+                requireHttps = true,
+            )
+            if (resp.statusCode !in 200..299) {
+                throw MusicDomainException(MusicError.NetworkFailure(resp.statusCode, "下载脚本失败 (HTTP ${resp.statusCode})"))
+            }
+            resp.bodyBytes
+        } catch (e: CancellationException) {
+            throw e
+        } finally {
+            client.close()
+        }
+    }
+
+    private suspend fun fetchWithFallback(
+        candidates: List<String>,
+        expectedSha256: String? = null,
+        requireShaOnMirror: Boolean = false,
+    ): GuardedHttpResponse {
+        if (candidates.isEmpty()) {
+            throw MusicDomainException(MusicError.NetworkFailure(userMessage = "缺少有效下载地址"))
+        }
+        val client = importHttpClientProvider()
+        var lastError: Throwable? = null
+        try {
+            for (candidate in candidates) {
+                val isMirror = MusicSourceCatalogParser.isMirrorProxyUrl(candidate)
+                if (requireShaOnMirror && isMirror && expectedSha256.isNullOrBlank()) {
+                    throw MusicDomainException(
+                        MusicError.SecurityViolation("通过镜像下载可执行脚本必须提供有效 sha256 校验值"),
+                    )
+                }
+                val resp = try {
+                    MusicHttpGuard.execute(
+                        client = client,
+                        url = candidate,
+                        method = "GET",
+                        requireHttps = true,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: MusicDomainException) {
+                    if (e.error is MusicError.SecurityViolation) throw e
+                    lastError = e
+                    continue
+                } catch (e: Throwable) {
+                    lastError = e
+                    continue
+                }
+
+                if (resp.statusCode !in 200..299) {
+                    lastError = MusicDomainException(
+                        MusicError.NetworkFailure(resp.statusCode, "请求失败 (HTTP ${resp.statusCode})"),
+                    )
+                    continue
+                }
+
+                if (expectedSha256 != null) {
+                    val actualSha = Sha256.hex(resp.bodyBytes)
+                    if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
+                        // NEVER fall back silently when a 2xx response fails SHA-256 verification!
+                        throw MusicDomainException(
+                            MusicError.SecurityViolation("音源脚本 sha256 校验失败，已拒绝安装"),
+                        )
+                    }
+                }
+                return resp
+            }
+        } finally {
+            client.close()
+        }
+        val err = lastError
+        if (err is MusicDomainException) throw err
+        throw MusicDomainException(
+            MusicError.NetworkFailure(userMessage = MusicHttpGuard.redactSecrets(err?.message).ifBlank { "网络请求失败" }),
+            err,
+        )
+    }
+
+    companion object {
+        const val DEFAULT_CATALOG_SAMPLE_TIMEOUT_MS: Long = 5_000L
     }
 }
