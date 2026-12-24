@@ -1,6 +1,8 @@
 package io.github.red060324.kirastream.music.catalog
 
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.arr
+import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.discoverArray
+import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.invalidDiscover
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.asObj
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.longVal
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.normalizeHttpsUrl
@@ -41,10 +43,12 @@ class MgCatalogPlatform(
         val maxItems = limit.coerceIn(1, 30)
         val url = "https://app.c.nf.migu.cn/pc/bmw/page-data/playlist-square-recommend/v1.0?templateVersion=2&pageNo=1"
         val root = CatalogJsonSupport.getJsonObject(httpClient, url, mgHeaders)
-        val topContents = root.obj("data")?.arr("contents") ?: JsonArray(emptyList())
+        if ("code" in root && root.str("code") !in setOf("000000", "0", "200")) invalidDiscover()
+        val topContents = root.obj("data").discoverArray("contents")
         val seenIds = linkedSetOf<String>()
         val collected = mutableListOf<MusicDiscoverPlaylist>()
         collectDiscoverItems(topContents, depth = 0, maxItems = maxItems, seenIds = seenIds, out = collected)
+        if (topContents.isNotEmpty() && collected.isEmpty()) invalidDiscover()
         return collected
     }
 

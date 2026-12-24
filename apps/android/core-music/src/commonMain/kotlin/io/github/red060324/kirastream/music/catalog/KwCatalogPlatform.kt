@@ -1,6 +1,8 @@
 package io.github.red060324.kirastream.music.catalog
 
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.arr
+import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.discoverArray
+import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.invalidDiscover
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.asObj
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.formatPlayCount
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.longVal
@@ -38,9 +40,10 @@ class KwCatalogPlatform(
     override suspend fun fetchDiscoverPlaylists(limit: Int): List<MusicDiscoverPlaylist> {
         val url = "https://wapi.kuwo.cn/api/pc/classify/playlist/getRcmPlayList?loginUid=0&loginSid=0&appUid=76039576&pn=1&rn=${limit.coerceIn(1, 30)}&order=hot"
         val root = CatalogJsonSupport.getJsonObject(httpClient, url, kwHeaders)
-        return root.obj("data")?.arr("data").orEmpty().mapNotNull { el ->
-            val o = el.asObj() ?: return@mapNotNull null
-            val id = o.str("id").ifBlank { return@mapNotNull null }
+        if ("code" in root && root.str("code") !in setOf("0", "200")) invalidDiscover()
+        return root.obj("data").discoverArray("data").map { el ->
+            val o = el.asObj() ?: invalidDiscover()
+            val id = o.str("id").ifBlank { invalidDiscover() }
             MusicDiscoverPlaylist(
                 id = id,
                 sourceCode = platform.code,

@@ -29,10 +29,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -211,91 +215,87 @@ class QuickJsSandboxAdapter internal constructor(
         )
     }
 
+    private val backgroundMutex = Mutex()
+
+    override suspend fun preResolveMusicUrl(
+        script: LxScriptRecord,
+        track: AudioTrack,
+        quality: AudioQuality,
+    ): ResolvedAudioStream? {
+        if (!backgroundMutex.tryLock()) return null
+        try {
+            checkCircuit(script.id)
+            if (circuitLock.withLock { probeOrphanedThreadCount > 0 }) return null
+            val slot = backgroundSlot(script)
+            try {
+                return resolveOnSlot(slot, slot.scriptId, track, quality, resolveTimeoutMs, ::markProbeSlotWedged)
+            } finally {
+                releaseBackground(slot)
+            }
+        } finally {
+            backgroundMutex.unlock()
+        }
+    }
+
+    private suspend fun backgroundSlot(script: LxScriptRecord): ScriptSlot {
+        checkProbeOrphanBudget()
+        return createAndBootSlot(
+            scriptId = "probe:${randomUuid()}",
+            rawScript = script.rawScript,
+            metadata = script.metadata,
+            isValidation = false,
+            onWedged = ::markProbeSlotWedged,
+            background = true,
+        )
+    }
+
+    private suspend fun releaseBackground(slot: ScriptSlot) = withContext(NonCancellable) {
+        if (!slot.isWedged) slot.closeNormally(::incrementProbeOrphanCount)
+    }
+
     override suspend fun probeScript(
         script: LxScriptRecord,
         probeTracks: List<Pair<AudioTrack, AudioQuality>>,
         perPlatformTimeoutMs: Long,
     ): List<LxPlatformProbeResult> {
         if (probeTracks.isEmpty()) return emptyList()
-        checkProbeOrphanBudget()
-
-        val probeId = "probe:${randomUuid()}"
-        val maxProbeTimeout = maxOf(100L, resolveTimeoutMs)
-        val effectiveTimeout = perPlatformTimeoutMs.coerceIn(100L, maxProbeTimeout)
-        val slot = try {
-            createAndBootSlot(
-                scriptId = probeId,
-                rawScript = script.rawScript,
-                metadata = script.metadata,
-                isValidation = false,
-                onWedged = { wedgedSlot -> markProbeSlotWedged(wedgedSlot) },
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            val safe = MusicHttpGuard.redactSecrets(e.message).ifBlank { "测活初始化失败" }
-            return probeTracks.map { (track, _) ->
-                LxPlatformProbeResult(
-                    sourceCode = track.key.sourceCode,
-                    reachable = false,
-                    latencyMs = 0L,
-                    errorSummary = safe,
-                )
-            }
-        }
-
         val results = mutableListOf<LxPlatformProbeResult>()
+        withProbeSession(script, perPlatformTimeoutMs) { probe ->
+            for ((track, quality) in probeTracks) results += probe(track, quality)
+        }
+        return results
+    }
+
+    override suspend fun withProbeSession(
+        script: LxScriptRecord,
+        timeoutMs: Long,
+        consume: suspend (suspend (AudioTrack, AudioQuality) -> LxPlatformProbeResult) -> Unit,
+    ) = backgroundMutex.withLock {
+        checkProbeOrphanBudget()
+        val timeout = timeoutMs.coerceIn(100L, maxOf(100L, resolveTimeoutMs))
+        var slot: ScriptSlot? = null
         try {
-            var wedged = false
-            for ((track, quality) in probeTracks) {
-                if (wedged || slot.isWedged) {
-                    results += LxPlatformProbeResult(
-                        sourceCode = track.key.sourceCode,
-                        reachable = false,
-                        latencyMs = 0L,
-                        errorSummary = "测活超时",
-                    )
-                    continue
-                }
-                val startMs = currentTimeMillis()
-                try {
-                    resolveOnSlot(
-                        slot = slot,
-                        scriptId = probeId,
-                        track = track,
-                        quality = quality,
-                        timeoutMs = effectiveTimeout,
-                        onWedged = { wedgedSlot ->
-                            wedged = true
-                            markProbeSlotWedged(wedgedSlot)
-                        },
-                    )
-                    val elapsed = (currentTimeMillis() - startMs).coerceAtLeast(0L)
-                    results += LxPlatformProbeResult(
-                        sourceCode = track.key.sourceCode,
-                        reachable = true,
-                        latencyMs = elapsed,
-                    )
+            consume { track, quality ->
+                val start = currentTimeMillis()
+                val error = try {
+                    val worker = slot?.takeUnless { it.isWedged } ?: backgroundSlot(script).also { slot = it }
+                    resolveOnSlot(worker, worker.scriptId, track, quality, timeout, ::markProbeSlotWedged)
+                    ""
                 } catch (e: CancellationException) {
                     throw e
-                } catch (e: Throwable) {
-                    val elapsed = (currentTimeMillis() - startMs).coerceAtLeast(0L)
-                    val safe = MusicHttpGuard.redactSecrets(e.message).ifBlank { "解析失败" }
-                    results += LxPlatformProbeResult(
-                        sourceCode = track.key.sourceCode,
-                        reachable = false,
-                        latencyMs = elapsed,
-                        errorSummary = safe,
-                    )
+                } catch (e: MusicDomainException) {
+                    when (e.error) {
+                        is MusicError.ScriptTimeout -> "测活超时"
+                        is MusicError.ScriptCircuitOpen -> "测活沙箱不可用"
+                        else -> "解析失败"
+                    }
+                } catch (_: Exception) {
+                    "解析失败"
                 }
+                LxPlatformProbeResult(track.key.sourceCode, error.isEmpty(), (currentTimeMillis() - start).coerceAtLeast(0), error)
             }
-            return results
         } finally {
-            withContext(NonCancellable) {
-                if (!slot.isWedged) {
-                    closeEphemeralSlotSafely(slot, onWedgedDuringClose = { incrementProbeOrphanCount() })
-                }
-            }
+            slot?.let { releaseBackground(it) }
         }
     }
 
@@ -386,6 +386,7 @@ class QuickJsSandboxAdapter internal constructor(
             } else {
                 slot.cancelPendingRequestsFor(reqKey)
             }
+            currentCoroutineContext().ensureActive()
             throw MusicDomainException(MusicError.ScriptTimeout("音源解析超时"), e)
         } catch (e: CancellationException) {
             slot.cancelPendingRequestsFor(reqKey)
@@ -398,8 +399,8 @@ class QuickJsSandboxAdapter internal constructor(
                 e,
             )
         } finally {
-            slot.cancelPendingRequestsFor(reqKey)
             slot.removeResolveDeferred(reqKey)
+            slot.cancelPendingRequestsFor(reqKey)
             slot.setCurrentActiveReqKey("")
             slot.resolveQueueMutex.unlock()
         }
@@ -464,17 +465,20 @@ class QuickJsSandboxAdapter internal constructor(
         metadata: LxScriptMetadata,
         isValidation: Boolean,
         onWedged: suspend (ScriptSlot) -> Unit,
+        background: Boolean = false,
     ): ScriptSlot {
         val dispatcher = dispatcherFactory("kira-qjs-${scriptId.take(16)}")
+        var created: JsRuntimeSession? = null
         val runtime = try {
             withContext(dispatcher.dispatcher) {
                 runtimeFactory.create(
                     dispatcher = dispatcher.dispatcher,
                     memoryLimitBytes = MEMORY_LIMIT_BYTES,
                     maxStackBytes = MAX_STACK_BYTES,
-                )
+                ).also { created = it }
             }
         } catch (e: Throwable) {
+            withContext(NonCancellable + dispatcher.dispatcher) { runCatching { created?.close() } }
             dispatcher.close()
             throw e
         }
@@ -484,14 +488,15 @@ class QuickJsSandboxAdapter internal constructor(
             scriptHash = Sha256.hex(rawScript),
             dispatcher = dispatcher,
             runtime = runtime,
+            background = background,
         )
 
         val initDeferred = CompletableDeferred<List<LxPlatformCapability>>()
-        wireHostBridges(slot, rawScript, initDeferred)
-
-        val bootstrap = buildLxBootstrapJs(metadata)
+        val onCloseWedge = if (background) ::incrementProbeOrphanCount else ::incrementGlobalOrphanCount
         var evalCompleted = false
         try {
+            wireHostBridges(slot, rawScript, initDeferred)
+            val bootstrap = buildLxBootstrapJs(metadata)
             withTimeout(initTimeoutMs) {
                 slot.runEval(bootstrap, "lx_bootstrap.js")
                 slot.runEval(rawScript, "lx_script_${scriptId.take(16)}.js")
@@ -508,26 +513,27 @@ class QuickJsSandboxAdapter internal constructor(
                 onWedged(slot)
             } else {
                 withContext(NonCancellable) {
-                    slot.closeNormally(onWedgedDuringClose = { /* caller tracks via onWedged if needed */ })
+                    slot.closeNormally(onCloseWedge)
                 }
             }
+            currentCoroutineContext().ensureActive()
             throw MusicDomainException(
                 if (isValidation) MusicError.ScriptTimeout("脚本初始化校验超时") else MusicError.ScriptTimeout("音源初始化超时"),
                 e,
             )
         } catch (e: CancellationException) {
             withContext(NonCancellable) {
-                slot.closeNormally()
+                slot.closeNormally(onCloseWedge)
             }
             throw e
         } catch (e: MusicDomainException) {
             withContext(NonCancellable) {
-                slot.closeNormally()
+                slot.closeNormally(onCloseWedge)
             }
             throw e
         } catch (e: Throwable) {
             withContext(NonCancellable) {
-                slot.closeNormally()
+                slot.closeNormally(onCloseWedge)
             }
             throw MusicDomainException(
                 MusicError.ScriptInvalid(
@@ -665,7 +671,7 @@ class QuickJsSandboxAdapter internal constructor(
         if (!slot.canAddTimer()) {
             return false
         }
-        val job = slot.ioScope.launch {
+        val job = slot.ioScope.launch(start = CoroutineStart.LAZY) {
             try {
                 if (repeat) {
                     while (!slot.isClosed && !slot.isWedged && slot.isReqActive(ownerReqKey)) {
@@ -685,7 +691,8 @@ class QuickJsSandboxAdapter internal constructor(
                 slot.removeTimerJob(timerId)
             }
         }
-        return slot.registerTimerJob(timerId, ownerReqKey, job)
+        if (!slot.registerTimerJob(timerId, ownerReqKey, job)) return false
+        return job.start()
     }
 
     private suspend fun dispatchTimerCallback(
@@ -715,10 +722,10 @@ class QuickJsSandboxAdapter internal constructor(
         timeoutMs: Long,
     ) {
         val headers = parseHeadersMap(headersJson)
-        val job = slot.ioScope.launch {
+        val job = slot.ioScope.launch(start = CoroutineStart.LAZY) {
             val dispatchCode = try {
                 val resp = MusicHttpGuard.execute(
-                    client = httpClient,
+                    client = slot.client,
                     url = url,
                     method = method,
                     headers = headers,
@@ -752,6 +759,7 @@ class QuickJsSandboxAdapter internal constructor(
             }
         }
         slot.registerHttpJob(reqId, ownerReqKey, job)
+        job.start()
     }
 
     private fun parseHeadersMap(headersJson: String): Map<String, String> {
@@ -889,11 +897,7 @@ class QuickJsSandboxAdapter internal constructor(
             orphanedThreadCount += 1
             circuitOpenUntil[scriptId] = currentTimeMillis() + circuitBreakerCooldownMs
         }
-        stateMutex.withLock {
-            if (activeSlot === slot) {
-                activeSlot = null
-            }
-        }
+        // Boot can already own stateMutex. acquireActiveSlot rejects wedged slots.
     }
 
     private suspend fun markProbeSlotWedged(slot: ScriptSlot) {
@@ -919,10 +923,12 @@ class QuickJsSandboxAdapter internal constructor(
         val scriptHash: String,
         val dispatcher: SingleThreadJsDispatcher,
         val runtime: JsRuntimeSession,
+        val background: Boolean,
     ) {
         val resolveQueueMutex = Mutex()
         val evalMutex = Mutex()
         val ioScope = CoroutineScope(SupervisorJob())
+        val client = if (background && ownsHttpClient) MusicHttpGuard.createCookieFreeClient() else httpClient
         var supportedSources: List<LxPlatformCapability> = emptyList()
 
         private val lock = PlatformLock()
@@ -948,13 +954,23 @@ class QuickJsSandboxAdapter internal constructor(
             lock.withLock { currentActiveReqKey = reqKey }
         }
 
-        suspend fun runEval(code: String, filename: String): Any? = evalMutex.withLock {
+        // Native JS may ignore cancellation. Keep the mutex on the worker until native
+        // execution actually exits, while allowing the caller's watchdog to fire.
+        suspend fun runEval(code: String, filename: String): Any? {
+            val worker = CoroutineScope(SupervisorJob() + dispatcher.dispatcher)
+            val task = worker.async { evaluateLocked(code, filename) }
+            return try {
+                task.await()
+            } finally {
+                worker.cancel()
+            }
+        }
+
+        private suspend fun evaluateLocked(code: String, filename: String): Any? = evalMutex.withLock {
             if (isClosed || isWedged) return@withLock null
             lock.withLock { evalRunning = true }
             try {
-                withContext(dispatcher.dispatcher) {
-                    runtime.evaluate(code, filename)
-                }
+                runtime.evaluate(code, filename)
             } finally {
                 lock.withLock { evalRunning = false }
             }
@@ -975,12 +991,12 @@ class QuickJsSandboxAdapter internal constructor(
             val target = lock.withLock { resolveMap[reqKey] } ?: return
             if (target.isCompleted) return
             if (!ok) {
-                val safeMsg = MusicHttpGuard.redactSecrets(payload).ifBlank { "音源解析失败" }
+                val safeMsg = "音源解析失败"
                 target.complete(Result.failure(MusicDomainException(MusicError.Unexpected(safeMsg))))
                 return
             }
             try {
-                val (url, headers) = parseResolvedUrlPayload(payload)
+                val (url, headers, expiry) = parseResolvedUrlPayload(payload)
                 val validUrl = MusicHttpGuard.validateResolvedStreamUrl(url)
                 val resolvedQuality = AudioQuality.fromCode(qualityCode) ?: AudioQuality.Q320K
                 target.complete(
@@ -989,6 +1005,7 @@ class QuickJsSandboxAdapter internal constructor(
                             url = validUrl,
                             quality = resolvedQuality,
                             headers = headers,
+                            expiresAtEpochMs = expiry,
                         ),
                     ),
                 )
@@ -999,7 +1016,9 @@ class QuickJsSandboxAdapter internal constructor(
 
         fun registerHttpJob(reqId: String, ownerReqKey: String, job: Job) {
             lock.withLock {
-                if (closed || wedged) {
+                if (closed || wedged || (ownerReqKey.isNotEmpty() && ownerReqKey !in resolveMap) ||
+                    (background && httpJobs.size >= MAX_BACKGROUND_REQUESTS)
+                ) {
                     job.cancel()
                 } else {
                     httpJobs[reqId] = ownerReqKey to job
@@ -1022,7 +1041,9 @@ class QuickJsSandboxAdapter internal constructor(
 
         fun registerTimerJob(timerId: Int, ownerReqKey: String, job: Job): Boolean {
             val accepted = lock.withLock {
-                if (closed || wedged || timerJobs.size >= MAX_TIMERS_PER_SLOT) {
+                if (closed || wedged || timerJobs.size >= MAX_TIMERS_PER_SLOT ||
+                    (ownerReqKey.isNotEmpty() && ownerReqKey !in resolveMap)
+                ) {
                     false
                 } else {
                     timerJobs[timerId] = ownerReqKey to job
@@ -1073,6 +1094,7 @@ class QuickJsSandboxAdapter internal constructor(
             } ?: return
             snapshot.first.forEach { it.cancel() }
             ioScope.cancel()
+            if (client !== httpClient) client.close()
             snapshot.second.forEach { d ->
                 if (!d.isCompleted) d.cancel()
             }
@@ -1112,6 +1134,7 @@ class QuickJsSandboxAdapter internal constructor(
             } ?: return
             snapshot.first.forEach { it.cancel() }
             ioScope.cancel()
+            if (client !== httpClient) client.close()
             snapshot.second.forEach { d ->
                 if (!d.isCompleted) d.cancel()
             }
@@ -1141,13 +1164,14 @@ class QuickJsSandboxAdapter internal constructor(
             }
             snapshot.first.forEach { it.cancel() }
             ioScope.cancel()
+            if (client !== httpClient) client.close()
             snapshot.second.forEach { d ->
                 if (!d.isCompleted) d.cancel()
             }
             // Deliberately skip runtime.close() and dispatcher.close() to avoid spinning/blocking on wedged thread.
         }
 
-        private fun parseResolvedUrlPayload(payload: String): Pair<String, Map<String, String>> {
+        private fun parseResolvedUrlPayload(payload: String): Triple<String, Map<String, String>, Long?> {
             val trimmed = payload.trim()
             if (trimmed.startsWith("{")) {
                 val obj = runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrNull()
@@ -1157,10 +1181,13 @@ class QuickJsSandboxAdapter internal constructor(
                         val text = (v as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
                         k to text
                     }?.toMap().orEmpty()
-                    return url to headers
+                    // Accept only explicit millisecond timestamps, never infer from URL parameters.
+                    val expiry = (obj["expiresAtEpochMs"] as? JsonPrimitive)?.contentOrNull
+                        ?.toLongOrNull()?.takeIf { it in 1_000_000_000_000L..9_999_999_999_999L }
+                    return Triple(url, headers, expiry)
                 }
             }
-            return trimmed to emptyMap()
+            return Triple(trimmed, emptyMap(), null)
         }
     }
 
@@ -1774,6 +1801,7 @@ class QuickJsSandboxAdapter internal constructor(
         const val DEFAULT_CIRCUIT_COOLDOWN_MS: Long = 30_000L
         const val MAX_ORPHANED_THREADS: Int = 3
         const val MAX_PROBE_ORPHANED_THREADS: Int = 3
+        const val MAX_BACKGROUND_REQUESTS: Int = 3
         const val MAX_TIMERS_PER_SLOT: Int = 128
         const val MIN_INTERVAL_MS: Long = 16L
         const val CLOSE_MUTEX_TIMEOUT_MS: Long = 300L

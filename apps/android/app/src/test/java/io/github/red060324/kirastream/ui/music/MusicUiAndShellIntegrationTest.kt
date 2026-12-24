@@ -9,10 +9,15 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.util.UnstableApi
@@ -87,6 +92,41 @@ class MusicUiAndShellIntegrationTest {
      * - Expanded(PAUSED_PLAY_AND_CLOSE_X): side-by-side play + close X buttons
      * - Hidden: reports measuredHeight == 0.dp immediately
      */
+    @Test
+    fun progressSupportsAccessibilityZeroAndDiscardsGestureOnReplacement() {
+        val state = mutableStateOf(MusicPlaybackUiState(
+            instance = 1, positionMs = 20_000, bufferedPositionMs = 35_000, durationMs = 100_000,
+        ))
+        val seeks = mutableListOf<Pair<Long, Long>>()
+        composeRule.setContent {
+            val density = androidx.compose.ui.platform.LocalDensity.current.density
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(density, 1.8f),
+            ) {
+                androidx.compose.foundation.layout.Column {
+                    MusicProgress(state.value) { pos, instance ->
+                        seeks += pos to instance
+                        state.value = state.value.copy(positionMs = pos)
+                    }
+                }
+            }
+        }
+        val slider = composeRule.onNodeWithTag("music_seek")
+        composeRule.onNodeWithText("00:20").assertIsDisplayed()
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { it(.6f) }
+        composeRule.onNodeWithText("01:00").assertIsDisplayed()
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { it(0f) }
+        composeRule.onNodeWithText("00:00").assertIsDisplayed()
+        assertEquals(listOf(60_000L to 1L, 0L to 1L), seeks)
+        slider.performTouchInput { down(center); moveTo(centerRight) }
+        composeRule.runOnIdle { state.value = MusicPlaybackUiState(instance = 2) }
+        slider.assertIsNotEnabled().performTouchInput { up() }
+        composeRule.runOnIdle { state.value = state.value.copy(durationMs = 80_000) }
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { it(2f) }
+        composeRule.waitForIdle()
+        assertEquals(listOf(60_000L to 1L, 0L to 1L, 80_000L to 2L), seeks)
+    }
+
     @Test
     fun miniPlayerHostOverlay_threeStates_textFreeCollapsedHandle_andHeightReset() {
         val track = sampleTrack("wy", "1", "青春コンプレックス")
@@ -298,7 +338,10 @@ class MusicUiAndShellIntegrationTest {
                     )
                 }
             }
-            composeRule.waitForIdle()
+            // The storage scan runs on IO, outside Compose's idle clock.
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                composeRule.onAllNodesWithTag("storage_offline_entry_anime").fetchSemanticsNodes().isNotEmpty()
+            }
             composeRule.onNodeWithTag("storage_offline_entry_anime").performScrollTo().performClick()
             composeRule.onNodeWithTag("storage_offline_entry_music").performScrollTo().performClick()
             assertEquals(listOf(AnimeDomainId, MusicDomainId), clickedDomains)

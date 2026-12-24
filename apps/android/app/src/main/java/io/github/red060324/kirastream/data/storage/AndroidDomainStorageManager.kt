@@ -29,6 +29,7 @@ data class DomainStorageBinding(
     val catalogTtlCache: CatalogTtlCache? = null,
     val imageLoader: ImageLoader? = null,
     val offlineEngine: OfflineDownloadEngine? = null,
+    val beforeClearStream: (() -> Unit)? = null,
 )
 
 @OptIn(UnstableApi::class)
@@ -130,6 +131,7 @@ class AndroidDomainStorageManager(
         domainId: DomainId,
         binding: DomainStorageBinding?,
     ): ClearCacheResult {
+        binding?.beforeClearStream?.invoke()
         val cache = binding?.streamCache
         val evictor = binding?.streamEvictor
         if (cache != null && evictor != null) {

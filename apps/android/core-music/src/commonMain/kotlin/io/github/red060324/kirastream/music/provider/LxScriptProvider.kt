@@ -22,7 +22,17 @@ import io.github.red060324.kirastream.music.port.LxUrlNormalizer
 import io.github.red060324.kirastream.music.port.MusicPreferences
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.TimeSource
 
 /**
  * Phase 1 LX Music `.js` script provider.
@@ -50,14 +60,49 @@ class LxScriptProvider(
         preferredQuality: AudioQuality,
         overrideScriptId: String?,
     ): ResolvedAudioStream {
-        val script = if (!overrideScriptId.isNullOrBlank()) {
-            scriptStore.getScriptById(overrideScriptId)
-                ?: throw MusicDomainException(MusicError.NoActiveScript("指定的音源脚本不存在"))
-        } else {
-            scriptStore.getActiveScript()
-                ?: throw MusicDomainException(MusicError.NoActiveScript("尚未配置音源脚本"))
-        }
+        val script = requireScript(overrideScriptId)
+        return sandboxProvider().resolveMusicUrl(script, track, chooseQuality(script, track, preferredQuality))
+    }
 
+    suspend fun selectedScript(overrideScriptId: String?): LxScriptRecord? =
+        if (overrideScriptId.isNullOrBlank()) scriptStore.getActiveScript()
+        else scriptStore.getScriptById(overrideScriptId)
+
+    private suspend fun requireScript(id: String?) = selectedScript(id)
+        ?: throw MusicDomainException(
+            MusicError.NoActiveScript(if (id.isNullOrBlank()) "尚未配置音源脚本" else "指定的音源脚本不存在"),
+        )
+
+    private val background = Mutex()
+
+    suspend fun preResolveStream(
+        track: AudioTrack,
+        preferredQuality: AudioQuality,
+        overrideScriptId: String?,
+    ): ResolvedAudioStream? {
+        if (!background.tryLock()) return null
+        try {
+            val script = selectedScript(overrideScriptId) ?: return null
+            val quality = chooseQuality(script, track, preferredQuality)
+            val stream = sandboxProvider().preResolveMusicUrl(script, track, quality) ?: return null
+            currentCoroutineContext().ensureActive()
+            return stream.takeIf { selectedScript(overrideScriptId) == script }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return null
+        } finally {
+            background.unlock()
+        }
+    }
+
+    fun observeScripts() = scriptStore.observeScripts()
+
+    fun chooseQuality(
+        script: LxScriptRecord,
+        track: AudioTrack,
+        preferredQuality: AudioQuality,
+    ): AudioQuality {
         if (!script.supportsPlatform(track.key.sourceCode)) {
             throw MusicDomainException(
                 MusicError.UnsupportedPlatform(
@@ -75,11 +120,7 @@ class LxScriptProvider(
                 ?: throw MusicDomainException(MusicError.UnsupportedQuality(preferredQuality))
         }
 
-        return sandboxProvider().resolveMusicUrl(
-            script = script,
-            track = track,
-            quality = qualityToUse,
-        )
+        return qualityToUse
     }
 
     suspend fun resolveStreamExactQuality(
@@ -87,13 +128,7 @@ class LxScriptProvider(
         exactQuality: AudioQuality,
         overrideScriptId: String? = null,
     ): ResolvedAudioStream {
-        val script = if (!overrideScriptId.isNullOrBlank()) {
-            scriptStore.getScriptById(overrideScriptId)
-                ?: throw MusicDomainException(MusicError.NoActiveScript("指定的音源脚本不存在"))
-        } else {
-            scriptStore.getActiveScript()
-                ?: throw MusicDomainException(MusicError.NoActiveScript("尚未配置音源脚本"))
-        }
+        val script = requireScript(overrideScriptId)
         if (!script.supportsPlatform(track.key.sourceCode)) {
             throw MusicDomainException(MusicError.UnsupportedPlatform(track.key.sourceCode))
         }
@@ -366,72 +401,67 @@ class LxScriptProvider(
         return record
     }
 
-    /**
-     * Probes each platform claimed by [scriptId] using public catalog tracks and an isolated
-     * ephemeral sandbox slot (never evicting or interfering with the active playback slot).
-     */
+    private data class Sample(val track: AudioTrack, val fetched: TimeSource.Monotonic.ValueTimeMark)
+    private data class SampleAttempt(val track: AudioTrack?)
+    private val samples = mutableMapOf<MusicPlatform, Sample>()
+    private var sampleCatalog: MusicCatalogService? = null
+
+    /** Progress follows completion order. The batch result keeps declaration order. */
     suspend fun probeScript(
         scriptId: String,
         catalogService: MusicCatalogService,
         perPlatformTimeoutMs: Long = JsSandboxPort.DEFAULT_PROBE_TIMEOUT_MS,
         catalogSampleTimeoutMs: Long = DEFAULT_CATALOG_SAMPLE_TIMEOUT_MS,
-    ): List<LxPlatformProbeResult> {
-        val script = scriptStore.getScriptById(scriptId)
-            ?: throw MusicDomainException(MusicError.NoActiveScript("指定的音源脚本不存在"))
-        val declaredPlatforms = script.supportedSources
-            .mapNotNull { MusicPlatform.fromCode(it.sourceCode) }
-            .distinct()
-        if (declaredPlatforms.isEmpty()) return emptyList()
-
-        val sampledPairs = mutableListOf<Pair<AudioTrack, AudioQuality>>()
-        val sampleErrors = linkedMapOf<String, LxPlatformProbeResult>()
-
-        for (platform in declaredPlatforms) {
-            val sampleTrack = try {
-                withTimeout(catalogSampleTimeoutMs) {
-                    samplePublicTrack(catalogService, platform)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                null
+        onResult: (LxPlatformProbeResult) -> Unit = {},
+    ): List<LxPlatformProbeResult> = background.withLock {
+        val script = requireScript(scriptId)
+        val platforms = script.supportedSources.mapNotNull { MusicPlatform.fromCode(it.sourceCode) }.distinct()
+        if (platforms.isEmpty()) return@withLock emptyList()
+        if (sampleCatalog !== catalogService) {
+            samples.clear()
+            sampleCatalog = catalogService
+        }
+        val snapshot = samples.toMap()
+        val permits = Semaphore(3)
+        val serial = Mutex()
+        val results = mutableMapOf<MusicPlatform, LxPlatformProbeResult>()
+        sandboxProvider().withProbeSession(script, perPlatformTimeoutMs) { probe ->
+            coroutineScope {
+                platforms.map { platform ->
+                    async {
+                        val cached = snapshot[platform]?.takeIf { it.fetched.elapsedNow().inWholeSeconds < 60 }
+                        val attempt = cached?.let { SampleAttempt(it.track) } ?: permits.withPermit {
+                            withTimeoutOrNull(catalogSampleTimeoutMs) {
+                                SampleAttempt(samplePublicTrack(catalogService, platform))
+                            }
+                        }
+                        val track = attempt?.track?.takeIf { it.key.sourceCode == platform.code }
+                        serial.withLock {
+                            currentCoroutineContext().ensureActive()
+                            val result = if (track == null) {
+                                val error = if (attempt == null) "目录取样超时" else "目录取样失败"
+                                LxPlatformProbeResult(platform.code, false, 0L, error)
+                            } else {
+                                val qualities = script.qualitiesFor(platform.code)
+                                val quality = qualities.firstOrNull { it == AudioQuality.Q128K }
+                                    ?: qualities.firstOrNull() ?: AudioQuality.Q128K
+                                probe(track, quality)
+                            }
+                            if (scriptStore.getScriptById(scriptId) != script) throw CancellationException("音源已变更")
+                            currentCoroutineContext().ensureActive()
+                            if (!result.reachable || track == null) {
+                                samples.remove(platform)
+                            } else if (cached == null) {
+                                samples[platform] = Sample(track, TimeSource.Monotonic.markNow())
+                            }
+                            results[platform] = result
+                            onResult(result)
+                        }
+                    }
+                }.awaitAll()
             }
-            if (sampleTrack == null) {
-                sampleErrors[platform.code] = LxPlatformProbeResult(
-                    sourceCode = platform.code,
-                    reachable = false,
-                    latencyMs = 0L,
-                    errorSummary = "目录取样失败",
-                )
-            } else {
-                val qualities = script.qualitiesFor(platform.code)
-                val probeQuality = if (AudioQuality.Q128K in qualities || qualities.isEmpty()) {
-                    AudioQuality.Q128K
-                } else {
-                    qualities.first()
-                }
-                sampledPairs += sampleTrack to probeQuality
-            }
         }
-
-        val probeByCode = if (sampledPairs.isNotEmpty()) {
-            sandboxProvider()
-                .probeScript(script, sampledPairs, perPlatformTimeoutMs)
-                .associateBy { it.sourceCode.lowercase() }
-        } else {
-            emptyMap()
-        }
-
-        return declaredPlatforms.map { platform ->
-            sampleErrors[platform.code]
-                ?: probeByCode[platform.code]
-                ?: LxPlatformProbeResult(
-                    sourceCode = platform.code,
-                    reachable = false,
-                    latencyMs = 0L,
-                    errorSummary = "测活未返回结果",
-                )
-        }
+        platforms.map { results.getValue(it) }
     }
 
     private suspend fun samplePublicTrack(
@@ -465,7 +495,7 @@ class LxScriptProvider(
         }
         if (!discoverId.isNullOrBlank()) {
             return try {
-                catalogService.fetchExternalPlaylist(platform, discoverId).tracks.firstOrNull()
+                catalogService.fetchPlaylistSample(platform, discoverId, limit = 3).firstOrNull()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
