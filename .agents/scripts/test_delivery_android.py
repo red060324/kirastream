@@ -18,13 +18,43 @@ import test_delivery as fixture
 class AndroidNotes(unittest.TestCase):
     def test_paths_and_attribution(self):
         app = "apps/android/core-music/src/commonMain/Playback.kt"
-        for path in ("apps/android/app/build.gradle.kts", "apps/android/gradle/libs.versions.toml", app):
+        for path in (
+            "apps/android/app/build.gradle.kts",
+            "apps/android/gradle/libs.versions.toml",
+            "apps/android/settings.gradle.kts",
+            "apps/android/build.gradle.kts",
+            app,
+        ):
             self.assertEqual(notes.impact([path]), "client")
-        for path in ("services/api/main.go", ".agents/test.py", "docs/index.md", "apps/web/page.ts",
-                     "apps/android/core-common/src/commonTest/Test.kt"):
+        for path in (
+            "services/api/main.go",
+            ".agents/test.py",
+            "docs/index.md",
+            "apps/web/page.ts",
+            "apps/android/core-common/src/commonTest/Test.kt",
+            "apps/android/shared-ios/build.gradle.kts",
+            "apps/android/desktop-macos/native/macos/KiraNowPlayingBridge.swift",
+            "apps/android/desktop-macos/licenses/LGPL-2.1.txt",
+            "apps/android/desktop-shared/src/main/Main.kt",
+            "apps/android/desktop-windows/build.gradle.kts",
+            "apps/android/core-common/src/macosMain/Platform.kt",
+            "apps/android/core-common/src/appleMain/Platform.kt",
+            "apps/android/core-common/src/wasmJsMain/Platform.kt",
+            "apps/android/core-common/src/nativeMain/Platform.kt",
+        ):
             self.assertEqual(notes.impact([path]), "other")
             self.assertEqual(notes.impact([path, app]), "mixed")
-        for changed in ([], ["unclassified"], ["apps/android/foo"]):
+        self.assertEqual(
+            notes.impact(["apps/android/shared-ios/build.gradle.kts", "apps/android/app/src/main/App.kt"]),
+            "mixed",
+        )
+        for changed in (
+            [],
+            ["unclassified"],
+            ["apps/android/foo"],
+            ["apps/android/unknown-mod/Foo.kt"],
+            ["apps/android/core-common/src/unknownMain/Foo.kt"],
+        ):
             with self.assertRaises(ValueError):
                 notes.impact(changed)
         for items in ([], ["English"], ["服务端升级"], ["[Android] English"], ["[Android] "],
@@ -85,16 +115,40 @@ class AndroidRelease(unittest.TestCase):
         self.rows = ["[Android] 修复列表", "工程更新", f"[Android {self.base}] 修复播放", "[Android] 新增菜单"]
         self.expected = ["修复列表", "修复播放", "新增菜单"]
 
-    def simulate_publish(self, data):
+    def simulate_publish(self, data, previous="v1.5.11"):
         apk = Path("apps/android/app/build/outputs/apk/release/app-release.apk")
-        apk.parent.mkdir(parents=True)
+        apk.parent.mkdir(parents=True, exist_ok=True)
         apk.write_bytes(b"apk")
-        with patch.object(r, "guard"), patch.object(r, "latest", return_value="v1.5.11"), \
-                patch.object(r, "api", return_value=[]), patch.object(r, "check_apk"), \
+        expected_tag = r.android_tag(data["version"])
+        with patch.object(r, "guard"), patch.object(r, "latest", return_value=previous), \
+                patch.object(r, "api_pages", return_value=[]), patch.object(r, "check_apk"), \
                 patch.object(r, "run", return_value="") as run:
             r.publish(data, Path("."), "")
             self.assertEqual(run.call_args.args[:3], ("gh", "release", "edit"))
-            self.assertIn("--notes=- 修复列表\n- 修复播放\n- 新增菜单", run.call_args.args)
+            self.assertEqual(run.call_args.args[3], expected_tag)
+            self.assertIn("--notes=- " + "\n- ".join(data["changes"]), run.call_args.args)
+
+    def test_publish_paginated_draft_resume_and_conflict(self):
+        self.history()
+        apk = Path("apps/android/app/build/outputs/apk/release/app-release.apk")
+        apk.parent.mkdir(parents=True, exist_ok=True)
+        apk.write_bytes(b"apk")
+        sha = "d" * 40
+        data = dict(version="1.5.12", code=162, previous="v1.5.11", sha=sha, changes=["修复播放"])
+        page1 = [{"tag_name": f"ios-v0.1.{i}", "draft": False} for i in range(100)]
+        draft_ok = [{"tag_name": "android-v1.5.12", "draft": True, "target_commitish": sha}]
+        with patch.object(r, "guard"), patch.object(r, "latest", return_value="v1.5.11"), \
+                patch.object(r, "api_pages", return_value=page1 + draft_ok), patch.object(r, "check_apk"), \
+                patch.object(r, "run", return_value="") as run:
+            r.publish(dict(data), Path("."), "")
+            cmds = [c.args[:3] for c in run.call_args_list]
+            self.assertIn(("gh", "release", "upload"), cmds)
+        draft_conflict = [{"tag_name": "android-v1.5.12", "draft": True, "target_commitish": "e" * 40}]
+        with patch.object(r, "guard"), patch.object(r, "latest", return_value="v1.5.11"), \
+                patch.object(r, "api_pages", return_value=page1 + draft_conflict), patch.object(r, "check_apk"), \
+                patch.object(r, "run", return_value=""):
+            with self.assertRaisesRegex(ValueError, "conflicting release"):
+                r.publish(dict(data), Path("."), "")
 
     def test_automatic(self):
         self.history()
@@ -124,6 +178,24 @@ class AndroidRelease(unittest.TestCase):
                     r.plan()
                     recompute.assert_not_called()
                     self.assertEqual(json.loads(r.PLAN.read_text()), data)
+                # Second consecutive android-v* release (android-v1.5.12 -> android-v1.5.13)
+                for tmp_f in (r.PLAN, Path("KiraStream-android-v1.5.12.apk"), Path("KiraStream-android-v1.5.12.apk.sha256")):
+                    if tmp_f.exists():
+                        tmp_f.unlink()
+                import shutil
+                shutil.rmtree(Path("apps/android/app/build"), ignore_errors=True)
+                d.git("tag", "android-v1.5.12", sha)
+                self.base = sha
+                self.branch("second")
+                self.add(self.source, "second-release")
+                d.git("commit", "-qm", "fix(ui): second")
+                with patch.object(r, "latest", return_value="android-v1.5.12"), \
+                        patch.object(r, "metadata", return_value=data):
+                    self.sign(["二轮中文修复"], ["--policy", "patch", "--version", "1.5.13", "--code", "163"])
+                    sha2 = self.merge()
+                    rec2 = d.merged_intent(sha2, fixture.REPO, self.signers)
+                    self.assertEqual(rec2["previous"], "android-v1.5.12")
+                    self.assertEqual(d.preview(rec2, fixture.REPO, self.signers, sha2), ["二轮中文修复"])
 
     def test_manual(self):
         self.history()
@@ -178,21 +250,21 @@ class AndroidRelease(unittest.TestCase):
                 # real metadata and remote tag checks against another local repo.
                 d.git("clone", "--bare", ".", "../published")
                 d.git("remote", "set-url", "origin", "../published")
-                d.git("--git-dir=../published", "tag", "v1.5.12", sha)
-                self.assertEqual(d.git("tag", "--list", "v1.5.12"), "")
+                d.git("--git-dir=../published", "tag", "android-v1.5.12", sha)
+                self.assertEqual(d.git("tag", "--list", "android-v1.5.12"), "")
                 local = r.run
 
                 def read_asset(*args):
                     return json.dumps(data) if args[0] == "curl" else local(*args)
 
                 with patch.object(r, "run", side_effect=read_asset), \
-                        patch.object(r, "latest", return_value="v1.5.12"), \
+                        patch.object(r, "latest", return_value="android-v1.5.12"), \
                         patch.object(preview, "snapshot") as rebuild:
                     self.assertEqual(preview.resolve(), (data, True))
                     r.plan()
                     rebuild.assert_not_called()
                     self.assertEqual(json.loads(r.PLAN.read_text()), data)
-                    d.git("--git-dir=../published", "tag", "-f", "v1.5.12", self.base)
+                    d.git("--git-dir=../published", "tag", "-f", "android-v1.5.12", self.base)
                     with self.assertRaisesRegex(ValueError, "remote tag"):
                         preview.resolve()
 

@@ -48,6 +48,7 @@ class AppUpdater(
         .readTimeout(15, TimeUnit.SECONDS)
         .followRedirects(true)
         .build(),
+    private val currentVersion: String = BuildConfig.VERSION_NAME,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val _state = MutableStateFlow<OtaUpdateState>(OtaUpdateState.Idle)
@@ -73,12 +74,12 @@ class AppUpdater(
                     json.decodeFromString<AppVersionResponseDto>(body)
                 }
             }.onSuccess { dto ->
-                val current = BuildConfig.VERSION_NAME.removePrefix("v").trim()
-                val latest = dto.latestVersion.removePrefix("v").trim()
+                val current = normalizeVersion(currentVersion)
+                val latest = normalizeVersion(dto.latestVersion)
                 if (latest.isNotEmpty() && isNewerVersion(current, latest)) {
                     val rawUrl = dto.downloadUrl.ifBlank { dto.releaseUrl }
                     val apkUrl = deriveDirectApkUrl(latest, rawUrl)
-                    val releasePage = "https://github.com/red060324/kirastream/releases/tag/v$latest"
+                    val releasePage = deriveReleasePageUrl(latest, rawUrl)
                     _state.value = OtaUpdateState.UpdateAvailable(
                         currentVersion = current,
                         latestVersion = latest,
@@ -123,9 +124,16 @@ class AppUpdater(
     }
 
     companion object {
+        private val RELEASE_TAG_REGEX = Regex(
+            "^https://github\\.com/red060324/kirastream/releases/(?:download|tag)/([^/?#]+)"
+        )
+
+        fun normalizeVersion(raw: String): String =
+            raw.trim().removePrefix("android-v").removePrefix("v").trim()
+
         fun isNewerVersion(current: String, latest: String): Boolean {
-            val cParts = current.removePrefix("v").split(".", "-").mapNotNull { it.toIntOrNull() }
-            val lParts = latest.removePrefix("v").split(".", "-").mapNotNull { it.toIntOrNull() }
+            val cParts = normalizeVersion(current).split(".", "-").mapNotNull { it.toIntOrNull() }
+            val lParts = normalizeVersion(latest).split(".", "-").mapNotNull { it.toIntOrNull() }
             val maxLen = maxOf(cParts.size, lParts.size)
             for (i in 0 until maxLen) {
                 val c = cParts.getOrElse(i) { 0 }
@@ -141,8 +149,18 @@ class AppUpdater(
             if (trimmed.endsWith(".apk", ignoreCase = true)) {
                 return trimmed
             }
-            val cleanVer = latestVersion.removePrefix("v").trim()
-            return "https://github.com/red060324/kirastream/releases/download/v$cleanVer/KiraStream-v$cleanVer.apk"
+            val cleanVer = normalizeVersion(latestVersion)
+            return "https://github.com/red060324/kirastream/releases/download/android-v$cleanVer/KiraStream-android-v$cleanVer.apk"
+        }
+
+        fun deriveReleasePageUrl(latestVersion: String, releaseUrl: String): String {
+            val trimmed = releaseUrl.trim()
+            val matchedTag = RELEASE_TAG_REGEX.find(trimmed)?.groupValues?.getOrNull(1)
+            if (!matchedTag.isNullOrBlank()) {
+                return "https://github.com/red060324/kirastream/releases/tag/$matchedTag"
+            }
+            val cleanVer = normalizeVersion(latestVersion)
+            return "https://github.com/red060324/kirastream/releases/tag/android-v$cleanVer"
         }
 
         fun buildMirrorCandidates(rawUrl: String, useMirror: Boolean): List<String> {
