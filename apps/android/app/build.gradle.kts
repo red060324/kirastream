@@ -10,6 +10,25 @@ ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
 }
 
+val robolectricSdk34 = configurations.create("robolectricSdk34") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    isTransitive = false
+}
+
+val robolectricSdk35 = configurations.create("robolectricSdk35") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    isTransitive = false
+}
+
+val robolectricSdkDir = layout.buildDirectory.dir("robolectric-sdks")
+
+val syncRobolectricSdks = tasks.register<Sync>("syncRobolectricSdks") {
+    from(robolectricSdk34, robolectricSdk35)
+    into(robolectricSdkDir)
+}
+
 android {
     namespace = "io.github.red060324.kirastream"
     compileSdk = 35
@@ -81,6 +100,11 @@ android {
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
+            all {
+                it.dependsOn(syncRobolectricSdks)
+                it.systemProperty("robolectric.offline", "true")
+                it.systemProperty("robolectric.dependency.dir", robolectricSdkDir.get().asFile.absolutePath)
+            }
         }
     }
 }
@@ -129,6 +153,8 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.ktor.client.mock)
     testImplementation(libs.robolectric)
+    add(robolectricSdk34.name, "org.robolectric:android-all-instrumented:14-robolectric-10818077-i7")
+    add(robolectricSdk35.name, "org.robolectric:android-all-instrumented:15-robolectric-12650502-i7")
     testImplementation(platform(libs.androidx.compose.bom))
     testImplementation(libs.androidx.compose.ui.test.junit4)
 }
