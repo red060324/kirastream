@@ -1,0 +1,25 @@
+# Isolated Probe: AGP 8.7.3 + Android Compose BOM + Compose Multiplatform 1.7.3 Coexistence & ANDROID_HOME Guard
+Date: 2026-12-24
+Environment: macOS 26.6.2 arm64, OpenJDK 17.0.21.1, Gradle 9.9.4
+
+## 1. Coexistence Configuration (Mirroring apps/android/settings.gradle.kts)
+- `pluginManagement`: `google()` with `includeGroupByRegex("com\\.android.*")`, `com\\.google.*`, `androidx.*` + `mavenCentral()` + `gradlePluginPortal()`.
+- `dependencyResolutionManagement`: `RepositoriesMode.FAIL_ON_PROJECT_REPOS`, `google()`, `mavenCentral()`.
+- Root plugins (`apply false`): `com.android.application:8.7.3`, `kotlin.android:2.1.0`, `kotlin.jvm:2.1.0`, `kotlin.plugin.compose:2.1.0`, `org.jetbrains.compose:1.7.3`.
+- `:android-app`: applies `com.android.application` + `androidx.compose:compose-bom:2025.01.01` + `material3`.
+- `:desktop-mod`: applies `kotlin.jvm` + `org.jetbrains.compose` + `compose.desktop.currentOs` + `compose.material3`.
+- Conditional `settings.gradle.kts`: omits `:android-app` when `-Pkirastream.desktopOnly=true`.
+
+## 2. Experiment Results
+1. **Negative Control (ANDROID_HOME unset, building `:android-app`)**:
+   - Failed as expected: `SDK location not found`.
+2. **Positive Test 1 (Coexistence with ANDROID_HOME=$HOME/Library/Android/sdk)**:
+   - Command: `ANDROID_HOME="$HOME/Library/Android/sdk" gradle :android-app:compileDebugKotlin :desktop-mod:compileKotlin --no-daemon`
+   - Result: `BUILD SUCCESSFUL in 23s` (zero plugin or Compose BOM conflict between `androidx.compose:compose-bom:2025.01.01` and `org.jetbrains.compose:1.7.3`).
+3. **Positive Test 2 (Desktop-only without ANDROID_HOME)**:
+   - Command: `ANDROID_HOME=/nonexistent-sdk ANDROID_SDK_ROOT=/nonexistent-sdk gradle :desktop-mod:compileKotlin -Pkirastream.desktopOnly=true --no-daemon`
+   - Result: `BUILD SUCCESSFUL in 3s`.
+4. **Positive Test 3 (Real `apps/android` `:core-common:desktopTest` without ANDROID_HOME)**:
+   - Command: `cd apps/android && ANDROID_HOME=/nonexistent-sdk ANDROID_SDK_ROOT=/nonexistent-sdk gradle :core-common:desktopTest --no-daemon`
+   - Result: `BUILD SUCCESSFUL in 5s` (KMP `:core-*` desktop tasks do not require Android SDK when `:app` Android tasks are not invoked).
+- Scope Boundary: Tested locally under Gradle 9.9.4; CI runs Gradle 8.10.2 (no `gradlew` in `apps/android`), so `:app:assembleRelease` + `:desktop-shared:test` coexistence under Gradle 8.10.2 must be verified on CI/Gradle 8.10.2 during implementation.

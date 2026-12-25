@@ -1,0 +1,32 @@
+# Isolated Probe: Compose Multiplatform Desktop 1.7.3 + Kotlin 2.1.0 + BundledSQLite + DMG Packaging
+Date: 2026-12-24
+Environment: macOS 26.6.2 arm64, OpenJDK 17.0.21.1 (Homebrew), Gradle 9.9.4, isolated scratch project outside repository
+
+## 1. Dependencies & Plugins Tested
+- kotlin("jvm") 2.1.0
+- org.jetbrains.kotlin.plugin.compose 2.1.0
+- org.jetbrains.compose 1.7.3
+- compose.desktop.currentOs, compose.material3
+- io.coil-kt.coil3:coil-compose:3.0.4, io.coil-kt.coil3:coil-network-okhttp:3.0.4
+- com.materialkolor:material-kolor:2.0.1
+- androidx.sqlite:sqlite-bundled:2.5.0
+
+## 2. Negative Control (Default Homebrew JDK checkRuntime)
+Command: gradle test createDistributable packageDmg --no-daemon
+Result:
+- `:compileKotlin` SUCCEEDED (all Compose, Coil 3, MaterialKolor, SQLite-bundled artifacts resolved & compiled)
+- `:checkRuntime` FAILED with explicit Compose Gradle plugin guard:
+  "Homebrew's JDK distribution may cause issues with packaging (JetBrains/compose-multiplatform#3107). Use other vendor's JDK (e.g. Corretto/Temurin) or pass compose.desktop.packaging.checkJdkVendor=false."
+
+## 3. Positive Run (Explicit Override for Local Homebrew JDK)
+Command: gradle test createDistributable packageDmg -Pcompose.desktop.packaging.checkJdkVendor=false --no-daemon
+Result: BUILD SUCCESSFUL in 1m 9s
+- `ProbeTest.bundledSqliteWorksOnMacosArm64`: PASSED (0.203s), `BUNDLED_SQLITE_VERSION=3.46.0`
+- `:createDistributable`: produced `KiraProbe.app`
+- `:packageDmg`: produced `KiraProbe-1.0.0.dmg` (70 MB)
+
+## 4. App Bundle & Signing Inspection
+- `file KiraProbe.app/Contents/MacOS/KiraProbe`: `Mach-O 64-bit executable arm64`
+- `Info.plist`: `CFBundleIdentifier=io.github.red060324.kirastream.probe`, `NSHighResolutionCapable=true`, `NSSupportsAutomaticGraphicsSwitching=true`, `LSMinimumSystemVersion=10.13`
+- `codesign -dvv KiraProbe.app`: `Format=app bundle with Mach-O thin (arm64)`, `Signature=adhoc`, `flags=0x10002(adhoc,runtime)`, `Sealed Resources version=2 rules=13 files=146`
+- Note: For production CI macOS runners (`macos-14`/`macos-15`), use Temurin/Corretto/JBR 17 so `:checkRuntime` passes without disabling vendor verification.
