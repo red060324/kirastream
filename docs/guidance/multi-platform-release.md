@@ -82,8 +82,8 @@
 1. **iOS（立即可用档 A 未签名 `.ipa`）**：
    - 在 GitHub Actions 手动运行 `Release iOS IPA`（`mode=unsigned-ipa`, `version=0.1.0`, `build_number=1`, `publish_release=false`）即可下载未签名 `.ipa` + `.sha256` 侧载实测（`apps/ios/project.yml#L31-L32` 已参数化 `MARKETING_VERSION`/`CURRENT_PROJECT_VERSION`；两处 Swift 运行时字符串 `SharedMemoryImageCache.swift#L93` 与 `KiraIOSContainer.swift#L129` 暂保持 `"1.7.0"`，留待后续 iOS 业务迭代改为读取 `Bundle.main`）。
 2. **macOS（KMP/CMP `:desktop-macos`）**：
-   - 待 PR #69（`apps/android/desktop-macos`）合入 `main` 后，在 `apps/android/desktop-macos/build.gradle.kts#L206` 补充读取 `-PKIRASTREAM_VERSION_NAME`（当前 PR #69 硬编码 `packageVersion = "1.8.0"`），即可直接运行 `Release macOS DMG` 产出带动态版本号的 arm64 `.dmg`。
+   - 待 PR #69（`apps/android/desktop-macos`）合入 `main` 后（已支持在 `apps/android/desktop-macos/build.gradle.kts#L206` 读取 `-PKIRASTREAM_VERSION_NAME`），`Release macOS DMG` 通过 `-Pkirastream.desktopOnly=true` 跳过 `:app` 校验并产出带动态版本号的 arm64 `.dmg`（注意 Compose Desktop / `jpackage` 要求 `MAJOR >= 1`，已在 `preflight` 拦截 `0.x.y`）。
 3. **Windows（KMP/CMP `:desktop-windows`）**：
-   - 待 `apps/android/desktop-windows/build.gradle.kts` 合入 `main` 且支持 `-PKIRASTREAM_VERSION_NAME`（注意 Windows MSI 规范要求主版本号 `MAJOR <= 255`，与现有 SemVer 兼容，依托 JDK 17 `jpackage` + `windows-latest` WiX）后，即可直接运行 `Release Windows MSI` 产出 x64 `.msi`。
+   - 待 `apps/android/desktop-windows/build.gradle.kts` 合入 `main` 且支持 `-PKIRASTREAM_VERSION_NAME`（`Release Windows MSI` 同样传入 `-Pkirastream.desktopOnly=true` 跳过 `:app` 校验；`jpackage` / Windows MSI 规范要求 `1 <= MAJOR <= 255`，已在 `preflight` 拦截 `0.x.y`，依托 JDK 17 `jpackage` + `windows-latest` WiX）后，即可直接运行 `Release Windows MSI` 产出 x64 `.msi`。
 4. **Web（`apps/web`）**：
    - 初始化 `apps/web/package.json`（含 `scripts.build` 且输出至 `apps/web/dist`）合入 `main` 后，即可运行 `Release Web Static Package` 产出静态压缩包 `.tar.gz` + `.sha256`。

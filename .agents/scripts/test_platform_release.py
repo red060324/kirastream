@@ -42,6 +42,16 @@ class PlatformReleaseHelpersTest(unittest.TestCase):
         for bad_plat in ("android", "admin", "linux", ""):
             with self.subTest(bad_plat=bad_plat), self.assertRaises(ValueError):
                 pr.format_tag(bad_plat, "1.0.0")
+        # macOS / Windows jpackage requires MAJOR >= 1; iOS / Web allow 0.x.y
+        self.assertEqual(pr.validate_platform_version("ios", "0.1.0"), "0.1.0")
+        self.assertEqual(pr.validate_platform_version("web", "0.1.0"), "0.1.0")
+        self.assertEqual(pr.validate_platform_version("macos", "1.0.0"), "1.0.0")
+        self.assertEqual(pr.validate_platform_version("windows", "1.0.0"), "1.0.0")
+        for desktop_plat in ("macos", "windows"):
+            with self.subTest(desktop_plat=desktop_plat), self.assertRaisesRegex(ValueError, "MAJOR >= 1"):
+                pr.validate_platform_version(desktop_plat, "0.1.0")
+            with self.subTest(preflight_plat=desktop_plat), self.assertRaisesRegex(ValueError, "MAJOR >= 1"):
+                pr.preflight(desktop_plat, "0.1.0", pr.UNSIGNED_MODES[desktop_plat], False, "refs/heads/main", "a" * 40)
 
     def test_check_main_head_rejects_non_main_and_stale_main(self):
         sha = "a" * 40
@@ -280,10 +290,16 @@ class PlatformReleaseHelpersTest(unittest.TestCase):
                 if plat in ("ios", "macos", "windows"):
                     self.assertIn('java-version: "17"', text)
                     self.assertIn('gradle-version: "8.10.2"', text)
+                if plat == "macos":
+                    self.assertIn("-Pkirastream.desktopOnly=true", text)
+                    self.assertIn(":desktop-macos:packageDmg", text)
+                    self.assertNotIn("e.g. 0.1.0", text)
                 if plat == "windows":
                     self.assertIn("shell: bash", text)
                     self.assertIn("actions/setup-python@v5", text)
+                    self.assertIn("-Pkirastream.desktopOnly=true", text)
                     self.assertIn(":desktop-windows:packageMsi", text)
+                    self.assertNotIn("e.g. 0.1.0", text)
                 if plat == "web":
                     self.assertIn('node-version: "22"', text)
 

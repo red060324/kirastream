@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Semantic version without prefix (e.g. 0.1.0)"
+        description: "Semantic version without prefix, MAJOR >= 1 for macOS DMG (e.g. 1.0.0)"
         required: true
         type: string
       mode:
@@ -96,7 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           pushd apps/android >/dev/null
-          gradle :desktop-macos:packageDmg "-PKIRASTREAM_VERSION_NAME=$VERSION" --no-daemon
+          gradle -Pkirastream.desktopOnly=true :desktop-macos:packageDmg "-PKIRASTREAM_VERSION_NAME=$VERSION" --no-daemon
           popd >/dev/null
           DMG_FILES=()
           while IFS= read -r line; do

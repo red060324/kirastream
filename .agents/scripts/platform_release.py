@@ -45,6 +45,15 @@ def validate_semver(value):
     return value
 
 
+def validate_platform_version(platform, value):
+    validate_semver(value)
+    if platform in ("macos", "windows") and int(value.split(".", 1)[0]) < 1:
+        raise ValueError(
+            f"{platform} Compose Desktop / jpackage requires MAJOR >= 1 (got {value!r}; e.g. 1.0.0)"
+        )
+    return value
+
+
 def validate_build_number(value):
     text = str(value)
     if not re.fullmatch(r"[1-9][0-9]*", text):
@@ -285,7 +294,7 @@ def _write_github_output(values):
 def preflight(platform, version, mode, publish_release, ref, sha, repo=REPO, repo_root=".", build_number=None):
     if platform not in PLATFORMS:
         raise ValueError(f"unsupported platform: {platform}")
-    validate_semver(version)
+    validate_platform_version(platform, version)
     if platform == "ios":
         validate_build_number(build_number or "1")
     allowed_modes = (UNSIGNED_MODES[platform], PROTECTED_MODES[platform])
