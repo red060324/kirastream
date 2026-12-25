@@ -1,6 +1,6 @@
 # 推送后的交付
 
-**启用条件**　先运行 `make delivery-check`，核实仓库变量 DELIVERY_MODE 和最近一次真实演练。未配置时自动建单、Android 发布和自动部署默认关闭。observe 模式会发起 PR、检查和通知，禁止自动合并与生产写入。merge 模式才允许按下列规则交付。严禁在尚未迁移凭据、启用保护、完成隔离验收的仓库直接开启。
+**启用条件**　先运行 `make delivery-check`，核实仓库变量 DELIVERY_MODE 和最近一次真实演练。全端独立发布流水线与 `<platform>-vX.Y.Z` 前缀 Tag 规范见[全端独立发布与部署规范](multi-platform-release.md)。未配置时自动建单、Android 发布和自动部署默认关闭。observe 模式会发起 PR、检查和通知，禁止自动合并与生产写入。merge 模式才允许按下列规则交付。严禁在尚未迁移凭据、启用保护、完成隔离验收的仓库直接开启。
 
 ## 开发者如何判断推送结果
 
