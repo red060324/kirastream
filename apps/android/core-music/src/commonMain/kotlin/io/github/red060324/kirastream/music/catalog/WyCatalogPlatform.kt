@@ -34,8 +34,14 @@ class WyCatalogPlatform(
         "Origin" to "https://music.163.com",
     )
 
-    override suspend fun searchTracks(query: String, limit: Int): List<AudioTrack> {
-        val form = "s=${query.encodeURLParameter()}&type=1&offset=0&limit=${limit.coerceIn(1, 50)}"
+    override suspend fun searchTracks(query: String, limit: Int): List<AudioTrack> =
+        searchTracks(query, limit, 1)
+
+    override suspend fun searchTracks(query: String, limit: Int, page: Int): List<AudioTrack> {
+        val safeLimit = limit.coerceIn(1, 50)
+        val safePage = page.coerceAtLeast(1)
+        val offset = (safePage - 1) * safeLimit
+        val form = "s=${query.encodeURLParameter()}&type=1&offset=$offset&limit=$safeLimit"
         val root = CatalogJsonSupport.postJsonObject(
             client = httpClient,
             url = "https://music.163.com/api/cloudsearch/pc",
@@ -47,8 +53,14 @@ class WyCatalogPlatform(
         return songs.mapNotNull { it.asObj()?.let(::parseSong) }
     }
 
-    override suspend fun fetchDiscoverPlaylists(limit: Int): List<MusicDiscoverPlaylist> {
-        val url = "https://music.163.com/api/playlist/list?cat=%E5%85%A8%E9%83%A8&order=hot&limit=${limit.coerceIn(1, 30)}&offset=0"
+    override suspend fun fetchDiscoverPlaylists(limit: Int): List<MusicDiscoverPlaylist> =
+        fetchDiscoverPlaylists(limit, 1)
+
+    override suspend fun fetchDiscoverPlaylists(limit: Int, page: Int): List<MusicDiscoverPlaylist> {
+        val safeLimit = limit.coerceIn(1, 30)
+        val safePage = page.coerceAtLeast(1)
+        val offset = (safePage - 1) * safeLimit
+        val url = "https://music.163.com/api/playlist/list?cat=%E5%85%A8%E9%83%A8&order=hot&limit=$safeLimit&offset=$offset"
         val root = CatalogJsonSupport.getJsonObject(httpClient, url, wyHeaders)
         if ("code" in root && root.str("code") != "200") invalidDiscover()
         return root.discoverArray("playlists").map { el ->

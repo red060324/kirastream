@@ -37,19 +37,29 @@ class KgCatalogPlatform(
         HttpHeaders.UserAgent to MOBILE_UA,
     )
 
-    override suspend fun searchTracks(query: String, limit: Int): List<AudioTrack> {
-        val url = "https://songsearch.kugou.com/song_search_v2?keyword=${query.encodeURLParameter()}&page=1&pagesize=${limit.coerceIn(1, 50)}&userid=0&clientver=&platform=WebFilter&filter=2&iscorrection=1&privilege_filter=0"
+    override suspend fun searchTracks(query: String, limit: Int): List<AudioTrack> =
+        searchTracks(query, limit, 1)
+
+    override suspend fun searchTracks(query: String, limit: Int, page: Int): List<AudioTrack> {
+        val safeLimit = limit.coerceIn(1, 50)
+        val safePage = page.coerceAtLeast(1)
+        val url = "https://songsearch.kugou.com/song_search_v2?keyword=${query.encodeURLParameter()}&page=$safePage&pagesize=$safeLimit&userid=0&clientver=&platform=WebFilter&filter=2&iscorrection=1&privilege_filter=0"
         val root = CatalogJsonSupport.getJsonObject(httpClient, url, kgHeaders)
         val lists = root.obj("data")?.arr("lists").orEmpty()
         return lists.mapNotNull { it.asObj()?.let(::parseSearchSong) }
     }
 
-    override suspend fun fetchDiscoverPlaylists(limit: Int): List<MusicDiscoverPlaylist> {
-        val url = "https://m.kugou.com/plist/index?json=true"
+    override suspend fun fetchDiscoverPlaylists(limit: Int): List<MusicDiscoverPlaylist> =
+        fetchDiscoverPlaylists(limit, 1)
+
+    override suspend fun fetchDiscoverPlaylists(limit: Int, page: Int): List<MusicDiscoverPlaylist> {
+        val safeLimit = limit.coerceIn(1, 30)
+        val safePage = page.coerceAtLeast(1)
+        val url = "https://m.kugou.com/plist/index?json=true&page=$safePage"
         val root = CatalogJsonSupport.getJsonObject(httpClient, url, kgMobileHeaders)
         if ("status" in root && root.str("status") != "1") invalidDiscover()
         val list = root.obj("plist")?.obj("list").discoverArray("info")
-        return list.take(limit.coerceIn(1, 30)).map { el ->
+        return list.take(safeLimit).map { el ->
             val o = el.asObj() ?: invalidDiscover()
             val id = o.str("specialid").ifBlank { invalidDiscover() }
             MusicDiscoverPlaylist(

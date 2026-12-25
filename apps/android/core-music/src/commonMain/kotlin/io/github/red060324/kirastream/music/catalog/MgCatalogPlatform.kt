@@ -32,24 +32,35 @@ class MgCatalogPlatform(
         "Channel" to "0146921",
     )
 
-    override suspend fun searchTracks(query: String, limit: Int): List<AudioTrack> {
-        val url = "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${query.encodeURLParameter()}&pageNo=1&pageSize=${limit.coerceIn(1, 50)}&searchSwitch=%7B%22song%22%3A1%7D"
+    override suspend fun searchTracks(query: String, limit: Int): List<AudioTrack> =
+        searchTracks(query, limit, 1)
+
+    override suspend fun searchTracks(query: String, limit: Int, page: Int): List<AudioTrack> {
+        val safeLimit = limit.coerceIn(1, 50)
+        val safePage = page.coerceAtLeast(1)
+        val url = "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text=${query.encodeURLParameter()}&pageNo=$safePage&pageSize=$safeLimit&searchSwitch=%7B%22song%22%3A1%7D"
         val root = CatalogJsonSupport.getJsonObject(httpClient, url, mgHeaders)
         val songs = root.obj("songResultData")?.arr("result").orEmpty()
         return songs.mapNotNull { it.asObj()?.let(::parseSong) }
     }
 
-    override suspend fun fetchDiscoverPlaylists(limit: Int): List<MusicDiscoverPlaylist> {
-        val maxItems = limit.coerceIn(1, 30)
+    override suspend fun fetchDiscoverPlaylists(limit: Int): List<MusicDiscoverPlaylist> =
+        fetchDiscoverPlaylists(limit, 1)
+
+    override suspend fun fetchDiscoverPlaylists(limit: Int, page: Int): List<MusicDiscoverPlaylist> {
+        val safeLimit = limit.coerceIn(1, 30)
+        val safePage = page.coerceAtLeast(1)
         val url = "https://app.c.nf.migu.cn/pc/bmw/page-data/playlist-square-recommend/v1.0?templateVersion=2&pageNo=1"
         val root = CatalogJsonSupport.getJsonObject(httpClient, url, mgHeaders)
         if ("code" in root && root.str("code") !in setOf("000000", "0", "200")) invalidDiscover()
         val topContents = root.obj("data").discoverArray("contents")
         val seenIds = linkedSetOf<String>()
         val collected = mutableListOf<MusicDiscoverPlaylist>()
-        collectDiscoverItems(topContents, depth = 0, maxItems = maxItems, seenIds = seenIds, out = collected)
+        collectDiscoverItems(topContents, depth = 0, maxItems = MAX_DISCOVER_POOL, seenIds = seenIds, out = collected)
         if (topContents.isNotEmpty() && collected.isEmpty()) invalidDiscover()
-        return collected
+        val fromIndex = (safePage - 1) * safeLimit
+        if (fromIndex >= collected.size) return emptyList()
+        return collected.subList(fromIndex, minOf(fromIndex + safeLimit, collected.size)).toList()
     }
 
     private fun collectDiscoverItems(
@@ -209,6 +220,7 @@ class MgCatalogPlatform(
 
     companion object {
         private const val MAX_DISCOVER_DEPTH: Int = 8
+        private const val MAX_DISCOVER_POOL: Int = 300
         private const val PLAYLIST_PAGE_SIZE: Int = 50
         private const val MAX_PLAYLIST_TRACKS: Int = 100
 

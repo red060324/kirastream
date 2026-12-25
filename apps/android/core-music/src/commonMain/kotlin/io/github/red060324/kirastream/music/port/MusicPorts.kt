@@ -98,6 +98,8 @@ interface MusicCryptoPort {
 
 expect fun createPlatformMusicCrypto(): MusicCryptoPort
 
+internal expect val needsJniReanchorWorkaround: Boolean
+
 interface SingleThreadJsDispatcher {
     val dispatcher: CoroutineDispatcher
     fun close()

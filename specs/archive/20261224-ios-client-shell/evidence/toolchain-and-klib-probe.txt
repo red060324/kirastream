@@ -1,0 +1,57 @@
+# Local macOS Toolchain & KMP iOS Build Boundary Probe
+Date: 2026-12-24
+Branch: feat/ios-client-shell
+Base: 21b78dc3946e8d4e405777a009589570274d5f92
+
+## 1. Host Environment
+OS: macOS 26.6.2 (BuildVersion 25G83) arm64
+Java: OpenJDK 17.0.21.1 (Homebrew)
+Gradle: 9.9.4 (Note: CI .github/workflows/ci.yml uses Gradle 8.10.2; apps/android has no gradlew wrapper)
+Swift: Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101), Target arm64-apple-macosx26.0
+SwiftPM: Swift Package Manager - Swift 6.3.3
+xcode-select -p: /Library/Developer/CommandLineTools
+/Applications/Xcode*: none installed
+xcodebuild -version: xcode-select: error: tool 'xcodebuild' requires Xcode, but active developer directory '/Library/Developer/CommandLineTools' is a command line tools instance
+xcrun simctl list: xcrun: error: unable to find utility "simctl", not a developer tool or in PATH
+xcrun --show-sdk-path: /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
+xcrun --sdk iphonesimulator --show-sdk-path: xcrun: error: SDK "iphonesimulator" cannot be located
+xcrun --sdk iphoneos --show-sdk-path: xcrun: error: SDK "iphoneos" cannot be located
+xcodegen / pod: not installed
+
+## 2. MacOSX.sdk Available vs Missing APIs (for local `swift test`)
+Present in MacOSX.sdk: AVFoundation.framework (subset; NO AVAudioSession), AVKit.framework, Combine.framework, Foundation.framework, MediaPlayer.framework (NSImage artwork, NOT UIImage), Metal.framework, Network.framework, Security.framework, SwiftUI.framework, WebKit.framework; C headers: sqlite3.h, zlib.h, libxml2, CommonCrypto/*.h
+Absent in MacOSX.sdk: UIKit, AVAudioSession, KiraStreamKit.xcframework (only iosArm64/iosSimulatorArm64 slices; cannot be linked without Xcode)
+
+## 3. Kotlin/Native Prebuilt Platform Klibs (Konan 2.1.0, ios_arm64) & zlib Macro Check
+Directory: ~/.konan/kotlin-native-prebuilt-macos-aarch64-2.1.0/klib/platform/ios_arm64
+Verified present:
+- org.jetbrains.kotlin.native.platform.CommonCrypto
+- org.jetbrains.kotlin.native.platform.Security
+- org.jetbrains.kotlin.native.platform.zlib
+- org.jetbrains.kotlin.native.platform.Foundation, CoreFoundation, AVFoundation, AVFAudio, AVKit, CoreMedia, MediaPlayer, WebKit, Network, UIKit, darwin, posix
+Verified absent:
+- libxml2, sqlite3 (not bundled as Kotlin/Native platform klibs)
+zlib.h#L1806-L1838 verification:
+- deflateInit / inflateInit are C macros expanding to deflateInit_(strm, level, ZLIB_VERSION, (int)sizeof(z_stream)) and inflateInit_(strm, ZLIB_VERSION, (int)sizeof(z_stream)); Konan platform.zlib exports inflateInit_ / deflateInit_ / ZLIB_VERSION (NOT the C macros).
+Cross-module Obj-C top-level class name audit:
+- Zero public top-level type name collisions across :core-common, :core-anime, :core-music commonMain.
+
+## 4. Experiment A: KMP iOS Klib Compilation (No Xcode)
+Command:
+  cd apps/android && gradle :core-common:compileKotlinIosSimulatorArm64 :core-anime:compileKotlinIosSimulatorArm64 :core-music:compileKotlinIosSimulatorArm64 :core-common:compileKotlinIosArm64 :core-anime:compileKotlinIosArm64 :core-music:compileKotlinIosArm64 --no-daemon --console=plain
+Observed Result:
+  BUILD SUCCESSFUL in 47s (6 actionable tasks: 6 executed)
+
+## 5. Experiment B (Falsifiable Control): KMP iOS Binary Linking (No Xcode)
+Command:
+  cd apps/android && gradle :core-common:linkDebugTestIosSimulatorArm64 --no-daemon --console=plain
+Observed Result:
+  > Task :core-common:linkDebugTestIosSimulatorArm64 FAILED
+  Caused by: org.jetbrains.kotlin.konan.KonanExternalToolFailure: The /usr/bin/xcrun command returned non-zero exit code: 72.
+  at org.jetbrains.kotlin.konan.target.CurrentXcode.xcrun(Xcode.kt:137)
+
+## 6. Architecture Boundary & Test Baseline Audit
+Command: bash .agents/skills/kirastream-kmp-architecture/scripts/check_kmp_boundaries.sh
+Observed Result: ✅ KMP architecture boundary check passed.
+Existing Android/KMP test baseline: 53 *Test.kt files, 201 @Test methods.
+Existing CI (.github/workflows/ci.yml): ubuntu-latest only (Gradle 8.10.2); zero macos runners configured.
