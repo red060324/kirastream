@@ -178,15 +178,20 @@ class MusicCryptoAndOfflineIosTest {
                 const { EVENT_NAMES, on, send, request, utils } = globalThis.lx;
                 on(EVENT_NAMES.request, ({ source, info }) => {
                     const hash = utils.crypto.md5(source + ":" + info.musicInfo.songmid);
-                    const zipped = utils.zlib.deflateSync(utils.buffer.from(hash, "utf8"));
-                    const unzipped = utils.buffer.bufToString(utils.zlib.inflateSync(zipped), "utf8");
-                    if (unzipped !== hash) return Promise.reject(new Error("zlib mismatch"));
-                    return new Promise((resolve, reject) => {
-                        request("https://api.example.com/ios?h=" + hash, {}, (err, resp, body) => {
-                            if (err) reject(err);
-                            else resolve(body.url);
+                    return utils.zlib.deflate(utils.buffer.from(hash, "utf8"))
+                        .then((zipped) => utils.zlib.inflate(zipped))
+                        .then((unzippedBuf) => {
+                            const unzipped = utils.buffer.bufToString(unzippedBuf, "utf8");
+                            if (unzipped !== hash) {
+                                throw new Error("zlib mismatch: " + unzipped + " != " + hash);
+                            }
+                            return new Promise((resolve, reject) => {
+                                request("https://api.example.com/ios?h=" + hash, {}, (err, resp, body) => {
+                                    if (err) reject(err);
+                                    else resolve(body.url);
+                                });
+                            });
                         });
-                    });
                 });
                 send(EVENT_NAMES.inited, {
                     sources: {
