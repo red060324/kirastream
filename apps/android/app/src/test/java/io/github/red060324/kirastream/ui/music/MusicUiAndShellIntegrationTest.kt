@@ -13,6 +13,8 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
@@ -197,16 +199,19 @@ class MusicUiAndShellIntegrationTest {
     }
 
     /**
-     * V-8.a: MusicLyricsView renders bilingual lines & tapping line seeks to exact timeMs;
-     * AddToPlaylistSheet filters out IMPORTED_READONLY and exposes inline create-and-add.
+     * V-8.a (updated by 20261225-music-player-lyrics-ux):
+     * MusicLyricsView renders bilingual lines; idle tap on lyric line returns to cover (zero accidental seek),
+     * while user drag enters NetEase-style scrub mode where tapping a line seeks to exact timeMs.
      */
     @Test
     fun lyricsViewTapSeek_andAddToPlaylistSheetExcludesReadOnly() {
         var seekedMs = -1L
+        var backToCoverCount = 0
         val doc = LyricsDocument(
             lines = listOf(
                 LyricsLine(12_000L, "Hello world", "你好世界"),
                 LyricsLine(25_000L, "Second line", "第二行"),
+                LyricsLine(40_000L, "Third line", "第三行"),
             ),
         )
         composeRule.setContent {
@@ -216,11 +221,20 @@ class MusicUiAndShellIntegrationTest {
                     isLoading = false,
                     positionMs = 15_000L,
                     onSeekTo = { seekedMs = it },
-                    onToggleBackToCover = {},
+                    onToggleBackToCover = { backToCoverCount += 1 },
                 )
             }
         }
         composeRule.onNodeWithText("你好世界").assertIsDisplayed()
+        // Idle tap on lyric line returns to cover without seeking
+        composeRule.onNodeWithTag("lyrics_line_1").performClick()
+        assertEquals(1, backToCoverCount)
+        assertEquals(-1L, seekedMs)
+
+        // Real drag enters NetEase-style scrub mode; tapping line seeks to exact timeMs
+        composeRule.onNodeWithTag("lyrics_list").performTouchInput { swipeUp() }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("lyrics_scrub_bar").assertIsDisplayed()
         composeRule.onNodeWithTag("lyrics_line_1").performClick()
         assertEquals(25_000L, seekedMs)
     }
