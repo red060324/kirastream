@@ -171,7 +171,7 @@ final class KiraStreamIOSBridgeTests: XCTestCase {
         let container = makeIsolatedContainer()
 
         // While exclusive foreground focus is active, remote play command MUST fail
-        container.facade.mediaFocusCoordinator.requestExclusiveForeground(owner: "test_video")
+        container.facade.mediaFocusCoordinator.requestExclusiveForeground(ownerId: "test_video")
         XCTAssertEqual(container.audioBackend.handleRemotePlayCommand(), .commandFailed)
 
         // Interruption ended with .shouldResume during exclusive focus must NOT resume
@@ -180,7 +180,7 @@ final class KiraStreamIOSBridgeTests: XCTestCase {
         XCTAssertFalse(container.playbackState.isPlaying)
 
         // Releasing exclusive focus keeps music paused (no surprise auto-resume)
-        container.facade.mediaFocusCoordinator.release(owner: "test_video")
+        container.facade.mediaFocusCoordinator.release(ownerId: "test_video")
         XCTAssertFalse(container.playbackState.isPlaying)
 
         // Route change (.oldDeviceUnavailable = headphones unplugged) pauses cleanly
