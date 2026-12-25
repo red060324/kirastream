@@ -34,11 +34,13 @@ class GitFixture(unittest.TestCase):
         self.base = d.git("rev-parse","HEAD")
         d.git("update-ref","refs/remotes/origin/main",self.base)
         d.git("switch","-c","feat/sample")
-        Path("file").write_text("example")
-        d.git("add","file")
+        self.source = "apps/android/app/src/main/file"
+        Path(self.source).parent.mkdir(parents=True)
+        Path(self.source).write_text("example")
+        d.git("add",self.source)
         d.git("commit","-qm","fix(ui): 修复列表")
         self.args = ["delivery","--repo",REPO,"--base",self.base,"--task","sample",
-                     "--approval","a"*64,"--key",str(Path("../testkey").resolve()),"--evidence","local tests","--merge"]
+                     "--approval","a"*64,"--key",str(Path("../testkey").resolve()),"--evidence","local tests","--merge","--note","修复列表"]
         with patch("sys.argv",self.args):
             d.authorize()
         self.sha = d.git("rev-parse","HEAD")
@@ -93,14 +95,14 @@ class GitFixture(unittest.TestCase):
     def test_merged_signed_tree(self):
         sha = self.merge()
         self.assertEqual(d.merged_intent(sha,REPO,self.signers), self.signed())
-        Path("file").write_text("other")
+        Path(self.source).write_text("other")
         d.git("commit","--amend","-a","--no-edit")
         with self.assertRaises(ValueError):
             d.merged_intent("HEAD",REPO,self.signers)
 
     def test_backend_required(self):
         Path("services/api").mkdir(parents=True)
-        d.git("mv","file","services/api/file")
+        d.git("mv",self.source,"services/api/file")
         d.git("commit","-qm","rename")
         with patch("sys.argv",self.args), self.assertRaises(ValueError):
             d.authorize()
@@ -170,19 +172,21 @@ class GitFixture(unittest.TestCase):
     def test_previous_and_version(self):
         sha = self.merge()
         d.git("tag","v1.5.13",self.base)
+        Path(self.source).write_text("menu")
+        d.git("commit","-qam","menu")
         data = dict(policy="patch",previous="v1.5.13",code=164,version="1.5.14",
                     notes=["新增菜单"],base=sha,aggregate=d.digest(["修复列表","新增菜单"]))
         with patch.object(c.release,"latest",return_value="v1.5.13"),patch.object(
                 c.release,"metadata",return_value=dict(version="1.5.13",code=163)):
-            self.assertEqual(d.preview(data,REPO,self.signers),["修复列表","新增菜单"])
+            self.assertEqual(d.preview(data,REPO,self.signers,"HEAD"),["修复列表","新增菜单"])
             for mode, version in (("minor","1.6.0"),("major","2.0.0")):
                 variant = dict(data,policy=mode,version=version,notes=["修复列表","新增菜单"])
-                self.assertEqual(d.preview(variant,REPO,self.signers),["修复列表","新增菜单"])
+                self.assertEqual(d.preview(variant,REPO,self.signers,"HEAD"),["修复列表","新增菜单"])
             with self.assertRaisesRegex(ValueError,"invalid OTA text"):
-                d.preview(dict(data,notes=["字"*1200]),REPO,self.signers)
+                d.preview(dict(data,notes=["字"*1200]),REPO,self.signers,"HEAD")
             for k,v in [("code",165),("version","1.6.0"),("aggregate","wrong"),("previous","v1.5.12")]:
                 with self.assertRaises(ValueError):
-                    d.preview(dict(data,**{k:v}),REPO,self.signers)
+                    d.preview(dict(data,**{k:v}),REPO,self.signers,"HEAD")
 
 
 class ApiTests(unittest.TestCase):

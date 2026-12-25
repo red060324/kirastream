@@ -1,6 +1,8 @@
 package io.github.red060324.kirastream.music.catalog
 
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.arr
+import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.discoverArray
+import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.invalidDiscover
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.asObj
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.formatPlayCount
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.longVal
@@ -45,10 +47,11 @@ class KgCatalogPlatform(
     override suspend fun fetchDiscoverPlaylists(limit: Int): List<MusicDiscoverPlaylist> {
         val url = "https://m.kugou.com/plist/index?json=true"
         val root = CatalogJsonSupport.getJsonObject(httpClient, url, kgMobileHeaders)
-        val list = root.obj("plist")?.obj("list")?.arr("info").orEmpty()
-        return list.take(limit.coerceIn(1, 30)).mapNotNull { el ->
-            val o = el.asObj() ?: return@mapNotNull null
-            val id = o.str("specialid").ifBlank { return@mapNotNull null }
+        if ("status" in root && root.str("status") != "1") invalidDiscover()
+        val list = root.obj("plist")?.obj("list").discoverArray("info")
+        return list.take(limit.coerceIn(1, 30)).map { el ->
+            val o = el.asObj() ?: invalidDiscover()
+            val id = o.str("specialid").ifBlank { invalidDiscover() }
             MusicDiscoverPlaylist(
                 id = id,
                 sourceCode = platform.code,

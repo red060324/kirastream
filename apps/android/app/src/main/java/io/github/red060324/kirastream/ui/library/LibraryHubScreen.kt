@@ -21,6 +21,7 @@ import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.QueuePlayNext
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -356,14 +357,26 @@ private fun MusicOfflineListContent(
                                 IconButton(
                                     onClick = {
                                         val track = payload?.track ?: return@IconButton
-                                        musicPlaybackController?.playTrack(
-                                            track = track,
-                                            queue = playableTracks.ifEmpty { listOf(track) },
+                                        val list = playableTracks.ifEmpty { listOf(track) }
+                                        val clickedIdx = list.indexOfFirst { it.key == track.key }.coerceAtLeast(0)
+                                        musicPlaybackController?.playFromContext(
+                                            contextId = "offline:music",
+                                            tracks = list,
+                                            clickedIndex = clickedIdx,
                                         )
                                     },
                                     modifier = Modifier.testTag("offline_music_play_${download.id}"),
                                 ) {
                                     Icon(Icons.Rounded.PlayArrow, contentDescription = "离线播放")
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val track = payload?.track ?: return@IconButton
+                                        musicPlaybackController?.playNext(track)
+                                    },
+                                    modifier = Modifier.testTag("offline_music_play_next_${download.id}"),
+                                ) {
+                                    Icon(Icons.Rounded.QueuePlayNext, contentDescription = "下一首播放")
                                 }
                             }
                             download.state == DownloadState.COMPLETED && !intact -> {

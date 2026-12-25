@@ -246,7 +246,7 @@ class Controller:
         if not settled and not replacement_allowed(self.base,sha):
             return stop("前一单未完成，核对主干交付状态")
         try:
-            d.preview(data,self.repo,self.signers)
+            d.preview(data,self.repo,self.signers,sha)
         except ValueError:
             return stop("版本或说明已过期，请核对基线并重签")
         if os.getenv("DELIVERY_MODE") != "merge":
@@ -260,7 +260,7 @@ class Controller:
                 or pr_ready(self.api,fresh)):
             return stop("合入条件已变化，等待重新校验")
         try:
-            d.preview(data,self.repo,self.signers)
+            d.preview(data,self.repo,self.signers,sha)
         except ValueError:
             return stop("版本或说明已过期，请核对基线并重签")
         self.gate(sha,True,"授权与检查通过")

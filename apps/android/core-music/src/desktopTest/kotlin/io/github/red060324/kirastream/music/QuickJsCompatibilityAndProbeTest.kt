@@ -893,6 +893,16 @@ class QuickJsCompatibilityAndProbeTest {
 
             assertEquals("https://cdn.example.com/a/1", nativeSandbox.resolveMusicUrl(recA, tWy, AudioQuality.Q128K).url)
 
+            val withExpiry = recB.copy(rawScript = scriptB.replace(
+                """Promise.resolve("https://cdn.example.com/b/wy.mp3")""",
+                """Promise.resolve({url:"https://cdn.example.com/b/wy.mp3", expiresAtEpochMs:1893456000000})""",
+            ))
+            val resolved = nativeSandbox.preResolveMusicUrl(withExpiry, tWy, AudioQuality.Q128K)
+            assertEquals(1893456000000L, resolved?.expiresAtEpochMs)
+            val seconds = withExpiry.copy(rawScript = withExpiry.rawScript.replace("1893456000000", "1893456000"))
+            val unknown = nativeSandbox.preResolveMusicUrl(seconds, tWy, AudioQuality.Q128K)
+            assertEquals(null, requireNotNull(unknown).expiresAtEpochMs)
+
             val probeRes = nativeSandbox.probeScript(recB, listOf(tWy to AudioQuality.Q128K, tTx to AudioQuality.Q128K))
             assertEquals(2, probeRes.size)
             assertTrue(probeRes[0].reachable)
@@ -913,7 +923,7 @@ class QuickJsCompatibilityAndProbeTest {
         val activeClosed = AtomicInteger(0)
         val probeClosed = AtomicInteger(0)
         val releaseGates = mutableListOf<CompletableDeferred<Unit>>()
-        val probeCancelEntered = CompletableDeferred<Unit>()
+        var probeCancelEntered = CompletableDeferred<Unit>()
         val probeCancelGate = CompletableDeferred<Unit>()
 
         val fakeFactory = object : JsRuntimeFactory {
@@ -951,6 +961,7 @@ class QuickJsCompatibilityAndProbeTest {
                                         // Yield without wedging eval so cancel can cleanly close slot via NonCancellable
                                         return Unit
                                     }
+                                    code.contains("no_result_track") -> return Unit
                                     code.contains("callback_loop_track") -> {
                                         val g = CompletableDeferred<Unit>().also { releaseGates += it }
                                         g.await()
@@ -1009,7 +1020,18 @@ class QuickJsCompatibilityAndProbeTest {
         assertEquals(0, activeClosed.get())
         assertEquals(1, probeClosed.get())
 
+        // A blocked speculative request never queues foreground playback or another speculative worker.
+        val background = async { adapter.preResolveMusicUrl(recCancel, tOk, AudioQuality.Q128K) }
+        probeCancelEntered.await()
+        assertEquals(null, adapter.preResolveMusicUrl(recGoodProbe, tOk, AudioQuality.Q128K))
+        assertEquals("https://cdn.example.com/active-ok.mp3", adapter.resolveMusicUrl(recA, tOk, AudioQuality.Q128K).url)
+        assertFalse(background.isCompleted)
+        background.cancel()
+        assertFailsWith<CancellationException> { background.await() }
+        assertEquals(2, probeClosed.get())
+
         // Cancelling probe mid-flight rethrows CancellationException and closes isolated slot via NonCancellable
+        probeCancelEntered = CompletableDeferred()
         val cancelJob = async {
             adapter.probeScript(recCancel, listOf(tOk to AudioQuality.Q128K), perPlatformTimeoutMs = 5_000L)
         }
@@ -1017,7 +1039,16 @@ class QuickJsCompatibilityAndProbeTest {
         cancelJob.cancel()
         assertFailsWith<CancellationException> { cancelJob.await() }
         assertEquals(0, activeClosed.get())
-        assertEquals(2, probeClosed.get())
+        assertEquals(3, probeClosed.get())
+
+        val silent = tOk.copy(key = tOk.key.copy(trackId = "no_result_track"))
+        val timeoutBatch = adapter.probeScript(
+            recGoodProbe,
+            listOf(silent to AudioQuality.Q128K, tOk to AudioQuality.Q128K),
+            perPlatformTimeoutMs = 100,
+        )
+        assertEquals("测活超时", timeoutBatch.first().errorSummary)
+        assertTrue(timeoutBatch.last().reachable)
 
         // Exhaust independent probe orphan budget (1 init-stage loop + 1 callback-stage loop = 2)
         val initLoopRes = adapter.probeScript(recInitLoop, listOf(tOk to AudioQuality.Q128K))

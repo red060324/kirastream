@@ -15,7 +15,11 @@
 -keep class io.github.red060324.kirastream.music.domain.PlaylistKind { *; }
 -keep class io.github.red060324.kirastream.music.domain.PlayMode { *; }
 -keep class io.github.red060324.kirastream.music.domain.LxScriptImportKind { *; }
+-keep class io.github.red060324.kirastream.music.domain.TrackSourceBinding { *; }
+-keep class io.github.red060324.kirastream.music.domain.TrackSourceBinding$$serializer { *; }
 
-# Keep quickjs-kt JNI entrypoints & callbacks
+# Keep quickjs-kt JNI entrypoints, callbacks & Kotlin types inspected across JNI
 -keep class com.dokar.quickjs.** { *; }
+-keep class kotlin.Unit { *; }
+-keep class kotlin.UByteArray { *; }
 -dontwarn com.dokar.quickjs.**

@@ -21,9 +21,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.NetworkCheck
@@ -81,6 +84,7 @@ import io.github.red060324.kirastream.music.provider.LxScriptProvider
 import io.github.red060324.kirastream.music.provider.MusicHttpGuard
 import io.github.red060324.kirastream.music.provider.MusicSourceCatalogParser
 import io.github.red060324.kirastream.music.provider.MusicSourceInstallStatus
+import io.github.red060324.kirastream.music.provider.OneClickRecommendedSourceUseCase
 import io.github.red060324.kirastream.music.provider.RecommendedMusicSources
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -95,16 +99,29 @@ fun MusicSourceConfigScreen(
     catalogService: MusicCatalogService,
     preferences: MusicPreferences,
     onBack: () -> Unit,
+    oneClickUseCase: OneClickRecommendedSourceUseCase? = null,
+    onConfigChanged: () -> Unit = {},
 ) {
     val scripts by scriptStore.observeScripts().collectAsStateWithLifecycle(initialValue = emptyList())
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val miniPlayerPadding = LocalMiniPlayerBottomPadding.current
     val snackbarHostState = remember { SnackbarHostState() }
+    val resolvedOneClickUseCase = remember(oneClickUseCase, scriptStore, scriptProvider, preferences) {
+        oneClickUseCase ?: OneClickRecommendedSourceUseCase(
+            scriptStore = scriptStore,
+            scriptProvider = scriptProvider,
+            preferences = preferences,
+            onConfigChanged = onConfigChanged,
+        )
+    }
 
     var preferredQuality by remember { mutableStateOf(preferences.getPreferredQuality()) }
+    var autoFallbackEnabled by remember { mutableStateOf(preferences.isAutoFallbackEnabled()) }
+    var scriptOrder by remember { mutableStateOf(preferences.getScriptPriorityOrder()) }
     var scriptMetaMap by remember { mutableStateOf(preferences.getAllScriptMeta()) }
     var isImporting by remember { mutableStateOf(false) }
+    var isOneClickEnabling by remember { mutableStateOf(false) }
     var snackbarIsError by remember { mutableStateOf(false) }
     var showPasteDialog by remember { mutableStateOf(false) }
     var showUrlDialog by remember { mutableStateOf(false) }
@@ -113,8 +130,8 @@ fun MusicSourceConfigScreen(
     var pendingDeleteScript by remember { mutableStateOf<LxScriptRecord?>(null) }
 
     var updatingScriptIds by remember { mutableStateOf(emptySet<String>()) }
-    var probingScriptIds by remember { mutableStateOf(emptySet<String>()) }
-    var probeResults by remember { mutableStateOf<Map<String, List<LxPlatformProbeResult>>>(emptyMap()) }
+    var probingScript by remember(scripts) { mutableStateOf<LxScriptRecord?>(null) }
+    var probeResults by remember(scripts) { mutableStateOf<Map<String, List<LxPlatformProbeResult>>>(emptyMap()) }
 
     // Recommended source repository state (manual check only; never auto-fetches on open)
     var repoAddress by remember {
@@ -130,6 +147,34 @@ fun MusicSourceConfigScreen(
 
     LaunchedEffect(scripts) {
         scriptMetaMap = preferences.getAllScriptMeta()
+        scriptOrder = preferences.getScriptPriorityOrder()
+    }
+
+    val orderedScripts = remember(scripts, scriptOrder) {
+        if (scriptOrder.isEmpty()) return@remember scripts
+        val byId = scripts.associateBy { it.id }
+        val result = mutableListOf<LxScriptRecord>()
+        val seen = hashSetOf<String>()
+        for (id in scriptOrder) {
+            val rec = byId[id]
+            if (rec != null && seen.add(rec.id)) result += rec
+        }
+        for (rec in scripts) {
+            if (seen.add(rec.id)) result += rec
+        }
+        result
+    }
+
+    fun moveScript(scriptId: String, delta: Int) {
+        val ids = orderedScripts.map { it.id }.toMutableList()
+        val idx = ids.indexOf(scriptId)
+        val target = idx + delta
+        if (idx < 0 || target !in ids.indices) return
+        val item = ids.removeAt(idx)
+        ids.add(target, item)
+        preferences.setScriptPriorityOrder(ids)
+        scriptOrder = ids
+        onConfigChanged()
     }
 
     fun showNotice(message: String, isError: Boolean = false) {
@@ -141,6 +186,26 @@ fun MusicSourceConfigScreen(
                 message = safeMessage,
                 duration = SnackbarDuration.Short,
             )
+        }
+    }
+
+    LaunchedEffect(scripts, probingScript) {
+        val script = probingScript ?: return@LaunchedEffect
+        val unsupported = MusicPlatform.entries.filterNot { script.supportsPlatform(it.code) }
+            .map { LxPlatformProbeResult(it.code, false, errorSummary = "未支持") }
+        probeResults = probeResults + (script.id to unsupported)
+        try {
+            scriptProvider.probeScript(script.id, catalogService) { item ->
+                if (probingScript == script) {
+                    probeResults = probeResults + (script.id to (probeResults[script.id].orEmpty() + item))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            showNotice("测活失败", isError = true)
+        } finally {
+            if (probingScript == script) probingScript = null
         }
     }
 
@@ -251,7 +316,10 @@ fun MusicSourceConfigScreen(
             )
         },
         snackbarHost = {
-            SnackbarHost(hostState = snackbarHostState) { data ->
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.padding(bottom = miniPlayerPadding),
+            ) { data ->
                 Snackbar(
                     snackbarData = data,
                     containerColor = if (snackbarIsError) {
@@ -350,29 +418,109 @@ fun MusicSourceConfigScreen(
             }
 
             item(key = "installed_header") {
-                Text("已安装音源 (${scripts.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "已安装音源 (${scripts.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "自动顺延",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Switch(
+                        checked = autoFallbackEnabled,
+                        onCheckedChange = { enabled ->
+                            autoFallbackEnabled = enabled
+                            preferences.setAutoFallbackEnabled(enabled)
+                            onConfigChanged()
+                        },
+                        modifier = Modifier.testTag("music_auto_fallback_switch"),
+                    )
+                }
             }
 
-            if (scripts.isEmpty()) {
+            if (orderedScripts.isEmpty()) {
                 item(key = "installed_empty") {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         tonalElevation = 1.dp,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(
-                            text = "尚未导入音源脚本",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        Column(
                             modifier = Modifier.padding(16.dp),
-                        )
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "尚未导入音源脚本",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Button(
+                                enabled = !isOneClickEnabling && !isImporting,
+                                onClick = {
+                                    scope.launch {
+                                        isOneClickEnabling = true
+                                        try {
+                                            val outcome = resolvedOneClickUseCase.execute(
+                                                explicitRepoUrl = repoAddress,
+                                                explicitUseMirror = repoMirror,
+                                            )
+                                            scriptMetaMap = preferences.getAllScriptMeta()
+                                            scriptOrder = preferences.getScriptPriorityOrder()
+                                            if (outcome.hasFailures) {
+                                                showNotice(
+                                                    "已安装 ${outcome.installedCount} 个音源，${outcome.failures.size} 个失败",
+                                                    isError = true,
+                                                )
+                                            } else {
+                                                showNotice("已一键启用 ${outcome.installedCount} 个推荐音源")
+                                            }
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (err: Throwable) {
+                                            showNotice(
+                                                MusicHttpGuard.redactSecrets(err.message).ifBlank { "一键启用失败，可开启镜像或手动导入" },
+                                                isError = true,
+                                            )
+                                        } finally {
+                                            isOneClickEnabling = false
+                                        }
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("music_sources_one_click_enable_btn"),
+                            ) {
+                                if (isOneClickEnabling) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(16.dp),
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("正在安装推荐音源…")
+                                } else {
+                                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("一键启用推荐音源")
+                                }
+                            }
+                        }
                     }
                 }
             } else {
-                items(scripts, key = { it.id }) { script ->
+                items(orderedScripts.size, key = { orderedScripts[it].id }) { orderIdx ->
+                    val script = orderedScripts[orderIdx]
                     val meta = scriptMetaMap[script.id]
                     val isUpdating = script.id in updatingScriptIds
-                    val isProbing = script.id in probingScriptIds
+                    val isProbing = script == probingScript
                     val cardBusy = isUpdating || isProbing
                     val canOnlineUpdate = meta?.importKind == LxScriptImportKind.HTTPS_URL && !meta.sourceUrl.isNullOrBlank()
                     val cardProbeResults = probeResults[script.id]
@@ -383,7 +531,10 @@ fun MusicSourceConfigScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable(enabled = !isUpdating) {
-                                scope.launch { scriptProvider.activateScript(script.id) }
+                                scope.launch {
+                                    scriptProvider.activateScript(script.id)
+                                    onConfigChanged()
+                                }
                             }
                             .testTag("music_script_card_${script.id}"),
                     ) {
@@ -419,8 +570,36 @@ fun MusicSourceConfigScreen(
                                         )
                                     }
                                 }
+                                if (orderedScripts.size > 1) {
+                                    IconButton(
+                                        enabled = !cardBusy && orderIdx > 0,
+                                        onClick = { moveScript(script.id, -1) },
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .testTag("music_script_move_up_${script.id}"),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.ArrowUpward,
+                                            contentDescription = "上移优先级",
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    IconButton(
+                                        enabled = !cardBusy && orderIdx < orderedScripts.lastIndex,
+                                        onClick = { moveScript(script.id, 1) },
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .testTag("music_script_move_down_${script.id}"),
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.ArrowDownward,
+                                            contentDescription = "下移优先级",
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                }
                                 if (script.isActive) {
-                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
                                     Icon(
                                         imageVector = Icons.Rounded.CheckCircle,
                                         contentDescription = "已启用",
@@ -510,19 +689,7 @@ fun MusicSourceConfigScreen(
                                             showNotice("该脚本未声明可检测平台", isError = true)
                                             return@TextButton
                                         }
-                                        scope.launch {
-                                            probingScriptIds = probingScriptIds + script.id
-                                            try {
-                                                val res = scriptProvider.probeScript(script.id, catalogService)
-                                                probeResults = probeResults + (script.id to res)
-                                            } catch (e: CancellationException) {
-                                                throw e
-                                            } catch (err: Throwable) {
-                                                showNotice(err.message ?: "测活失败", isError = true)
-                                            } finally {
-                                                probingScriptIds = probingScriptIds - script.id
-                                            }
-                                        }
+                                        probingScript = script
                                     },
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                     modifier = Modifier.testTag("music_script_probe_${script.id}"),
@@ -610,27 +777,27 @@ fun MusicSourceConfigScreen(
                                 ) {
                                     cardProbeResults.forEach { res ->
                                         val pName = MusicPlatform.fromCode(res.sourceCode)?.displayName ?: res.sourceCode
-                                        val label = if (res.reachable) {
-                                            "$pName ✓ ${res.latencyMs}ms"
-                                        } else {
-                                            val reason = res.errorSummary.ifBlank { "失败" }.take(12)
-                                            "$pName ✗ $reason"
+                                        val unsupported = res.errorSummary == "未支持"
+                                        val status = when {
+                                            res.reachable -> "解析可用 ${res.latencyMs}ms"
+                                            res.errorSummary == "目录取样失败" -> "无样本"
+                                            else -> res.errorSummary.ifBlank { "失败" }.take(12)
                                         }
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
-                                            color = if (res.reachable) {
-                                                MaterialTheme.colorScheme.primaryContainer
-                                            } else {
-                                                MaterialTheme.colorScheme.errorContainer
+                                            color = when {
+                                                res.reachable -> MaterialTheme.colorScheme.primaryContainer
+                                                unsupported -> MaterialTheme.colorScheme.surfaceVariant
+                                                else -> MaterialTheme.colorScheme.errorContainer
                                             },
                                         ) {
                                             Text(
-                                                text = label,
+                                                text = "$pName $status",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = if (res.reachable) {
-                                                    MaterialTheme.colorScheme.onPrimaryContainer
-                                                } else {
-                                                    MaterialTheme.colorScheme.onErrorContainer
+                                                color = when {
+                                                    res.reachable -> MaterialTheme.colorScheme.onPrimaryContainer
+                                                    unsupported -> MaterialTheme.colorScheme.onSurfaceVariant
+                                                    else -> MaterialTheme.colorScheme.onErrorContainer
                                                 },
                                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                             )
@@ -674,9 +841,49 @@ fun MusicSourceConfigScreen(
                                 preferences.setSourceRepoUrl(RecommendedMusicSources.DEFAULT_REPO_URL)
                                 invalidateRepo()
                             },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                             modifier = Modifier.testTag("music_repo_default_btn"),
                         ) {
                             Text("使用默认仓库")
+                        }
+                        if (orderedScripts.isNotEmpty()) {
+                            TextButton(
+                                enabled = !isOneClickEnabling && !isImporting,
+                                onClick = {
+                                    scope.launch {
+                                        isOneClickEnabling = true
+                                        try {
+                                            val outcome = resolvedOneClickUseCase.execute(
+                                                explicitRepoUrl = repoAddress,
+                                                explicitUseMirror = repoMirror,
+                                            )
+                                            scriptMetaMap = preferences.getAllScriptMeta()
+                                            scriptOrder = preferences.getScriptPriorityOrder()
+                                            if (outcome.hasFailures) {
+                                                showNotice(
+                                                    "已安装 ${outcome.installedCount} 个音源，${outcome.failures.size} 个失败",
+                                                    isError = true,
+                                                )
+                                            } else {
+                                                showNotice("已一键启用 ${outcome.installedCount} 个推荐音源")
+                                            }
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (err: Throwable) {
+                                            showNotice(
+                                                MusicHttpGuard.redactSecrets(err.message).ifBlank { "一键启用失败，可开启镜像或手动导入" },
+                                                isError = true,
+                                            )
+                                        } finally {
+                                            isOneClickEnabling = false
+                                        }
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                modifier = Modifier.testTag("music_sources_one_click_enable_btn"),
+                            ) {
+                                Text(if (isOneClickEnabling) "启用中…" else "一键启用推荐")
+                            }
                         }
                         Spacer(modifier = Modifier.weight(1f))
                         Button(

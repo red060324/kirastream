@@ -1,0 +1,21 @@
+# 2026-12-24 网易云 VIP 曲目假 200 非音频响应与换源对照实测（脱敏）
+
+基线：74b10c5（39a4d88 合并 PR #64），测试环境：本机 Node 26 独立 LX v2 宿主 + curl UA 对照 + Android 16 AVD（medium_phone，Release APK）。
+测试曲目来源：网易云公开歌单 18480969427（其中 Realize / Jenny / Forever feat. 为 fee=1 VIP 曲目，Forever Yours fee=0 与 Greater Purpose fee=8 为非 VIP 曲目）。
+
+1. 脱离 App 直测四款社区脚本（wy 320k，脱敏仅保留域与类型）：
+- jiexiang.js v2.4.8：
+  - 3 首 VIP 曲（22790187 / 411236745 / 496553）：脚本返回 https://music.163.com/song/media/outer/url?id=...。
+  - 经实测按 User-Agent 分化出两种“假 200 非音频”形态：
+    (a) Android OkHttp 默认 UA（curl -H 'User-Agent: okhttp/4.12.0' https://music.163.com/song/media/outer/url?id=22790187）：无重定向，直接返回 HTTP/2 200 + Content-Type: application/json;charset=UTF-8 + Content-Length: 83（绕过 MusicStreamRequest 降级重定向拦截，直接进入 ExoPlayer 报 UnrecognizedInputFormatException）。
+    (b) 浏览器 UA / http 入口（Node fetch Mozilla/5.0 或 http://.../outer/url）：302 跳转至 http://music.163.com/404 -> 返回 HTTP 200 + Content-Type: text/html;charset=utf8（107,191 字节 HTML 文档）。
+  - 2 首非 VIP 曲（750328 / 2124787715）：302 跳转至 m10/m701.music.126.net/*.mp3 -> HTTP 206 + audio/mpeg + ID3 帧头。
+- kh.js v1.7.17：3 首 VIP 曲同上退回 outer/url 踩中假 200 非音频响应；2 首非 VIP 曲 320k 正常。
+- xinghai.js v3.2.23：5/5（含全部 3 首 VIP 曲）返回 m701/m801.music.126.net/*.mp3，HTTP 206 + audio/mpeg + ID3 帧头，解析耗时 208–581 ms。
+- hyw.js v1.3.2：5/5（含全部 3 首 VIP 曲）返回 m701/m801.music.126.net/*.mp3，HTTP 206 + audio/mpeg + ID3 帧头，解析耗时 958–2939 ms。
+
+2. Android 16 AVD Release 包对照实测：
+- 使用 jiexiang.js 播放 3 首 VIP 曲：OkHttp 收到直返 HTTP 200 非音频正文（83B JSON），绕过 200/206 校验进入 ExoPlayer 报 UnrecognizedInputFormatException，UI 笼统提示「音频请求失败，请重试」。
+- 切换为 xinghai.js 播放同一歌单的 3 首 VIP 曲：0 报错，首播至 PLAYING 耗时分别为 Realize 1206 ms、Jenny 1070 ms、Forever feat. 887 ms，起点均为 0 ms。
+
+限制：外部社区解析源可用性随上游服务动态变化，本记录仅证明“上游对 VIP 曲返回 HTTP 200 非音频（JSON/HTML）穿透播放与下载 200/206 校验”与“同平台不同已安装脚本解析结果不同”两项事实，不承诺外部社区源长期可用率。

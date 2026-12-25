@@ -1,0 +1,38 @@
+M2.5 Verification Gate Summary (2026-12-24, branch feat/m2-5-music-source-and-queue, base 74b10c53030ce8bfbee878c49fc12e0a923517e4)
+
+1. KMP Module Boundary Check:
+   - bash .agents/skills/kirastream-kmp-architecture/scripts/check_kmp_boundaries.sh -> PASS (zero violations)
+   - :core-common:compileKotlinIosArm64 / compileKotlinIosSimulatorArm64 -> PASS
+   - :core-anime:compileKotlinIosArm64 / compileKotlinIosSimulatorArm64 -> PASS
+   - :core-music:compileKotlinIosArm64 / compileKotlinIosSimulatorArm64 -> PASS
+
+2. Android & KMP Automated Tests (Total: 350 tests, 0 failures, 0 skipped):
+   - :core-common:desktopTest -> 6 passed, 0 failed
+   - :core-common:testDebugUnitTest -> 6 passed, 0 failed
+   - :core-anime:desktopTest -> 78 passed, 0 failed
+   - :core-anime:testDebugUnitTest -> 78 passed, 0 failed
+   - :core-music:desktopTest -> 35 passed, 0 failed (includes M25PipelineAndGuardTest)
+   - :core-music:testDebugUnitTest -> 26 passed, 0 failed (includes M25PipelineAndGuardTest)
+   - :app:testDebugUnitTest -> 121 passed, 0 failed (includes M25PlaybackStreamAndQueueTest + M25MusicUiAndDebounceTest)
+
+3. Release R8 DEX & Native Library Verification:
+   - dexdump class descriptors present in app-release.apk:
+     * Lio/github/red060324/kirastream/music/domain/TrackSourceBinding$$serializer;
+     * Lio/github/red060324/kirastream/data/music/MusicQueueSnapshot$$serializer;
+     * Lio/github/red060324/kirastream/music/domain/LxPlatformProbeResult$$serializer;
+     * Lio/github/red060324/kirastream/music/domain/LxScriptOriginMeta$$serializer;
+     * Lio/github/red060324/kirastream/music/domain/MusicSourceCatalogItem$$serializer;
+     * Lio/github/red060324/kirastream/music/domain/LxScriptImportKind;
+     * Lcom/dokar/quickjs/QuickJs;
+   - 4-ABI libquickjs.so present in app-release.apk:
+     * lib/arm64-v8a/libquickjs.so (852488 bytes)
+     * lib/armeabi-v7a/libquickjs.so (592380 bytes)
+     * lib/x86/libquickjs.so (793820 bytes)
+     * lib/x86_64/libquickjs.so (834744 bytes)
+   - APK SHA-256:
+     * app-debug.apk:   9b89e9352db3d50736fc4019c6aefaa039df4c31f53285d97e5f3bfbee5cba77
+     * app-release.apk: 676369068af658d2777a50d188689963cad77abfcdee1e2bcbeac63e4d2bd097
+
+4. Repo Gates:
+   - make test-quick -> PASS (Go api unit tests + shared-types/admin/desktop typecheck)
+   - make pre-merge -> PASS (compliance_scan.sh 0 violations + go vet + go test -race + npm typecheck + vitest admin 2/2 + desktop 4/4)

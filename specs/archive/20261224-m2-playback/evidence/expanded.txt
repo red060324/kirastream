@@ -1,0 +1,5 @@
+39a4d88 macOS / python3 -B -m unittest discover -s .agents/scripts -p test_delivery*.py
+Ran 49 tests in 8.767s
+OK
+调用真实 merged_notes。模拟 git merge-base 返回 old，rev-list 返回 backend；merged_intent 返回 skip 与纯服务说明，当前为中文客户端说明。未模拟签名真实性，也未触发发布。
+['backend pool fix', '修复切歌进度']

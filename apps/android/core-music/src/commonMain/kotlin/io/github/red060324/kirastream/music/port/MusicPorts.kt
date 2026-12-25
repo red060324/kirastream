@@ -15,6 +15,7 @@ import io.github.red060324.kirastream.music.domain.PlayMode
 import io.github.red060324.kirastream.music.domain.Playlist
 import io.github.red060324.kirastream.music.domain.ResolvedAudioStream
 import io.github.red060324.kirastream.music.domain.SourceProviderId
+import io.github.red060324.kirastream.music.domain.TrackSourceBinding
 import io.github.red060324.kirastream.music.provider.MusicHttpGuard
 import io.ktor.http.Url
 import kotlinx.coroutines.CoroutineDispatcher
@@ -51,6 +52,24 @@ interface JsSandboxPort {
         track: AudioTrack,
         quality: AudioQuality,
     ): ResolvedAudioStream
+
+    /** Implementations without an independent worker skip speculative work. */
+    suspend fun preResolveMusicUrl(
+        script: LxScriptRecord,
+        track: AudioTrack,
+        quality: AudioQuality,
+    ): ResolvedAudioStream? = null
+
+    suspend fun withProbeSession(
+        script: LxScriptRecord,
+        timeoutMs: Long,
+        consume: suspend (suspend (AudioTrack, AudioQuality) -> LxPlatformProbeResult) -> Unit,
+    ) {
+        consume { track, quality ->
+            probeScript(script, listOf(track to quality), timeoutMs).singleOrNull()
+                ?: LxPlatformProbeResult(track.key.sourceCode, false, 0L, "测活未返回结果")
+        }
+    }
 
     suspend fun evictScript(scriptId: String)
 
@@ -210,7 +229,7 @@ object LxUrlNormalizer {
 
 /**
  * Music domain preferences backed by the shared [KeyValueStore].
- * Strictly restricted to the six `music_*` keys; never touches any legacy anime/app key.
+ * Strictly restricted to the nine `music_*` keys; never touches any legacy anime/app key.
  * All structured metadata mutations are serialized via [PlatformLock].
  */
 class MusicPreferences(
@@ -295,6 +314,101 @@ class MusicPreferences(
         store.putBoolean(KEY_SOURCE_REPO_MIRROR, enabled)
     }
 
+    fun isAutoFallbackEnabled(): Boolean =
+        store.getBoolean(KEY_AUTO_FALLBACK_ENABLED, true)
+
+    fun setAutoFallbackEnabled(enabled: Boolean) {
+        store.putBoolean(KEY_AUTO_FALLBACK_ENABLED, enabled)
+    }
+
+    fun getScriptPriorityOrder(): List<String> = metaLock.withLock {
+        readScriptOrderUnlocked()
+    }
+
+    fun setScriptPriorityOrder(order: List<String>) = metaLock.withLock {
+        val cleaned = order.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        writeScriptOrderUnlocked(cleaned)
+    }
+
+    fun removeFromScriptPriorityOrder(scriptId: String) = metaLock.withLock {
+        val current = readScriptOrderUnlocked()
+        if (scriptId !in current) return@withLock
+        writeScriptOrderUnlocked(current.filterNot { it == scriptId })
+    }
+
+    fun getAllTrackSourceBindings(): Map<String, TrackSourceBinding> = metaLock.withLock {
+        readTrackBindingsUnlocked()
+    }
+
+    fun getTrackSourceBinding(trackKeySerialized: String): TrackSourceBinding? = metaLock.withLock {
+        readTrackBindingsUnlocked()[trackKeySerialized]
+    }
+
+    fun putTrackSourceBinding(trackKeySerialized: String, binding: TrackSourceBinding) = metaLock.withLock {
+        if (trackKeySerialized.isBlank() || binding.scriptId.isBlank()) return@withLock
+        val updated = readTrackBindingsUnlocked().toMutableMap()
+        updated[trackKeySerialized] = binding
+        if (updated.size > MAX_TRACK_SOURCE_OVERRIDES) {
+            val trimmed = updated.entries
+                .sortedWith(compareByDescending<Map.Entry<String, TrackSourceBinding>> { it.value.updatedAtEpochMs }.thenBy { it.key })
+                .take(MAX_TRACK_SOURCE_OVERRIDES)
+                .associate { it.key to it.value }
+            writeTrackBindingsUnlocked(trimmed)
+        } else {
+            writeTrackBindingsUnlocked(updated)
+        }
+    }
+
+    fun removeTrackSourceBinding(trackKeySerialized: String) = metaLock.withLock {
+        val current = readTrackBindingsUnlocked()
+        if (trackKeySerialized !in current) return@withLock
+        val updated = current.toMutableMap()
+        updated.remove(trackKeySerialized)
+        writeTrackBindingsUnlocked(updated)
+    }
+
+    fun removeTrackSourceBindingsForScript(scriptId: String) = metaLock.withLock {
+        val current = readTrackBindingsUnlocked()
+        if (current.values.none { it.scriptId == scriptId }) return@withLock
+        val filtered = current.filterValues { it.scriptId != scriptId }
+        writeTrackBindingsUnlocked(filtered)
+    }
+
+    private fun readScriptOrderUnlocked(): List<String> {
+        val raw = store.getString(KEY_SCRIPT_ORDER_JSON) ?: return emptyList()
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            json.decodeFromString<List<String>>(raw)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+        }.getOrDefault(emptyList())
+    }
+
+    private fun writeScriptOrderUnlocked(order: List<String>) {
+        if (order.isEmpty()) {
+            store.remove(KEY_SCRIPT_ORDER_JSON)
+        } else {
+            store.putString(KEY_SCRIPT_ORDER_JSON, json.encodeToString(order))
+        }
+    }
+
+    private fun readTrackBindingsUnlocked(): Map<String, TrackSourceBinding> {
+        val raw = store.getString(KEY_TRACK_SOURCE_OVERRIDES_JSON) ?: return emptyMap()
+        if (raw.isBlank()) return emptyMap()
+        return runCatching {
+            json.decodeFromString<Map<String, TrackSourceBinding>>(raw)
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun writeTrackBindingsUnlocked(map: Map<String, TrackSourceBinding>) {
+        if (map.isEmpty()) {
+            store.remove(KEY_TRACK_SOURCE_OVERRIDES_JSON)
+        } else {
+            store.putString(KEY_TRACK_SOURCE_OVERRIDES_JSON, json.encodeToString(map))
+        }
+    }
+
     private fun readScriptMetaUnlocked(): Map<String, LxScriptOriginMeta> {
         val raw = store.getString(KEY_SCRIPT_META_JSON) ?: return emptyMap()
         if (raw.isBlank()) return emptyMap()
@@ -318,6 +432,11 @@ class MusicPreferences(
         const val KEY_SCRIPT_META_JSON: String = "music_script_meta_json"
         const val KEY_SOURCE_REPO_URL: String = "music_source_repo_url"
         const val KEY_SOURCE_REPO_MIRROR: String = "music_source_repo_mirror"
+        const val KEY_SCRIPT_ORDER_JSON: String = "music_script_order_json"
+        const val KEY_AUTO_FALLBACK_ENABLED: String = "music_auto_fallback_enabled"
+        const val KEY_TRACK_SOURCE_OVERRIDES_JSON: String = "music_track_source_overrides_json"
+
+        const val MAX_TRACK_SOURCE_OVERRIDES: Int = 200
 
         val ALL_KEYS: Set<String> = setOf(
             KEY_PREFERRED_QUALITY,
@@ -326,6 +445,9 @@ class MusicPreferences(
             KEY_SCRIPT_META_JSON,
             KEY_SOURCE_REPO_URL,
             KEY_SOURCE_REPO_MIRROR,
+            KEY_SCRIPT_ORDER_JSON,
+            KEY_AUTO_FALLBACK_ENABLED,
+            KEY_TRACK_SOURCE_OVERRIDES_JSON,
         )
     }
 }

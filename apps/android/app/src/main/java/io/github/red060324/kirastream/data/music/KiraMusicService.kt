@@ -17,12 +17,11 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.cache.Cache
-import androidx.media3.datasource.cache.CacheDataSource
-import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -31,13 +30,34 @@ import com.google.common.util.concurrent.ListenableFuture
 import io.github.red060324.kirastream.KiraStreamApp
 import io.github.red060324.kirastream.MainActivity
 import io.github.red060324.kirastream.music.domain.AudioTrack
-import io.github.red060324.kirastream.ui.player.KiraMediaCache
+import io.github.red060324.kirastream.music.domain.ResolvedAudioStream
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
+
+interface MusicPlayerBackend {
+    fun playMedia(
+        track: AudioTrack,
+        uri: String,
+        headers: Map<String, String>,
+        customCacheKey: String?,
+        isOfflineLocalFile: Boolean,
+        startPositionMs: Long = 0L,
+    )
+
+    fun setPlayWhenReady(play: Boolean)
+    fun seekTo(positionMs: Long)
+    fun stopAndClear()
+    fun currentPositionMs(): Long
+    fun currentDurationMs(): Long
+    fun bufferedPositionMs(): Long = currentPositionMs()
+    fun hasMedia(): Boolean
+    fun isRunning(): Boolean
+}
 
 @OptIn(UnstableApi::class)
 class KiraMusicService : MediaSessionService() {
 
+    private var listener: Player.Listener? = null
     private var exoPlayer: ExoPlayer? = null
     private var forwardingPlayer: QueueForwardingPlayer? = null
     private var mediaSession: MediaSession? = null
@@ -62,30 +82,13 @@ class KiraMusicService : MediaSessionService() {
             .setHandleAudioBecomingNoisy(true)
             .build()
 
-        player.addListener(
-            object : Player.Listener {
-                override fun onIsPlayingChanged(isPlaying: Boolean) {
-                    app?.musicPlaybackController?.onBackendIsPlayingChanged(isPlaying)
-                }
-
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    app?.musicPlaybackController?.onBackendPlaybackStateChanged(
-                        isBuffering = playbackState == Player.STATE_BUFFERING,
-                        ended = playbackState == Player.STATE_ENDED,
-                        durationMs = player.duration.takeIf { it > 0L } ?: 0L,
-                    )
-                }
-
-                override fun onPlayerError(error: PlaybackException) {
-                    app?.musicPlaybackController?.onBackendError(error.localizedMessage ?: "音频播放失败")
-                }
-            },
-        )
-
         val wrapped = QueueForwardingPlayer(
             delegate = player,
             hasMultipleItems = { (app?.musicPlaybackController?.state?.value?.queue?.size ?: 0) > 1 },
             isExclusiveForegroundActive = { app?.mediaFocusCoordinator?.isExclusiveForegroundActive?.value == true },
+            onPlayIntent = { play ->
+                if (play) app?.musicPlaybackController?.resumeFromSystem() else app?.musicPlaybackController?.pause()
+            },
             onSkipNext = { app?.musicPlaybackController?.skipNext(manual = true) },
             onSkipPrevious = { app?.musicPlaybackController?.skipPrevious() },
         )
@@ -125,7 +128,14 @@ class KiraMusicService : MediaSessionService() {
     ) {
         val player = exoPlayer ?: return
         val app = application as? KiraStreamApp
-        val cache = app?.onlineMusicCache
+        val controller = app?.musicPlaybackController ?: return
+        if (app.mediaFocusCoordinator.isExclusiveForegroundActive.value) {
+            controller.pause()
+            return
+        }
+        val instance = controller.state.value.instance
+        val id = "${track.key.serialized}:$instance"
+        val cache = if (isOfflineLocalFile) null else app.musicStreamCache
         val source = buildMediaSource(
             context = this,
             track = track,
@@ -133,15 +143,71 @@ class KiraMusicService : MediaSessionService() {
             headers = headers,
             customCacheKey = customCacheKey,
             isOfflineLocalFile = isOfflineLocalFile,
-            onlineMusicCache = cache,
+            streams = cache,
+            mediaId = id,
+            expires = controller.expires,
+            onHole = if (uri.isEmpty()) controller.resolveMissingBytes() else null,
         )
+        listener?.let(player::removeListener)
         player.setMediaSource(source, startPositionMs.coerceAtLeast(0L))
+        val events = object : Player.Listener {
+            private fun current() = listener === this && currentInstance() === this@KiraMusicService &&
+                controller.state.value.instance == instance && player.currentMediaItem?.mediaId == id
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (current()) controller.onBackendIsPlayingChanged(isPlaying)
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (!current()) return
+                if (playbackState == Player.STATE_READY && customCacheKey != null &&
+                    player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)) {
+                    cache?.confirmAudio(customCacheKey)
+                }
+                controller.onBackendPlaybackStateChanged(
+                    playbackState == Player.STATE_BUFFERING,
+                    playbackState == Player.STATE_ENDED,
+                    player.duration.coerceAtLeast(0),
+                )
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int,
+            ) {
+                if (current()) controller.savePosition()
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (!current()) return
+                val causes = generateSequence<Throwable>(error) { it.cause }.take(12).toList()
+                controller.onBackendError(
+                    httpCode = causes.filterIsInstance<MusicStreamHttpException>().firstOrNull()?.statusCode,
+                    versionChanged = causes.any { it is MusicStreamVersionException },
+                    nonAudio = causes.any { it is MusicStreamNonAudioException },
+                )
+            }
+        }
+        listener = events
+        player.addListener(events)
         player.prepare()
         player.playWhenReady = true
     }
 
+    fun stopMedia() {
+        listener?.let { exoPlayer?.removeListener(it) }
+        listener = null
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
+    }
+
     override fun onDestroy() {
-        activeServiceRef.compareAndSet(this, null)
+        if (currentInstance() === this) {
+            val controller = (application as KiraStreamApp).musicPlaybackController
+            controller.savePosition()
+            activeServiceRef.compareAndSet(this, null)
+            controller.onServiceDetached()
+        }
+        stopMedia()
         // CRITICAL: Never release process-scoped app.onlineMusicCache here!
         runCatching { mediaSession?.release() }
         mediaSession = null
@@ -157,6 +223,7 @@ class KiraMusicService : MediaSessionService() {
         private val isExclusiveForegroundActive: () -> Boolean,
         private val onSkipNext: () -> Unit,
         private val onSkipPrevious: () -> Unit,
+        private val onPlayIntent: ((Boolean) -> Unit)? = null,
     ) : ForwardingPlayer(delegate) {
 
         override fun getAvailableCommands(): Player.Commands {
@@ -208,12 +275,16 @@ class KiraMusicService : MediaSessionService() {
 
         override fun play() {
             if (isExclusiveForegroundActive()) return
-            super.play()
+            onPlayIntent?.invoke(true) ?: super.play()
+        }
+
+        override fun pause() {
+            onPlayIntent?.invoke(false) ?: super.pause()
         }
 
         override fun setPlayWhenReady(playWhenReady: Boolean) {
             if (playWhenReady && isExclusiveForegroundActive()) return
-            super.setPlayWhenReady(playWhenReady)
+            onPlayIntent?.invoke(playWhenReady) ?: super.setPlayWhenReady(playWhenReady)
         }
     }
 
@@ -226,13 +297,7 @@ class KiraMusicService : MediaSessionService() {
 
         fun currentInstance(): KiraMusicService? = activeServiceRef.get()
 
-        /**
-         * Builds a per-track [MediaSource]:
-         * - Offline files (`isOfflineLocalFile = true`) use [DefaultDataSource.Factory] directly,
-         *   physically bypassing [CacheDataSource] so `onlineMusicCache` receives 0 writes.
-         * - Online streams use an isolated per-track [OkHttpDataSource.Factory] carrying that track's
-         *   custom headers and a stable [customCacheKey] into [onlineMusicCache].
-         */
+        /** Offline reads bypass the online cache. Online addresses stay out of session metadata. */
         fun buildMediaSource(
             context: Context,
             track: AudioTrack,
@@ -240,7 +305,10 @@ class KiraMusicService : MediaSessionService() {
             headers: Map<String, String>,
             customCacheKey: String?,
             isOfflineLocalFile: Boolean,
-            onlineMusicCache: Cache?,
+            streams: MusicStreamCache? = null,
+            mediaId: String = track.key.serialized,
+            expires: Long? = null,
+            onHole: (suspend () -> ResolvedAudioStream)? = null,
         ): MediaSource {
             val metadata = MediaMetadata.Builder()
                 .setTitle(track.title)
@@ -253,14 +321,14 @@ class KiraMusicService : MediaSessionService() {
                 }
                 .build()
 
-            val resolvedUri = if (isOfflineLocalFile && !uri.startsWith("file://")) {
-                Uri.fromFile(File(uri))
+            val resolvedUri = if (isOfflineLocalFile) {
+                if (uri.startsWith("file://")) Uri.parse(uri) else Uri.fromFile(File(uri))
             } else {
-                Uri.parse(uri)
+                Uri.parse("music://stream")
             }
 
             val mediaItemBuilder = MediaItem.Builder()
-                .setMediaId(track.key.serialized)
+                .setMediaId(mediaId)
                 .setUri(resolvedUri)
                 .setMediaMetadata(metadata)
 
@@ -271,23 +339,28 @@ class KiraMusicService : MediaSessionService() {
             val dataSourceFactory = if (isOfflineLocalFile) {
                 DefaultDataSource.Factory(context.applicationContext)
             } else {
-                val httpFactory = OkHttpDataSource.Factory(KiraMediaCache.mediaOkHttpClient).apply {
-                    if (headers.isNotEmpty()) {
-                        setDefaultRequestProperties(headers)
-                    }
-                }
-                if (onlineMusicCache != null) {
-                    CacheDataSource.Factory()
-                        .setCache(onlineMusicCache)
-                        .setUpstreamDataSourceFactory(httpFactory)
-                        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-                } else {
-                    httpFactory
-                }
+                requireNotNull(streams).factory(requireNotNull(customCacheKey), uri, headers, expires, onHole)
             }
 
             return ProgressiveMediaSource.Factory(dataSourceFactory)
+                .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy())
                 .createMediaSource(mediaItemBuilder.build())
+        }
+
+        internal fun loadErrorHandlingPolicy(): LoadErrorHandlingPolicy = object : DefaultLoadErrorHandlingPolicy() {
+            override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                // Expiry, representation changes, client HTTP errors, and non-audio payloads belong to controller recovery.
+                val noRetry = generateSequence<Throwable>(info.exception) { it.cause }
+                    .take(8)
+                    .any { cause ->
+                        cause is MusicStreamNonAudioException ||
+                            cause is MusicStreamVersionException ||
+                            cause is MusicHoleException ||
+                            (cause is MusicStreamHttpException && cause.statusCode in 400..499)
+                    }
+                if (noRetry) return C.TIME_UNSET
+                return super.getRetryDelayMsFor(info)
+            }
         }
     }
 }
@@ -300,6 +373,12 @@ class ServiceBackedMusicPlayerBackend(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var pendingAction: ((KiraMusicService) -> Unit)? = null
+
+    fun detach() {
+        pendingAction = null
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture = null
+    }
 
     fun onServiceAttached(service: KiraMusicService) {
         val action = pendingAction
@@ -322,7 +401,17 @@ class ServiceBackedMusicPlayerBackend(
                     context.applicationContext,
                     ComponentName(context.applicationContext, KiraMusicService::class.java),
                 )
-                controllerFuture = MediaController.Builder(context.applicationContext, token).buildAsync()
+                val future = MediaController.Builder(context.applicationContext, token).buildAsync()
+                controllerFuture = future
+                future.addListener({
+                    if (controllerFuture === future && runCatching { future.get() }.isFailure) {
+                        controllerFuture = null
+                        if (pendingAction != null) {
+                            pendingAction = null
+                            (context.applicationContext as KiraStreamApp).musicPlaybackController.onBackendError()
+                        }
+                    }
+                }, androidx.core.content.ContextCompat.getMainExecutor(context))
             }
         }
     }
@@ -335,7 +424,10 @@ class ServiceBackedMusicPlayerBackend(
         isOfflineLocalFile: Boolean,
         startPositionMs: Long,
     ) {
+        val controller = (context.applicationContext as KiraStreamApp).musicPlaybackController
+        val instance = controller.state.value.instance
         ensureServiceAndRun { service ->
+            if (!controller.acceptsStart(instance) || KiraMusicService.currentInstance() !== service) return@ensureServiceAndRun
             service.playResolvedSource(
                 track = track,
                 uri = uri,
@@ -365,10 +457,13 @@ class ServiceBackedMusicPlayerBackend(
         pendingAction = null
         val service = KiraMusicService.currentInstance() ?: return
         runOnMain {
-            service.playerOrNull?.stop()
-            service.playerOrNull?.clearMediaItems()
+            service.stopMedia()
         }
     }
+
+    override fun hasMedia() = KiraMusicService.currentInstance()?.playerOrNull?.currentMediaItem != null
+    override fun isRunning() = KiraMusicService.currentInstance()?.playerOrNull?.isPlaying == true
+    override fun bufferedPositionMs() = KiraMusicService.currentInstance()?.playerOrNull?.bufferedPosition ?: 0L
 
     override fun currentPositionMs(): Long {
         val service = KiraMusicService.currentInstance() ?: return 0L

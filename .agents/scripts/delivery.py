@@ -9,6 +9,7 @@ import re
 import subprocess
 import tempfile
 
+import android_notes
 import ota
 import release
 
@@ -107,18 +108,16 @@ def validate(data):
         ota.version(data["version"])
 
 
-def merged_notes(previous_sha, base, current, repo, signers):
+def merged_notes(previous_sha, base, head, current, repo, signers):
     require(git("merge-base", previous_sha, base) == previous_sha, "发布基线错误")
-    rows = []
+    history = []
     for commit in git("rev-list","--first-parent","--reverse",previous_sha+".."+base).splitlines():
         if commit == os.getenv("DELIVERY_BOOTSTRAP") or commit in os.getenv("DELIVERY_STOPPED","").split():
             continue
         prior = merged_intent(commit, repo, signers)
         require(prior["policy"] == "skip", "前序发布未结束")
-        rows.extend(prior["notes"])
-    rows = list(dict.fromkeys(rows + current))
-    ota.validate("；".join(rows))
-    return rows
+        history.append((commit, android_notes.impact(paths(prior["base"], commit)), prior["notes"]))
+    return android_notes.aggregate(history, android_notes.impact(paths(base, head)), current)
 
 
 def merged_intent(sha, repo, signers):
@@ -133,14 +132,14 @@ def merged_intent(sha, repo, signers):
     return intent(head, branch, base, repo, signers)
 
 
-def preview(data, repo, signers):
+def preview(data, repo, signers, head):
     if data["policy"] == "skip":
         return []
     tag = release.latest()
     old = release.metadata(tag)
     require(data["previous"] == tag and release.bump(old["version"], old["code"], data["policy"])
             == (data["version"], data["code"]), "版本预览已变化")
-    rows = merged_notes(git("rev-parse",tag+"^{commit}"), data["base"], data["notes"], repo, signers)
+    rows = merged_notes(git("rev-parse",tag+"^{commit}"), data["base"], head, data["notes"], repo, signers)
     require(digest(rows) == data["aggregate"], "说明摘要不一致")
     return rows
 
@@ -161,8 +160,7 @@ def authorize():
     require(a.base == git("rev-parse","origin/main") == git("merge-base","HEAD","origin/main"),"刷新主干后重新核准")
     changed = paths(a.base,"HEAD")
     require(changed and needs_ecs(changed) == a.deploy, "核对部署许可")
-    notes = a.note or [v.split(": ",1)[1] for v in git("log","--format=%s",a.base+"..HEAD").splitlines()
-                       if re.match(r"^(feat|fix)(\([^)]+\))?: ",v)]
+    notes = a.note or []
     require(a.control or not any(p.startswith((".github/", ".agents/", "deploy/")) or p=="Makefile"
                                  for p in changed), "未授权修改交付设施")
     data = dict(repo=a.repo,branch=branch,base=a.base,target="main",task=a.task,approval=a.approval,
@@ -172,8 +170,9 @@ def authorize():
         require(a.repo == release.REPO, "发布仓库不匹配")
         data["previous"] = release.latest()
         data["aggregate"] = digest(merged_notes(git("rev-parse",data["previous"]+"^{commit}"),a.base,
-                                               notes,a.repo,os.environ["DELIVERY_SIGNERS"]))
-        preview(data,a.repo,os.environ["DELIVERY_SIGNERS"])
+                                               "HEAD",notes,a.repo,os.environ["DELIVERY_SIGNERS"]))
+        rows = preview(data,a.repo,os.environ["DELIVERY_SIGNERS"],"HEAD")
+        print("；".join(rows), data["aggregate"])
     validate(data)
     require(Path(a.key).expanduser().is_absolute(),"签名密钥必须使用绝对路径")
     git("-c","gpg.format=ssh","-c","user.signingkey="+str(Path(a.key).expanduser()),"commit","--allow-empty","-S",
