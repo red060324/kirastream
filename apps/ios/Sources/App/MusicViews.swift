@@ -252,7 +252,7 @@ struct MusicDiscoverListDetailView: View {
         errorMessage = nil
         defer { isLoading = false }
         do {
-            let loaded = try await container.facade.musicCatalogService.fetchExternalPlaylist(platform: platform, playlistId: playlist.id)
+            let loaded = try await container.facade.fetchExternalPlaylistDetail(platform: platform, playlistId: playlist.id)
             if !Task.isCancelled { detail = loaded }
         } catch {
             if !Task.isCancelled { errorMessage = error.localizedDescription }

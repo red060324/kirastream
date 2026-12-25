@@ -2,6 +2,9 @@ package io.github.red060324.kirastream.core
 
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.alloc
+import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.ptr
 import kotlinx.cinterop.usePinned
 import platform.Foundation.NSDate
 import platform.Foundation.NSDateFormatter
@@ -13,11 +16,17 @@ import platform.Foundation.NSUUID
 import platform.Foundation.create
 import platform.Foundation.dateWithTimeIntervalSince1970
 import platform.Foundation.precomposedStringWithCompatibilityMapping
-import platform.Foundation.timeIntervalSince1970
+import platform.posix.CLOCK_REALTIME
 import platform.posix.arc4random_buf
+import platform.posix.clock_gettime
+import platform.posix.timespec
 
-actual fun currentTimeMillis(): Long =
-    (NSDate().timeIntervalSince1970 * 1000.0).toLong()
+@OptIn(ExperimentalForeignApi::class)
+actual fun currentTimeMillis(): Long = memScoped {
+    val ts = alloc<timespec>()
+    clock_gettime(CLOCK_REALTIME.toUInt(), ts.ptr)
+    ts.tv_sec * 1_000L + ts.tv_nsec / 1_000_000L
+}
 
 actual fun monotonicTimeMillis(): Long =
     (NSProcessInfo.processInfo.systemUptime * 1000.0).toLong()

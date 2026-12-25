@@ -420,6 +420,10 @@ class IosAppFacade(
         musicCatalogService.fetchChartTracks(platform, chartId, limit)
 
     @Throws(Throwable::class)
+    suspend fun fetchExternalPlaylistDetail(platform: MusicPlatform, playlistId: String): ExternalPlaylistDetail =
+        musicCatalogService.fetchExternalPlaylist(platform, playlistId)
+
+    @Throws(Throwable::class)
     suspend fun importExternalPlaylist(rawInput: String, fallbackPlatform: MusicPlatform?): Playlist {
         val parsed = ExternalPlaylistLinkParser.parse(rawInput, fallbackPlatform)
             ?: throw IllegalArgumentException("无法识别歌单链接或 ID")
