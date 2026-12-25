@@ -699,6 +699,48 @@ class MusicTrialClipGuardTest {
             assertEquals("Manual lock must not cascade to s2", 2, backend2.playCalls)
             assertEquals("Manual lock must not search cross-platform", 0, crossSearchCalls.get())
             assertTrue(controller2.state.value.error?.userMessage?.contains("试听") == true)
+
+            // Subcase 3: Non-LX provider (Bilibili) with auto-fallback ON hits 60s trial clip ->
+            // stops cleanly with trial error, ZERO LX/cross-platform fallback, ZERO TrackSourceBinding pollution.
+            val prefsBili = MusicPreferences(MemKv()).apply { setAutoFallbackEnabled(true) }
+            val biliProvider = object : io.github.red060324.kirastream.music.port.AudioSourceProvider {
+                override val providerId = SourceProviderId.BILIBILI
+                override val displayName = "Bilibili"
+                override suspend fun supportedPlatforms() = setOf("bili")
+                override suspend fun supportedQualities(sourceCode: String) = listOf(AudioQuality.Q320K, AudioQuality.Q128K)
+                override suspend fun resolveStream(
+                    track: AudioTrack,
+                    preferredQuality: AudioQuality,
+                    overrideScriptId: String?,
+                ) = ResolvedAudioStream("https://cdn.bili.example/${track.key.trackId}.m4a", preferredQuality)
+            }
+            val provider3 = LxScriptProvider(scripts1, { sandbox }, prefsBili)
+            val pipeline3 = DefaultAudioResolutionPipeline(
+                scripts1,
+                provider3,
+                prefsBili,
+                additionalProviders = listOf(biliProvider),
+            )
+            val offline3 = MusicOfflineManager(MemOfflineStore(), FakeOfflineFiles(), provider3, http, scope, resolutionPipeline = pipeline3)
+            val backend3 = GatedTestBackend()
+            val controller3 = MusicPlaybackController(
+                pipeline3, lyrics, offline3, prefsBili, InMemoryMediaFocusCoordinator(),
+                backend3, scope, catalogService = MusicCatalogService(listOf(txPlatform)), pollIntervalMs = 5_000L,
+            )
+            val biliSong = AudioTrack(
+                key = AudioTrackKey(SourceProviderId.BILIBILI, "bili", "BV1trial0001"),
+                title = "落叶归根",
+                artist = "王力宏",
+                durationMs = 300_000L,
+            )
+            controller3.playTrack(biliSong, listOf(biliSong))
+            awaitUntil { backend3.playCalls == 1 }
+            controller3.onBackendPlaybackStateChanged(isBuffering = false, ended = false, durationMs = 60_000L)
+            delay(80L)
+            assertEquals("Non-LX Bilibili trial must not cascade to LX scripts", 1, backend3.playCalls)
+            assertEquals("Non-LX Bilibili trial must not search cross-platform", 0, crossSearchCalls.get())
+            assertNull("Non-LX Bilibili trial must not write TrackSourceBinding", prefsBili.getTrackSourceBinding(biliSong.key.serialized))
+            assertTrue(controller3.state.value.error?.userMessage?.contains("试听") == true)
         } finally {
             scope.cancel()
         }
