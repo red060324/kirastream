@@ -203,7 +203,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg)
             packageName = "KiraStream"
-            packageVersion = "1.8.0"
+            packageVersion = providers.gradleProperty("KIRASTREAM_VERSION_NAME").orNull?.trim()?.takeIf { it.isNotBlank() } ?: "1.8.0"
             vendor = "KiraStream"
             description = "KiraStream macOS Desktop Client"
             modules(
