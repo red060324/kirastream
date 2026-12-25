@@ -4,6 +4,8 @@
 -dontnote kotlinx.serialization.AnnotationsKt
 
 -keep,includedescriptorclasses class io.github.red060324.kirastream.music.**$$serializer { *; }
+-keep,includedescriptorclasses class io.github.red060324.kirastream.music.provider.bilibili.** { *; }
+-keep,includedescriptorclasses class io.github.red060324.kirastream.music.provider.bilibili.**$$serializer { *; }
 -keep class io.github.red060324.kirastream.music.** {
     *** Companion;
 }

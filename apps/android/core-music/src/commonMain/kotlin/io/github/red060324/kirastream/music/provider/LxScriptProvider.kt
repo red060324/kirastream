@@ -123,10 +123,10 @@ class LxScriptProvider(
         return qualityToUse
     }
 
-    suspend fun resolveStreamExactQuality(
+    override suspend fun resolveStreamExactQuality(
         track: AudioTrack,
         exactQuality: AudioQuality,
-        overrideScriptId: String? = null,
+        overrideScriptId: String?,
     ): ResolvedAudioStream {
         val script = requireScript(overrideScriptId)
         if (!script.supportsPlatform(track.key.sourceCode)) {

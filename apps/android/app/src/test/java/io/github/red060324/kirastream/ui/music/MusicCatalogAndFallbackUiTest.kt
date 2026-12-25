@@ -454,7 +454,7 @@ class MusicCatalogAndFallbackUiTest {
             ui.waitForIdle()
             ui.onNodeWithText("去搜索").performClick()
             ui.waitForIdle()
-            ui.onNodeWithText("输入关键词搜索五平台曲库").assertIsDisplayed()
+            ui.onNodeWithText("输入关键词搜索曲库").assertIsDisplayed()
         } finally {
             scope.cancel()
         }

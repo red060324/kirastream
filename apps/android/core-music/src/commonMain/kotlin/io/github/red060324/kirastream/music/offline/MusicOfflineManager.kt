@@ -28,6 +28,7 @@ import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.HttpHeaders
+import io.ktor.http.Url
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -240,15 +241,24 @@ class MusicOfflineManager(
         runCatching { json.decodeFromString<MusicOfflinePayload>(localRef) }.getOrNull()
 
     fun buildDownloadItem(track: AudioTrack, quality: AudioQuality): OfflineDownloadItem {
+        val provider = resolutionPipeline?.providerFor(track.key.providerId)
+            ?: sourceProvider.takeIf { it.providerId == track.key.providerId }
+        val effectiveQuality = provider?.normalizeOfflineQuality(track.key.sourceCode, quality) ?: quality
+        val ext = provider?.preferredFileExtension(effectiveQuality) ?: effectiveQuality.preferredExtension
+        val mimeType = provider?.preferredMimeType(effectiveQuality)
+            ?: if (ext == "flac") "audio/flac" else "audio/mpeg"
         val hash = Sha256.hex(track.key.serialized)
-        val relPath = "tracks/$hash.${quality.preferredExtension}"
+        val relPath = "tracks/$hash.$ext"
         val payload = MusicOfflinePayload(
             track = track,
-            quality = quality,
+            quality = effectiveQuality,
             localFilePath = relPath,
-            mimeType = if (quality.preferredExtension == "flac") "audio/flac" else "audio/mpeg",
+            mimeType = mimeType,
         )
-        val platformName = MusicPlatform.fromCode(track.key.sourceCode)?.displayName ?: track.key.sourceCode
+        val platformName = provider?.sourceDisplayName(track.key.sourceCode)
+            ?: resolutionPipeline?.sourceDisplayName(track.key.sourceCode)
+            ?: MusicPlatform.fromCode(track.key.sourceCode)?.displayName
+            ?: track.key.sourceCode
         return OfflineDownloadItem(
             id = itemIdFor(track.key),
             domainId = MusicDomainId,
@@ -550,8 +560,8 @@ class MusicOfflineManager(
         partName: String,
         finalName: String,
     ): DownloadAttemptOutcome {
-        val validUrl = try {
-            MusicHttpGuard.validateResolvedStreamUrl(stream.url)
+        var currentUrl = try {
+            validateOfflineStreamUrl(stream.url)
         } catch (e: MusicDomainException) {
             return DownloadAttemptOutcome.FatalFailed(e.error.userMessage)
         }
@@ -559,159 +569,340 @@ class MusicOfflineManager(
         filePort.ensureTracksDir()
         var resumeOffset = filePort.partLength(partName)
         var knownTotal = item.totalBytes
+        var crossOriginRedirect = false
+        var allowHttpsSafeHeaders = true
 
         return try {
-            httpClient.prepareGet(validUrl) {
-                for ((k, v) in stream.headers) {
-                    if (!k.equals(HttpHeaders.Range, ignoreCase = true)) {
-                        header(k, v)
-                    }
-                }
-                if (resumeOffset > 0L) {
-                    header(HttpHeaders.Range, "bytes=$resumeOffset-")
-                }
-            }.execute { response ->
-                if (isCancelledOrPaused(item.id)) return@execute DownloadAttemptOutcome.Cancelled
-
-                val status = response.status.value
-                if (status == 403 || status == 404 || status == 410) {
-                    return@execute DownloadAttemptOutcome.ExpiredUrl(status)
-                }
-                if (status != 200 && status != 206) {
-                    return@execute DownloadAttemptOutcome.FatalFailed("下载失败 (HTTP $status)")
-                }
-
-                val contentType = response.headers[HttpHeaders.ContentType]
-                if (AudioResponseGuard.isRejectedContentType(contentType)) {
-                    return@execute DownloadAttemptOutcome.NonAudioResponse("音源返回无效音频内容")
-                }
-
-                val pendingKnownTotal: Long
-                val shouldTruncateFor200: Boolean
-                if (status == 206) {
-                    val contentRange = response.headers[HttpHeaders.ContentRange].orEmpty()
-                    val parsed = parseContentRange(contentRange)
-                        ?: return@execute DownloadAttemptOutcome.FatalFailed("服务端 206 响应缺少有效 Content-Range")
-                    if (parsed.start != resumeOffset) {
-                        return@execute DownloadAttemptOutcome.FatalFailed("断点续传偏移不匹配")
-                    }
-                    pendingKnownTotal = if (parsed.total > 0L) {
-                        if (knownTotal > 0L && knownTotal != parsed.total) {
-                            return@execute DownloadAttemptOutcome.FatalFailed("断点续传文件总长发生冲突")
+            for (hop in 0..MusicHttpGuard.MAX_REDIRECTS) {
+                if (isCancelledOrPaused(item.id)) return DownloadAttemptOutcome.Cancelled
+                val hopResult = httpClient.prepareGet(currentUrl) {
+                    for ((k, v) in stream.headers) {
+                        val lower = k.lowercase()
+                        if (lower in MANAGED_STREAM_HEADERS) continue
+                        val permitted = when {
+                            !crossOriginRedirect -> true
+                            allowHttpsSafeHeaders -> lower in SAFE_CROSS_ORIGIN_HTTPS_HEADERS
+                            else -> false
                         }
-                        parsed.total
-                    } else {
-                        knownTotal
+                        if (permitted) {
+                            header(k, v)
+                        }
                     }
-                    shouldTruncateFor200 = false
-                } else {
-                    val contentLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull() ?: 0L
-                    pendingKnownTotal = if (contentLength > 0L) contentLength else knownTotal
-                    shouldTruncateFor200 = resumeOffset > 0L
-                }
-
-                val channel = response.bodyAsChannel()
-                // Strictly at logical offset 0, sniff up to 64 bytes (loop-accumulating small chunks)
-                // BEFORE truncating any existing .part or committing DOWNLOADING.
-                var sniffBuf: ByteArray? = null
-                var sniffLen = 0
-                val isLogicalOffsetZero = (status == 200) || (status == 206 && resumeOffset == 0L)
-                if (isLogicalOffsetZero && AudioResponseGuard.requiresMagicSniff(contentType)) {
-                    val probe = ByteArray(AudioResponseGuard.MAX_MAGIC_SNIFF_BYTES)
-                    while (sniffLen < probe.size) {
-                        if (isCancelledOrPaused(item.id)) return@execute DownloadAttemptOutcome.Cancelled
-                        val n = channel.readAvailable(probe, sniffLen, probe.size - sniffLen)
-                        if (n < 0) break
-                        if (n == 0) continue
-                        sniffLen += n
+                    if (resumeOffset > 0L) {
+                        header(HttpHeaders.Range, "bytes=$resumeOffset-")
                     }
-                    if (isCancelledOrPaused(item.id)) return@execute DownloadAttemptOutcome.Cancelled
-                    if (sniffLen > 0 && AudioResponseGuard.isTextPayloadSignature(probe, sniffLen)) {
-                        return@execute DownloadAttemptOutcome.NonAudioResponse("音源返回无效音频内容")
+                }.execute { response ->
+                    if (isCancelledOrPaused(item.id)) {
+                        return@execute StreamingHopResult.Done(DownloadAttemptOutcome.Cancelled)
                     }
-                    sniffBuf = probe
-                }
 
-                knownTotal = pendingKnownTotal
-                if (shouldTruncateFor200) {
-                    filePort.truncatePart(partName)
-                    resumeOffset = 0L
-                }
+                    val status = response.status.value
+                    if (status in REDIRECT_STATUSES) {
+                        val location = response.headers[HttpHeaders.Location]?.trim().orEmpty()
+                        if (location.isEmpty()) {
+                            return@execute StreamingHopResult.Done(
+                                DownloadAttemptOutcome.FatalFailed("重定向缺少目标地址"),
+                            )
+                        }
+                        val nextUrl = try {
+                            resolveOfflineRedirectUrl(currentUrl, location)
+                        } catch (e: MusicDomainException) {
+                            return@execute StreamingHopResult.Done(
+                                DownloadAttemptOutcome.FatalFailed(e.error.userMessage),
+                            )
+                        }
+                        return@execute StreamingHopResult.Redirect(nextUrl)
+                    }
 
-                var written = resumeOffset
-                var latestItem = item.copy(
-                    state = DownloadState.DOWNLOADING,
-                    downloadedBytes = written,
-                    totalBytes = knownTotal,
-                    errorReason = null,
-                    updatedAtEpochMs = currentTimeMillis(),
-                )
-                if (!commitIfNotCancelled(latestItem)) return@execute DownloadAttemptOutcome.Cancelled
-
-                if (sniffBuf != null && sniffLen > 0) {
-                    if (isCancelledOrPaused(item.id)) return@execute DownloadAttemptOutcome.Cancelled
-                    filePort.appendPart(partName, sniffBuf, sniffLen)
-                    written += sniffLen
-                }
-
-                val buf = ByteArray(16 * 1024)
-                var lastCommitMs = currentTimeMillis()
-                while (true) {
-                    if (isCancelledOrPaused(item.id)) return@execute DownloadAttemptOutcome.Cancelled
-                    val read = channel.readAvailable(buf, 0, buf.size)
-                    if (read < 0) break
-                    if (read == 0) continue
-                    if (isCancelledOrPaused(item.id)) return@execute DownloadAttemptOutcome.Cancelled
-
-                    filePort.appendPart(partName, buf, read)
-                    written += read
-                    val now = currentTimeMillis()
-                    if (now - lastCommitMs >= onProgressCommitIntervalMs) {
-                        latestItem = latestItem.copy(
-                            downloadedBytes = written,
-                            totalBytes = knownTotal,
-                            updatedAtEpochMs = now,
+                    if (status == 403 || status == 404 || status == 410) {
+                        return@execute StreamingHopResult.Done(DownloadAttemptOutcome.ExpiredUrl(status))
+                    }
+                    if (status != 200 && status != 206) {
+                        return@execute StreamingHopResult.Done(
+                            DownloadAttemptOutcome.FatalFailed("下载失败 (HTTP $status)"),
                         )
-                        if (!commitIfNotCancelled(latestItem)) return@execute DownloadAttemptOutcome.Cancelled
-                        lastCommitMs = now
+                    }
+
+                    val contentType = response.headers[HttpHeaders.ContentType]
+                    if (AudioResponseGuard.isRejectedContentType(contentType)) {
+                        return@execute StreamingHopResult.Done(
+                            DownloadAttemptOutcome.NonAudioResponse("音源返回无效音频内容"),
+                        )
+                    }
+
+                    val pendingKnownTotal: Long
+                    val shouldTruncateFor200: Boolean
+                    if (status == 206) {
+                        val contentRange = response.headers[HttpHeaders.ContentRange].orEmpty()
+                        val parsed = parseContentRange(contentRange)
+                            ?: return@execute StreamingHopResult.Done(
+                                DownloadAttemptOutcome.FatalFailed("服务端 206 响应缺少有效 Content-Range"),
+                            )
+                        if (parsed.start != resumeOffset) {
+                            return@execute StreamingHopResult.Done(
+                                DownloadAttemptOutcome.FatalFailed("断点续传偏移不匹配"),
+                            )
+                        }
+                        pendingKnownTotal = if (parsed.total > 0L) {
+                            if (knownTotal > 0L && knownTotal != parsed.total) {
+                                return@execute StreamingHopResult.Done(
+                                    DownloadAttemptOutcome.FatalFailed("断点续传文件总长发生冲突"),
+                                )
+                            }
+                            parsed.total
+                        } else {
+                            knownTotal
+                        }
+                        shouldTruncateFor200 = false
+                    } else {
+                        val contentLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull() ?: 0L
+                        pendingKnownTotal = if (contentLength > 0L) contentLength else knownTotal
+                        shouldTruncateFor200 = resumeOffset > 0L
+                    }
+
+                    val channel = response.bodyAsChannel()
+                    // Strictly at logical offset 0, sniff up to 64 bytes (loop-accumulating small chunks)
+                    // BEFORE truncating any existing .part or committing DOWNLOADING.
+                    var sniffBuf: ByteArray? = null
+                    var sniffLen = 0
+                    val isLogicalOffsetZero = (status == 200) || (status == 206 && resumeOffset == 0L)
+                    if (isLogicalOffsetZero && AudioResponseGuard.requiresMagicSniff(contentType)) {
+                        val probe = ByteArray(AudioResponseGuard.MAX_MAGIC_SNIFF_BYTES)
+                        while (sniffLen < probe.size) {
+                            if (isCancelledOrPaused(item.id)) {
+                                return@execute StreamingHopResult.Done(DownloadAttemptOutcome.Cancelled)
+                            }
+                            val n = channel.readAvailable(probe, sniffLen, probe.size - sniffLen)
+                            if (n < 0) break
+                            if (n == 0) continue
+                            sniffLen += n
+                        }
+                        if (isCancelledOrPaused(item.id)) {
+                            return@execute StreamingHopResult.Done(DownloadAttemptOutcome.Cancelled)
+                        }
+                        if (sniffLen > 0 && AudioResponseGuard.isTextPayloadSignature(probe, sniffLen)) {
+                            return@execute StreamingHopResult.Done(
+                                DownloadAttemptOutcome.NonAudioResponse("音源返回无效音频内容"),
+                            )
+                        }
+                        sniffBuf = probe
+                    }
+
+                    knownTotal = pendingKnownTotal
+                    if (shouldTruncateFor200) {
+                        filePort.truncatePart(partName)
+                        resumeOffset = 0L
+                    }
+
+                    var written = resumeOffset
+                    var latestItem = item.copy(
+                        state = DownloadState.DOWNLOADING,
+                        downloadedBytes = written,
+                        totalBytes = knownTotal,
+                        errorReason = null,
+                        updatedAtEpochMs = currentTimeMillis(),
+                    )
+                    if (!commitIfNotCancelled(latestItem)) {
+                        return@execute StreamingHopResult.Done(DownloadAttemptOutcome.Cancelled)
+                    }
+
+                    if (sniffBuf != null && sniffLen > 0) {
+                        if (isCancelledOrPaused(item.id)) {
+                            return@execute StreamingHopResult.Done(DownloadAttemptOutcome.Cancelled)
+                        }
+                        filePort.appendPart(partName, sniffBuf, sniffLen)
+                        written += sniffLen
+                    }
+
+                    val buf = ByteArray(16 * 1024)
+                    var lastCommitMs = currentTimeMillis()
+                    while (true) {
+                        if (isCancelledOrPaused(item.id)) {
+                            return@execute StreamingHopResult.Done(DownloadAttemptOutcome.Cancelled)
+                        }
+                        val read = channel.readAvailable(buf, 0, buf.size)
+                        if (read < 0) break
+                        if (read == 0) continue
+                        if (isCancelledOrPaused(item.id)) {
+                            return@execute StreamingHopResult.Done(DownloadAttemptOutcome.Cancelled)
+                        }
+
+                        filePort.appendPart(partName, buf, read)
+                        written += read
+                        val now = currentTimeMillis()
+                        if (now - lastCommitMs >= onProgressCommitIntervalMs) {
+                            latestItem = latestItem.copy(
+                                downloadedBytes = written,
+                                totalBytes = knownTotal,
+                                updatedAtEpochMs = now,
+                            )
+                            if (!commitIfNotCancelled(latestItem)) {
+                                return@execute StreamingHopResult.Done(DownloadAttemptOutcome.Cancelled)
+                            }
+                            lastCommitMs = now
+                        }
+                    }
+
+                    if (isCancelledOrPaused(item.id)) {
+                        return@execute StreamingHopResult.Done(DownloadAttemptOutcome.Cancelled)
+                    }
+
+                    // Premature EOF guard before atomic rename
+                    val actualPartLen = filePort.partLength(partName)
+                    if (actualPartLen <= 0L) {
+                        return@execute StreamingHopResult.Done(DownloadAttemptOutcome.FatalFailed("下载内容为空"))
+                    }
+                    if (knownTotal > 0L && actualPartLen != knownTotal) {
+                        return@execute StreamingHopResult.Done(
+                            DownloadAttemptOutcome.FatalFailed("音频流提前中断，校验未通过"),
+                        )
+                    }
+
+                    val moved = filePort.atomicMovePartToFinal(partName, finalName)
+                    if (!moved) {
+                        return@execute StreamingHopResult.Done(
+                            DownloadAttemptOutcome.FatalFailed("写入本地离线文件失败"),
+                        )
+                    }
+                    val finalSize = filePort.finalLength(finalName).takeIf { it > 0L } ?: actualPartLen
+                    val syncedLocalRef = decodePayload(latestItem.localRef)?.let { existingPayload ->
+                        if (existingPayload.quality != stream.quality) {
+                            json.encodeToString(existingPayload.copy(quality = stream.quality))
+                        } else {
+                            latestItem.localRef
+                        }
+                    } ?: latestItem.localRef
+                    val completed = latestItem.copy(
+                        state = DownloadState.COMPLETED,
+                        downloadedBytes = finalSize,
+                        totalBytes = if (knownTotal > 0L) knownTotal else finalSize,
+                        localRef = syncedLocalRef,
+                        errorReason = null,
+                        updatedAtEpochMs = currentTimeMillis(),
+                    )
+                    if (!commitIfNotCancelled(completed)) {
+                        filePort.deleteFinal(finalName)
+                        return@execute StreamingHopResult.Done(DownloadAttemptOutcome.Cancelled)
+                    }
+                    StreamingHopResult.Done(DownloadAttemptOutcome.Completed)
+                }
+
+                when (hopResult) {
+                    is StreamingHopResult.Done -> return hopResult.outcome
+                    is StreamingHopResult.Redirect -> {
+                        if (hop == MusicHttpGuard.MAX_REDIRECTS) {
+                            return DownloadAttemptOutcome.FatalFailed("重定向次数过多")
+                        }
+                        val nextUrl = hopResult.nextUrl
+                        val currentHttps = isHttpsUrl(currentUrl)
+                        val nextHttps = isHttpsUrl(nextUrl)
+                        if (!isSameOrigin(currentUrl, nextUrl)) {
+                            crossOriginRedirect = true
+                            allowHttpsSafeHeaders = allowHttpsSafeHeaders && currentHttps && nextHttps
+                        } else if (crossOriginRedirect) {
+                            allowHttpsSafeHeaders = allowHttpsSafeHeaders && currentHttps && nextHttps
+                        }
+                        currentUrl = nextUrl
                     }
                 }
-
-                if (isCancelledOrPaused(item.id)) return@execute DownloadAttemptOutcome.Cancelled
-
-                // Premature EOF guard before atomic rename
-                val actualPartLen = filePort.partLength(partName)
-                if (actualPartLen <= 0L) {
-                    return@execute DownloadAttemptOutcome.FatalFailed("下载内容为空")
-                }
-                if (knownTotal > 0L && actualPartLen != knownTotal) {
-                    return@execute DownloadAttemptOutcome.FatalFailed("音频流提前中断，校验未通过")
-                }
-
-                val moved = filePort.atomicMovePartToFinal(partName, finalName)
-                if (!moved) {
-                    return@execute DownloadAttemptOutcome.FatalFailed("写入本地离线文件失败")
-                }
-                val finalSize = filePort.finalLength(finalName).takeIf { it > 0L } ?: actualPartLen
-                val completed = latestItem.copy(
-                    state = DownloadState.COMPLETED,
-                    downloadedBytes = finalSize,
-                    totalBytes = if (knownTotal > 0L) knownTotal else finalSize,
-                    errorReason = null,
-                    updatedAtEpochMs = currentTimeMillis(),
-                )
-                if (!commitIfNotCancelled(completed)) {
-                    filePort.deleteFinal(finalName)
-                    return@execute DownloadAttemptOutcome.Cancelled
-                }
-                DownloadAttemptOutcome.Completed
             }
+            DownloadAttemptOutcome.FatalFailed("重定向次数过多")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             val safe = MusicHttpGuard.redactSecrets(e.message).ifBlank { "网络连接中断" }
             DownloadAttemptOutcome.NetworkPaused(safe)
         }
+    }
+
+    private fun validateOfflineStreamUrl(rawUrl: String): String {
+        val validated = MusicHttpGuard.validateResolvedStreamUrl(rawUrl)
+        val parsed = runCatching { Url(validated) }.getOrNull()
+            ?: throw MusicDomainException(MusicError.SecurityViolation("不合法的音频下载地址"))
+        if (parsed.host.isBlank()) {
+            throw MusicDomainException(MusicError.SecurityViolation("不合法的音频下载地址"))
+        }
+        val authority = validated
+            .substringAfter("://")
+            .substringBefore('/')
+            .substringBefore('?')
+            .substringBefore('#')
+        if ('@' in authority || parsed.user != null || parsed.password != null) {
+            throw MusicDomainException(MusicError.SecurityViolation("地址包含凭据"))
+        }
+        return validated
+    }
+
+    private fun resolveOfflineRedirectUrl(baseUrl: String, location: String): String {
+        val trimmed = location.trim()
+        val candidate = when {
+            trimmed.startsWith("//") -> {
+                val baseScheme = Url(baseUrl).protocol.name.lowercase()
+                "$baseScheme:$trimmed"
+            }
+            SCHEME_PREFIX_REGEX.containsMatchIn(trimmed) -> trimmed
+            else -> {
+                val base = runCatching { Url(baseUrl) }.getOrNull()
+                    ?: throw MusicDomainException(MusicError.SecurityViolation("无效重定向"))
+                val scheme = base.protocol.name.lowercase()
+                val portPart = if (base.specifiedPort != 0 && base.specifiedPort != base.protocol.defaultPort) {
+                    ":${base.specifiedPort}"
+                } else {
+                    ""
+                }
+                val origin = "$scheme://${base.host}$portPart"
+                when {
+                    trimmed.startsWith("/") -> "$origin$trimmed"
+                    trimmed.startsWith("?") -> "$origin${base.encodedPath.ifBlank { "/" }}$trimmed"
+                    trimmed.startsWith("#") -> {
+                        val q = base.encodedQuery.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+                        "$origin${base.encodedPath.ifBlank { "/" }}$q$trimmed"
+                    }
+                    else -> {
+                        val basePath = base.encodedPath.ifBlank { "/" }
+                        val dir = basePath.substringBeforeLast('/', "")
+                        val combined = normalizeRelativePath("$dir/$trimmed")
+                        "$origin$combined"
+                    }
+                }
+            }
+        }
+        val validated = validateOfflineStreamUrl(candidate)
+        if (isHttpsUrl(baseUrl) && !isHttpsUrl(validated)) {
+            throw MusicDomainException(MusicError.SecurityViolation("禁止降级重定向"))
+        }
+        return validated
+    }
+
+    private fun normalizeRelativePath(rawPathWithSuffix: String): String {
+        val hashIdx = rawPathWithSuffix.indexOf('#')
+        val withoutFrag = if (hashIdx >= 0) rawPathWithSuffix.substring(0, hashIdx) else rawPathWithSuffix
+        val frag = if (hashIdx >= 0) rawPathWithSuffix.substring(hashIdx) else ""
+        val queryIdx = withoutFrag.indexOf('?')
+        val pathOnly = if (queryIdx >= 0) withoutFrag.substring(0, queryIdx) else withoutFrag
+        val query = if (queryIdx >= 0) withoutFrag.substring(queryIdx) else ""
+
+        val segments = mutableListOf<String>()
+        for (seg in pathOnly.split('/')) {
+            when (seg) {
+                "", "." -> Unit
+                ".." -> if (segments.isNotEmpty()) segments.removeAt(segments.lastIndex)
+                else -> segments.add(seg)
+            }
+        }
+        val trailingSlash = pathOnly.endsWith("/") && segments.isNotEmpty()
+        val normalizedPath = "/" + segments.joinToString("/") + if (trailingSlash) "/" else ""
+        return "$normalizedPath$query$frag"
+    }
+
+    private fun isHttpsUrl(url: String): Boolean = url.startsWith("https://", ignoreCase = true)
+
+    private fun isSameOrigin(firstUrl: String, secondUrl: String): Boolean {
+        val a = runCatching { Url(firstUrl) }.getOrNull() ?: return false
+        val b = runCatching { Url(secondUrl) }.getOrNull() ?: return false
+        return a.protocol.name.equals(b.protocol.name, ignoreCase = true) &&
+            a.host.equals(b.host, ignoreCase = true) &&
+            a.port == b.port
     }
 
     private suspend fun markFailed(
@@ -758,6 +949,11 @@ class MusicOfflineManager(
         return ParsedContentRange(start, end, total)
     }
 
+    private sealed interface StreamingHopResult {
+        data class Done(val outcome: DownloadAttemptOutcome) : StreamingHopResult
+        data class Redirect(val nextUrl: String) : StreamingHopResult
+    }
+
     private sealed interface DownloadAttemptOutcome {
         data object Completed : DownloadAttemptOutcome
         data object Cancelled : DownloadAttemptOutcome
@@ -769,6 +965,19 @@ class MusicOfflineManager(
 
     companion object {
         private val CONTENT_RANGE_REGEX = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE)
+        private val SCHEME_PREFIX_REGEX = Regex("""^[A-Za-z][A-Za-z0-9+.-]*:""")
+        private val REDIRECT_STATUSES = setOf(301, 302, 303, 307, 308)
+        private val MANAGED_STREAM_HEADERS = setOf(
+            "range",
+            "if-range",
+            "host",
+            "connection",
+            "content-length",
+            "transfer-encoding",
+            "accept-encoding",
+            "proxy-authorization",
+        )
+        private val SAFE_CROSS_ORIGIN_HTTPS_HEADERS = setOf("referer", "user-agent")
 
         fun itemIdFor(trackKey: AudioTrackKey): String =
             "music:${Sha256.hex(trackKey.serialized)}"
