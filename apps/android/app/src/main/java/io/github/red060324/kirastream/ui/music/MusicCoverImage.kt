@@ -49,6 +49,7 @@ fun MusicCoverImage(
     shape: Shape = RoundedCornerShape(10.dp),
     iconSize: Dp = 22.dp,
     imageLoaderOverride: ImageLoader? = null,
+    showPlaceholder: Boolean = true,
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as? KiraStreamApp
@@ -58,15 +59,23 @@ fun MusicCoverImage(
     Box(
         modifier = modifier
             .clip(shape)
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+            .then(
+                if (showPlaceholder) {
+                    Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                } else {
+                    Modifier
+                },
+            ),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = Icons.Rounded.MusicNote,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-            modifier = Modifier.size(iconSize),
-        )
+        if (showPlaceholder) {
+            Icon(
+                imageVector = Icons.Rounded.MusicNote,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                modifier = Modifier.size(iconSize),
+            )
+        }
         if (cleanUrl.isNotEmpty() && loader != null) {
             val request = remember(cleanUrl, context) {
                 ImageRequest.Builder(context)
