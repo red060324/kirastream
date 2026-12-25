@@ -90,6 +90,7 @@ import io.github.red060324.kirastream.music.provider.DefaultAudioResolutionPipel
 import io.github.red060324.kirastream.music.provider.LxScriptProvider
 import io.github.red060324.kirastream.music.provider.MusicHttpGuard
 import io.github.red060324.kirastream.music.provider.OneClickRecommendedSourceUseCase
+import io.github.red060324.kirastream.music.provider.bilibili.BilibiliAudioProvider
 import io.github.red060324.kirastream.music.provider.QuickJsSandboxAdapter
 import io.github.red060324.kirastream.ui.player.KiraMediaCache
 import io.ktor.client.HttpClient
@@ -275,15 +276,24 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
         createPlatformHttpClient(connectTimeoutMs = 10_000L, socketTimeoutMs = 15_000L)
     }
 
+    private val bilibiliApiHttpClient: HttpClient by lazy {
+        MusicHttpGuard.createCookieFreeClient()
+    }
+
+    val bilibiliAudioProvider: BilibiliAudioProvider by lazy {
+        BilibiliAudioProvider(httpClient = bilibiliApiHttpClient)
+    }
+
     val musicCatalogService: MusicCatalogService by lazy {
         MusicCatalogService(
-            listOf(
+            platforms = listOf(
                 WyCatalogPlatform(musicCatalogHttpClient),
                 TxCatalogPlatform(musicCatalogHttpClient),
                 KwCatalogPlatform(musicCatalogHttpClient),
                 KgCatalogPlatform(musicCatalogHttpClient),
                 MgCatalogPlatform(musicCatalogHttpClient),
             ),
+            extraSearchSources = listOf(bilibiliAudioProvider),
         )
     }
 
@@ -300,6 +310,7 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
             scriptStore = lxScriptStore,
             scriptProvider = lxScriptProvider,
             preferences = musicPreferences,
+            additionalProviders = listOf(bilibiliAudioProvider),
         )
     }
 

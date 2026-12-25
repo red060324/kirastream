@@ -11,6 +11,7 @@ import io.github.red060324.kirastream.music.domain.MusicError
 import io.github.red060324.kirastream.music.domain.PlayMode
 import io.github.red060324.kirastream.music.domain.QueueNavigationPolicy
 import io.github.red060324.kirastream.music.domain.ResolvedAudioStream
+import io.github.red060324.kirastream.music.domain.SourceProviderId
 import io.github.red060324.kirastream.music.domain.SleepTimerPolicy
 import io.github.red060324.kirastream.music.domain.SleepTimerPreset
 import io.github.red060324.kirastream.music.domain.SleepTimerState
@@ -18,6 +19,7 @@ import io.github.red060324.kirastream.music.lyrics.MusicLyricsRepository
 import io.github.red060324.kirastream.music.offline.MusicOfflineManager
 import io.github.red060324.kirastream.music.port.MusicPreferences
 import io.github.red060324.kirastream.music.provider.AudioResolutionPipeline
+import io.github.red060324.kirastream.music.provider.MusicHttpGuard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -119,6 +121,8 @@ class MusicPlaybackController(
     private var wantsPlayback = false
     private var prepared = false
     private var refreshing = false
+    private var consecutiveVersionRecoveries = 0
+    private var totalVersionRecoveries = 0
     private var selection: MusicSelection? = null
     private var currentAttemptedScriptIds: MutableSet<String> = linkedSetOf()
     internal var expires: Long? = null
@@ -542,6 +546,7 @@ class MusicPlaybackController(
         val cur = state.value
         if (instance != cur.instance || cur.isResolving || !cur.hasActiveTrack) return
         val target = positionMs.coerceIn(0, cur.durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE)
+        consecutiveVersionRecoveries = 0
         if (prepared) backend.seekTo(target)
         _state.update { it.copy(positionMs = target) }
         queueStore?.save(state.value)
@@ -676,6 +681,9 @@ class MusicPlaybackController(
         sleepTimerJob?.cancel()
         progressJob?.cancel()
         prepared = false
+        refreshing = false
+        consecutiveVersionRecoveries = 0
+        totalVersionRecoveries = 0
         selection = null
         pendingPlayNextCount = 0
         currentAttemptedScriptIds.clear()
@@ -753,6 +761,8 @@ class MusicPlaybackController(
                 preferences.setPreferredQuality(stream.quality)
                 generation++
                 refreshing = false
+                consecutiveVersionRecoveries = 0
+                totalVersionRecoveries = 0
                 start(track, stream, target, position, cur.manualOverrideScriptId)
                 emitNotice("已切换至 ${stream.quality.shortBadge}")
             } catch (e: CancellationException) {
@@ -968,22 +978,48 @@ class MusicPlaybackController(
         }
 
         val expired = httpCode in setOf(401, 403, 410) && expires?.let { it <= now() } == true
-        if (wantsPlayback && (expired || versionChanged) && !refreshing && !cur.isOfflinePlayback && cur.hasActiveTrack) {
-            playAtIndex(
-                queue = cur.queue,
-                index = cur.currentIndex,
-                startPositionMs = cur.positionMs,
-                manualOverrideScriptId = cur.manualOverrideScriptId,
-                resetSleepTimerIfManual = false,
-                forceOnline = true,
-                pinnedScriptId = cur.activeScriptId,
-                pinnedVersion = cur.scriptVersion,
-                retry = true,
-                preferred = cur.activeQuality,
-                recovery = true,
-                queueContextId = cur.queueContextId,
-            )
-            return
+        if (wantsPlayback && !cur.isOfflinePlayback && cur.hasActiveTrack) {
+            if (versionChanged &&
+                consecutiveVersionRecoveries < MAX_CONSECUTIVE_VERSION_RECOVERIES &&
+                totalVersionRecoveries < MAX_TOTAL_VERSION_RECOVERIES
+            ) {
+                consecutiveVersionRecoveries++
+                totalVersionRecoveries++
+                playAtIndex(
+                    queue = cur.queue,
+                    index = cur.currentIndex,
+                    startPositionMs = cur.positionMs,
+                    manualOverrideScriptId = cur.manualOverrideScriptId,
+                    resetSleepTimerIfManual = false,
+                    forceOnline = true,
+                    pinnedScriptId = cur.activeScriptId,
+                    pinnedVersion = cur.scriptVersion,
+                    retry = true,
+                    preferred = cur.activeQuality,
+                    recovery = true,
+                    markExpiredRefresh = false,
+                    queueContextId = cur.queueContextId,
+                )
+                return
+            }
+            if (expired && !refreshing) {
+                playAtIndex(
+                    queue = cur.queue,
+                    index = cur.currentIndex,
+                    startPositionMs = cur.positionMs,
+                    manualOverrideScriptId = cur.manualOverrideScriptId,
+                    resetSleepTimerIfManual = false,
+                    forceOnline = true,
+                    pinnedScriptId = cur.activeScriptId,
+                    pinnedVersion = cur.scriptVersion,
+                    retry = true,
+                    preferred = cur.activeQuality,
+                    recovery = true,
+                    markExpiredRefresh = true,
+                    queueContextId = cur.queueContextId,
+                )
+                return
+            }
         }
         resolveJob?.cancel()
         selection?.let { sources.links.remove(it.identity) }
@@ -1030,6 +1066,7 @@ class MusicPlaybackController(
         retry: Boolean = false,
         preferred: AudioQuality = preferences.getPreferredQuality(),
         recovery: Boolean = false,
+        markExpiredRefresh: Boolean = recovery,
         attemptedScriptIds: Set<String> = emptySet(),
         queueContextId: String? = state.value.queueContextId,
     ) {
@@ -1040,7 +1077,11 @@ class MusicPlaybackController(
         progressJob?.cancel()
         prepared = false
         wantsPlayback = true
-        refreshing = recovery
+        refreshing = markExpiredRefresh
+        if (!recovery) {
+            consecutiveVersionRecoveries = 0
+            totalVersionRecoveries = 0
+        }
         pendingPreference = if (!retry && manualOverrideScriptId == null && attemptedScriptIds.isEmpty()) preferred else null
         selection = null
         expires = null
@@ -1137,7 +1178,8 @@ class MusicPlaybackController(
                         excludeScriptIds = attemptedScriptIds,
                     )
                 } catch (e: MusicDomainException) {
-                    if (e.error is MusicError.UnsupportedPlatform &&
+                    if (track.key.providerId == SourceProviderId.LX_SCRIPT &&
+                        e.error is MusicError.UnsupportedPlatform &&
                         manualOverrideScriptId == null &&
                         !resolutionPipeline.isAutoFallbackEnabled()
                     ) {
@@ -1199,10 +1241,12 @@ class MusicPlaybackController(
                         return@launch
                     }
 
-                    // Persist single-track binding on manual switch success OR transparent fallback hit
+                    // Persist single-track binding on manual switch success OR transparent fallback hit (LX only)
                     val triggeredFallback = manualOverrideScriptId == null &&
                         (candidateSel.isFallback || attemptedScriptIds.isNotEmpty())
-                    if (manualOverrideScriptId != null || triggeredFallback) {
+                    if (track.key.providerId == SourceProviderId.LX_SCRIPT &&
+                        (manualOverrideScriptId != null || triggeredFallback)
+                    ) {
                         resolutionPipeline.recordTrackBinding(
                             trackKey = track.key,
                             scriptId = candidateSel.ref.id,
@@ -1239,7 +1283,10 @@ class MusicPlaybackController(
         is MusicError.NoActiveScript -> MusicError.NoActiveScript("音源不可用，请重新选择音源")
         is MusicError.OfflineFileMissing -> MusicError.OfflineFileMissing()
         is MusicError.ScriptCircuitOpen -> MusicError.ScriptCircuitOpen()
-        is MusicError.UnsupportedPlatform -> MusicError.UnsupportedPlatform(error.sourceCode)
+        is MusicError.UnsupportedPlatform -> MusicError.UnsupportedPlatform(
+            sourceCode = error.sourceCode,
+            userMessage = MusicHttpGuard.redactSecrets(error.userMessage).ifBlank { "当前音源不支持该平台" },
+        )
         is MusicError.UnsupportedQuality -> MusicError.UnsupportedQuality(error.quality)
         is MusicError.SecurityViolation -> MusicError.SecurityViolation()
         is MusicError.NetworkFailure -> error
@@ -1306,5 +1353,10 @@ class MusicPlaybackController(
                 delay(pollIntervalMs)
             }
         }
+    }
+
+    companion object {
+        private const val MAX_CONSECUTIVE_VERSION_RECOVERIES: Int = 1
+        private const val MAX_TOTAL_VERSION_RECOVERIES: Int = 3
     }
 }

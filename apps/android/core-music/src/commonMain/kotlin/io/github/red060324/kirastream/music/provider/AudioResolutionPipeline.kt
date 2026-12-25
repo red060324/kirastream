@@ -8,8 +8,11 @@ import io.github.red060324.kirastream.music.domain.AudioTrackKey
 import io.github.red060324.kirastream.music.domain.LxScriptRecord
 import io.github.red060324.kirastream.music.domain.MusicDomainException
 import io.github.red060324.kirastream.music.domain.MusicError
+import io.github.red060324.kirastream.music.domain.MusicPlatform
 import io.github.red060324.kirastream.music.domain.ResolvedAudioStream
+import io.github.red060324.kirastream.music.domain.SourceProviderId
 import io.github.red060324.kirastream.music.domain.TrackSourceBinding
+import io.github.red060324.kirastream.music.port.AudioSourceProvider
 import io.github.red060324.kirastream.music.port.LxScriptStore
 import io.github.red060324.kirastream.music.port.MusicPreferences
 import kotlinx.coroutines.CancellationException
@@ -52,6 +55,11 @@ data class AudioResolutionResult(
  */
 interface AudioResolutionPipeline {
     fun isAutoFallbackEnabled(): Boolean
+
+    fun providerFor(providerId: SourceProviderId): AudioSourceProvider? = null
+
+    fun sourceDisplayName(sourceCode: String): String =
+        MusicPlatform.fromCode(sourceCode)?.displayName ?: sourceCode
 
     suspend fun planCandidates(
         track: AudioTrack,
@@ -119,6 +127,7 @@ class DefaultAudioResolutionPipeline(
     private val preferences: MusicPreferences,
     private val failureCacheTtlMs: Long = DEFAULT_FAILURE_CACHE_TTL_MS,
     private val now: () -> Long = ::currentTimeMillis,
+    additionalProviders: List<AudioSourceProvider> = emptyList(),
 ) : AudioResolutionPipeline {
 
     private data class FailureKey(
@@ -127,11 +136,38 @@ class DefaultAudioResolutionPipeline(
         val scriptVersion: String,
     )
 
+    private val providersById: Map<SourceProviderId, AudioSourceProvider>
     private val failureLock = PlatformLock()
     private val failureExpirations = mutableMapOf<FailureKey, Long>()
     private val configChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
 
+    init {
+        val map = linkedMapOf<SourceProviderId, AudioSourceProvider>()
+        for (provider in additionalProviders) {
+            require(provider.providerId != SourceProviderId.LX_SCRIPT) {
+                "additionalProviders must not contain LX_SCRIPT"
+            }
+            require(provider.providerId !in map) {
+                "Duplicate AudioSourceProvider registered for ${provider.providerId.value}"
+            }
+            map[provider.providerId] = provider
+        }
+        providersById = map
+    }
+
     override fun isAutoFallbackEnabled(): Boolean = preferences.isAutoFallbackEnabled()
+
+    override fun providerFor(providerId: SourceProviderId): AudioSourceProvider? =
+        if (providerId == SourceProviderId.LX_SCRIPT) scriptProvider else providersById[providerId]
+
+    override fun sourceDisplayName(sourceCode: String): String {
+        MusicPlatform.fromCode(sourceCode)?.let { return it.displayName }
+        for (provider in providersById.values) {
+            val resolved = provider.sourceDisplayName(sourceCode)
+            if (resolved != sourceCode) return resolved
+        }
+        return sourceCode
+    }
 
     override fun observeSourceChanges(): Flow<Unit> = merge(
         scriptStore.observeScripts().map { Unit },
@@ -155,6 +191,7 @@ class DefaultAudioResolutionPipeline(
         scriptVersion: String,
         nonAudio: Boolean,
     ) {
+        if (trackKey.providerId != SourceProviderId.LX_SCRIPT || scriptId.startsWith(BUILTIN_SCRIPT_PREFIX)) return
         if (scriptId.isBlank() || scriptVersion.isBlank()) return
         val expiresAt = now() + failureCacheTtlMs
         failureLock.withLock {
@@ -168,6 +205,7 @@ class DefaultAudioResolutionPipeline(
         scriptId: String,
         scriptVersion: String,
     ) {
+        if (trackKey.providerId != SourceProviderId.LX_SCRIPT || scriptId.startsWith(BUILTIN_SCRIPT_PREFIX)) return
         if (scriptId.isBlank() || scriptVersion.isBlank()) return
         preferences.putTrackSourceBinding(
             trackKeySerialized = trackKey.serialized,
@@ -180,6 +218,11 @@ class DefaultAudioResolutionPipeline(
     }
 
     override suspend fun verifyScriptUnchanged(scriptId: String, expectedVersion: String): Boolean {
+        if (scriptId.startsWith(BUILTIN_SCRIPT_PREFIX)) {
+            val rawId = scriptId.removePrefix(BUILTIN_SCRIPT_PREFIX)
+            if (rawId.isBlank()) return false
+            return SourceProviderId(rawId) in providersById && expectedVersion == BUILTIN_SCRIPT_VERSION
+        }
         val script = scriptStore.getScriptById(scriptId) ?: return false
         return scriptVersionHash(script.rawScript) == expectedVersion
     }
@@ -195,6 +238,30 @@ class DefaultAudioResolutionPipeline(
         scriptId: String,
         pinnedVersion: String?,
     ): AudioResolutionCandidate {
+        if (track.key.providerId != SourceProviderId.LX_SCRIPT) {
+            val provider = requireBuiltinProvider(track)
+            val expectedId = builtinScriptId(provider.providerId)
+            if (scriptId != expectedId) {
+                throw MusicDomainException(
+                    MusicError.UnsupportedPlatform(track.key.sourceCode, "原音源不可用，请重新选择音源"),
+                )
+            }
+            if (pinnedVersion != null && pinnedVersion != BUILTIN_SCRIPT_VERSION) {
+                throw MusicDomainException(
+                    MusicError.UnsupportedPlatform(track.key.sourceCode, "原音源已更新，请重新选择音源"),
+                )
+            }
+            val quality = chooseBuiltinQuality(provider, track.key.sourceCode, preferredQuality)
+            return AudioResolutionCandidate(
+                scriptId = expectedId,
+                scriptName = provider.displayName,
+                scriptVersion = BUILTIN_SCRIPT_VERSION,
+                quality = quality,
+                isFallback = false,
+                isPrimary = true,
+                fromTrackBinding = false,
+            )
+        }
         val script = scriptStore.getScriptById(scriptId)
             ?: throw MusicDomainException(MusicError.NoActiveScript("原音源不可用，请重新选择音源"))
         val version = scriptVersionHash(script.rawScript)
@@ -220,6 +287,29 @@ class DefaultAudioResolutionPipeline(
         manualOverrideScriptId: String?,
         excludeScriptIds: Set<String>,
     ): List<AudioResolutionCandidate> {
+        if (track.key.providerId != SourceProviderId.LX_SCRIPT) {
+            val provider = requireBuiltinProvider(track)
+            val scriptId = builtinScriptId(provider.providerId)
+            if (!manualOverrideScriptId.isNullOrBlank() && manualOverrideScriptId != scriptId) {
+                throw MusicDomainException(
+                    MusicError.UnsupportedPlatform(track.key.sourceCode, "当前音源不可用"),
+                )
+            }
+            if (scriptId in excludeScriptIds) return emptyList()
+            val quality = chooseBuiltinQuality(provider, track.key.sourceCode, preferredQuality)
+            return listOf(
+                AudioResolutionCandidate(
+                    scriptId = scriptId,
+                    scriptName = provider.displayName,
+                    scriptVersion = BUILTIN_SCRIPT_VERSION,
+                    quality = quality,
+                    isFallback = false,
+                    isPrimary = true,
+                    fromTrackBinding = false,
+                ),
+            )
+        }
+
         if (!manualOverrideScriptId.isNullOrBlank()) {
             val script = scriptStore.getScriptById(manualOverrideScriptId)
                 ?: throw MusicDomainException(MusicError.NoActiveScript("指定的音源脚本不存在"))
@@ -328,6 +418,18 @@ class DefaultAudioResolutionPipeline(
         candidate: AudioResolutionCandidate,
         exactQuality: Boolean,
     ): ResolvedAudioStream {
+        if (track.key.providerId != SourceProviderId.LX_SCRIPT) {
+            val provider = requireBuiltinProvider(track)
+            return try {
+                if (exactQuality) {
+                    provider.resolveStreamExactQuality(track, candidate.quality)
+                } else {
+                    provider.resolveStream(track, candidate.quality)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            }
+        }
         return try {
             if (exactQuality) {
                 scriptProvider.resolveStreamExactQuality(track, candidate.quality, candidate.scriptId)
@@ -344,6 +446,7 @@ class DefaultAudioResolutionPipeline(
         track: AudioTrack,
         preferredQuality: AudioQuality,
     ): AudioResolutionCandidate? {
+        if (track.key.providerId != SourceProviderId.LX_SCRIPT) return null
         val scripts = scriptStore.getScripts()
         if (scripts.isEmpty()) return null
         val primary = resolvePrimaryScript(scripts) ?: return null
@@ -370,22 +473,33 @@ class DefaultAudioResolutionPipeline(
         track: AudioTrack,
         preferredQuality: AudioQuality,
     ): Pair<AudioResolutionCandidate, ResolvedAudioStream>? {
+        if (track.key.providerId != SourceProviderId.LX_SCRIPT) return null
         val candidate = peekPrimaryCandidate(track, preferredQuality) ?: return null
         val stream = scriptProvider.preResolveStream(track, candidate.quality, candidate.scriptId) ?: return null
         return candidate to stream
     }
 
     override suspend fun effectiveSupportedPlatforms(): Set<String> {
+        val result = linkedSetOf<String>()
         val scripts = scriptStore.getScripts()
-        if (scripts.isEmpty()) return emptySet()
-        return if (preferences.isAutoFallbackEnabled()) {
-            scripts.flatMapTo(linkedSetOf()) { it.supportedPlatformCodes }
-        } else {
-            resolvePrimaryScript(scripts)?.supportedPlatformCodes.orEmpty()
+        if (scripts.isNotEmpty()) {
+            if (preferences.isAutoFallbackEnabled()) {
+                scripts.flatMapTo(result) { it.supportedPlatformCodes }
+            } else {
+                resolvePrimaryScript(scripts)?.supportedPlatformCodes?.let { result.addAll(it) }
+            }
         }
+        for (provider in providersById.values) {
+            provider.supportedPlatforms().mapTo(result) { it.lowercase() }
+        }
+        return result
     }
 
     override suspend fun canPlayTrack(track: AudioTrack): Boolean {
+        if (track.key.providerId != SourceProviderId.LX_SCRIPT) {
+            val provider = providersById[track.key.providerId] ?: return false
+            return provider.supportedPlatforms().any { it.equals(track.key.sourceCode, ignoreCase = true) }
+        }
         val scripts = scriptStore.getScripts()
         if (scripts.isEmpty()) return false
         if (preferences.isAutoFallbackEnabled()) {
@@ -395,6 +509,41 @@ class DefaultAudioResolutionPipeline(
         if (primary != null && primary.supportsPlatform(track.key.sourceCode)) return true
         val validBound = resolveValidTrackBinding(track.key, scripts, pruneStale = false)
         return validBound != null && validBound.supportsPlatform(track.key.sourceCode)
+    }
+
+    private fun builtinScriptId(providerId: SourceProviderId): String =
+        "$BUILTIN_SCRIPT_PREFIX${providerId.value}"
+
+    private fun requireBuiltinProvider(track: AudioTrack): AudioSourceProvider =
+        providersById[track.key.providerId]
+            ?: throw MusicDomainException(
+                MusicError.UnsupportedPlatform(
+                    sourceCode = track.key.sourceCode,
+                    userMessage = "当前音源不可用",
+                ),
+            )
+
+    private suspend fun chooseBuiltinQuality(
+        provider: AudioSourceProvider,
+        sourceCode: String,
+        preferredQuality: AudioQuality,
+    ): AudioQuality {
+        val supportedPlatforms = provider.supportedPlatforms()
+        if (supportedPlatforms.none { it.equals(sourceCode, ignoreCase = true) }) {
+            throw MusicDomainException(
+                MusicError.UnsupportedPlatform(
+                    sourceCode = sourceCode,
+                    userMessage = "当前音源不支持该平台",
+                ),
+            )
+        }
+        val supportedQualities = provider.supportedQualities(sourceCode)
+        return when {
+            supportedQualities.isEmpty() -> preferredQuality
+            preferredQuality in supportedQualities -> preferredQuality
+            else -> AudioQuality.fallbackOrderFrom(preferredQuality).firstOrNull { it in supportedQualities }
+                ?: throw MusicDomainException(MusicError.UnsupportedQuality(preferredQuality))
+        }
     }
 
     private fun resolvePrimaryScript(scripts: List<LxScriptRecord>): LxScriptRecord? {
@@ -475,5 +624,7 @@ class DefaultAudioResolutionPipeline(
 
     companion object {
         const val DEFAULT_FAILURE_CACHE_TTL_MS: Long = 5L * 60L * 1_000L
+        const val BUILTIN_SCRIPT_PREFIX: String = "provider:"
+        const val BUILTIN_SCRIPT_VERSION: String = "builtin:v1"
     }
 }

@@ -65,7 +65,8 @@ import io.github.red060324.kirastream.data.music.MusicPlaybackController
 import io.github.red060324.kirastream.music.catalog.MusicCatalogService
 import io.github.red060324.kirastream.music.domain.AudioTrack
 import io.github.red060324.kirastream.music.domain.MusicPlatform
-import io.github.red060324.kirastream.music.domain.MusicSearchResult
+import io.github.red060324.kirastream.music.domain.MusicSourceSearchResult
+import io.github.red060324.kirastream.music.domain.SourceProviderId
 import io.github.red060324.kirastream.music.offline.MusicOfflineManager
 import io.github.red060324.kirastream.music.port.LxScriptStore
 import io.github.red060324.kirastream.music.port.MusicPlaylistStore
@@ -74,6 +75,8 @@ import io.github.red060324.kirastream.music.provider.MusicHttpGuard
 import io.github.red060324.kirastream.music.provider.OneClickRecommendedSourceUseCase
 import io.github.red060324.kirastream.ui.designsystem.KiraStateView
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -97,10 +100,15 @@ fun MusicSearchScreen(
     val scope = rememberCoroutineScope()
     val miniPlayerPadding = LocalMiniPlayerBottomPadding.current
 
+    val searchSources = remember(catalogService) { catalogService.availableSearchSources() }
     var query by rememberSaveable { mutableStateOf("") }
-    var selectedPlatform by rememberSaveable { mutableStateOf(MusicPlatform.WY) }
+    var selectedSourceCode by rememberSaveable {
+        mutableStateOf(searchSources.firstOrNull()?.sourceCode ?: MusicPlatform.WY.code)
+    }
+    val selectedSource = searchSources.firstOrNull { it.sourceCode == selectedSourceCode } ?: searchSources.firstOrNull()
     var isSearching by remember { mutableStateOf(false) }
-    var resultsByPlatform by remember { mutableStateOf<Map<MusicPlatform, MusicSearchResult>>(emptyMap()) }
+    var searchJob by remember { mutableStateOf<Job?>(null) }
+    var resultsBySource by remember { mutableStateOf<Map<String, MusicSourceSearchResult>>(emptyMap()) }
     var playHint by remember { mutableStateOf<String?>(null) }
     var emptySourceDismissed by rememberSaveable { mutableStateOf(false) }
     var isEnablingRecommended by remember { mutableStateOf(false) }
@@ -115,12 +123,18 @@ fun MusicSearchScreen(
     fun triggerSearch(keyword: String) {
         val clean = keyword.trim()
         if (clean.isEmpty()) return
-        scope.launch {
-            isSearching = true
-            playHint = null
-            val all = catalogService.searchAcrossPlatforms(clean, MusicPlatform.entries, limitPerPlatform = 20)
-            resultsByPlatform = all.associateBy { it.platform }
-            isSearching = false
+        searchJob?.cancel()
+        isSearching = true
+        playHint = null
+        searchJob = scope.launch {
+            try {
+                val all = catalogService.searchAllSources(clean, limitPerSource = 20)
+                resultsBySource = all.associateBy { it.sourceCode }
+            } finally {
+                if (isActive) {
+                    isSearching = false
+                }
+            }
         }
     }
 
@@ -178,17 +192,24 @@ fun MusicSearchScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.padding(vertical = 4.dp),
             ) {
-                items(MusicPlatform.entries, key = { it.code }) { platform ->
+                items(searchSources, key = { it.sourceCode }) { source ->
                     FilterChip(
-                        selected = selectedPlatform == platform,
-                        onClick = { selectedPlatform = platform },
-                        label = { Text(platform.displayName) },
-                        modifier = Modifier.testTag("music_search_platform_${platform.code}"),
+                        selected = selectedSource?.sourceCode == source.sourceCode,
+                        onClick = {
+                            if (selectedSourceCode != source.sourceCode) {
+                                selectedSourceCode = source.sourceCode
+                                playHint = null
+                            }
+                        },
+                        label = { Text(source.displayName) },
+                        modifier = Modifier.testTag("music_search_platform_${source.sourceCode}"),
                     )
                 }
             }
 
-            if (installedScripts.isEmpty() && !emptySourceDismissed) {
+            val isLxSourceSelected =
+                (selectedSource?.providerId ?: SourceProviderId.LX_SCRIPT) == SourceProviderId.LX_SCRIPT
+            if (installedScripts.isEmpty() && isLxSourceSelected && !emptySourceDismissed) {
                 EmptySourceQuickEnableBar(
                     tagPrefix = "music_search",
                     isEnabling = isEnablingRecommended,
@@ -248,13 +269,14 @@ fun MusicSearchScreen(
                 }
             }
 
-            val currentResult = resultsByPlatform[selectedPlatform]
+            val currentResult = selectedSource?.let { resultsBySource[it.sourceCode] }
+            val currentSourceDisplayName = selectedSource?.displayName ?: MusicPlatform.WY.displayName
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when {
                     isSearching -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
                     currentResult == null -> {
                         Text(
-                            text = "输入关键词搜索五平台曲库",
+                            text = "输入关键词搜索曲库",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.align(Alignment.Center),
@@ -264,7 +286,7 @@ fun MusicSearchScreen(
                         val err = currentResult.error!!
                         KiraStateView(
                             icon = Icons.Rounded.CloudOff,
-                            title = "${selectedPlatform.displayName}搜索失败",
+                            title = "${currentSourceDisplayName}搜索失败",
                             subtitle = err.userMessage,
                             actionLabel = "重试",
                             onAction = { triggerSearch(query) },
@@ -296,17 +318,28 @@ fun MusicSearchScreen(
                                     isFavorite = track.key.serialized in favoriteKeys,
                                     onPlay = {
                                         scope.launch {
+                                            val sourceDisplay = selectedSource?.displayName
+                                                ?: track.platform?.displayName
+                                                ?: track.key.sourceCode
                                             val canPlay = when {
-                                                installedScripts.isEmpty() -> {
-                                                    playHint = "尚未配置音源脚本"
-                                                    false
-                                                }
                                                 resolutionPipeline != null -> {
                                                     val allowed = resolutionPipeline.canPlayTrack(track)
                                                     if (!allowed) {
-                                                        playHint = "当前可用音源不支持${selectedPlatform.displayName}"
+                                                        playHint = when {
+                                                            track.key.providerId != SourceProviderId.LX_SCRIPT -> "当前音源不可用"
+                                                            installedScripts.isEmpty() -> "尚未配置音源脚本"
+                                                            else -> "当前可用音源不支持$sourceDisplay"
+                                                        }
                                                     }
                                                     allowed
+                                                }
+                                                track.key.providerId != SourceProviderId.LX_SCRIPT -> {
+                                                    playHint = "当前音源不可用"
+                                                    false
+                                                }
+                                                installedScripts.isEmpty() -> {
+                                                    playHint = "尚未配置音源脚本"
+                                                    false
                                                 }
                                                 else -> {
                                                     val script = activeScript
@@ -316,7 +349,7 @@ fun MusicSearchScreen(
                                                             false
                                                         }
                                                         !script.supportsPlatform(track.key.sourceCode) -> {
-                                                            playHint = "当前脚本不支持${selectedPlatform.displayName}"
+                                                            playHint = "当前脚本不支持$sourceDisplay"
                                                             false
                                                         }
                                                         else -> true

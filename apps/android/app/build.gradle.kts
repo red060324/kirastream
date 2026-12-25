@@ -43,6 +43,7 @@ android {
         require((releaseName == null) == (releaseCode == null))
         versionCode = releaseCode?.toInt() ?: 161
         versionName = releaseName ?: "1.5.11"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // Default points emulator traffic to local Go server; override via -PKIRASTREAM_API_URL=https://...
         val rawApiUrl = (project.findProperty("KIRASTREAM_API_URL") as? String)
@@ -157,4 +158,8 @@ dependencies {
     add(robolectricSdk35.name, "org.robolectric:android-all-instrumented:15-robolectric-12650502-i7")
     testImplementation(platform(libs.androidx.compose.bom))
     testImplementation(libs.androidx.compose.ui.test.junit4)
+
+    androidTestImplementation(libs.junit)
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
 }

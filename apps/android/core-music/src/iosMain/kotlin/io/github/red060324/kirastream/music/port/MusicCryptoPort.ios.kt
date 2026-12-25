@@ -1,13 +1,13 @@
 package io.github.red060324.kirastream.music.port
 
+import io.github.red060324.kirastream.music.provider.Md5
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.newSingleThreadContext
 
 private class UnsupportedIosMusicCryptoPort : MusicCryptoPort {
-    override fun md5Hex(data: ByteArray): String =
-        throw UnsupportedOperationException("MusicCryptoPort.md5Hex is not yet implemented on iOS")
+    override fun md5Hex(data: ByteArray): String = Md5.hex(data)
 
     override fun aesEncrypt(data: ByteArray, mode: String, key: ByteArray, iv: ByteArray): ByteArray =
         throw UnsupportedOperationException("MusicCryptoPort.aesEncrypt is not yet implemented on iOS")

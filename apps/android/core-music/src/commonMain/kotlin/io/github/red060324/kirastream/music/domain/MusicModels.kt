@@ -12,6 +12,7 @@ value class SourceProviderId(val value: String) {
 
     companion object {
         val LX_SCRIPT: SourceProviderId = SourceProviderId("lx_script")
+        val BILIBILI: SourceProviderId = SourceProviderId("bilibili")
     }
 }
 
@@ -239,6 +240,15 @@ data class MusicChartSummary(
 @Serializable
 data class MusicSearchResult(
     val platform: MusicPlatform,
+    val tracks: List<AudioTrack> = emptyList(),
+    val error: MusicError? = null,
+)
+
+@Serializable
+data class MusicSourceSearchResult(
+    val providerId: SourceProviderId,
+    val sourceCode: String,
+    val displayName: String,
     val tracks: List<AudioTrack> = emptyList(),
     val error: MusicError? = null,
 )

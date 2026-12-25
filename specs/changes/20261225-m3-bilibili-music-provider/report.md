@@ -1,0 +1,37 @@
+# 交付记录
+
+Digest: a30193d2b39ebcb0edc633bd3a831ed106dfb507fec681fc6594a0a9302a011c
+
+|测试 ID|环境|输入|实际输出|证据|结果|
+|---|---|---|---|---|---|
+|V-1.a|JVM `commonTest` (`desktopTest` + `testDebugUnitTest`)|0 LX 脚本注册 `BilibiliAudioProvider` + 合成 `custom_demo`，另测重复 `sourceCode`/含 `LX_SCRIPT` 注册、单源异常与取消|0 LX 脚本下 `canPlayTrack == true`、`effectiveSupportedPlatforms` 含 `bili`/`custom`、虚拟候选 `provider:<id>`/`builtin:v1` 校验通过、`searchAllSources` 并发 7 源并隔离单源报错与透传取消、重复/非法注册被拒、`MusicPlatform.entries.size == 5`|`M3BilibiliAndMultiProviderTest` (`desktopTest` 41/41, `testDebugUnitTest` 32/32)|PASS|
+|V-2.a|Robolectric + `commonTest`|已装 LX 主源 + Bilibili：B 站切 `FLAC`/`FLAC_24BIT`/`Q128K`、B 站解析失败、点播未注册 `unknown_provider`|`resolveStreamExactQuality(FLAC/FLAC_24BIT)` 抛 `UnsupportedQuality`，切无损保持原音质与 `isPlaying == true`，切 `Q128K` 命中 `30232` 保留 `42000ms`；失败不污染 `activeScriptId` 与单曲绑定；未知 Provider 返回 `"当前音源不可用"`|`M3StreamControllerSnapshotTest` & `M3BilibiliAndMultiProviderTest` (`:app:testDebugUnitTest` 129/129)|PASS|
+|V-3.a|Robolectric + `commonTest`|运行 4 套既有 LX 回归（`M25PipelineAndGuardTest`=5、`M25PlaybackStreamAndQueueTest`=3、`MusicServiceAndControllerTest`=5、`LxCatalogAndProviderTest`=8）+ B 站共存全败与预热 `StreamLinks` 后 `prefetch`|4 套既有 LX 回归全绿（含 403 单次刷新）；LX 全败时 Bilibili 调用计数为 `0`；预热 `StreamLinks` 后 `MusicSourceSession.prefetch(biliTrack)` 触发 `0` 次 API 与 `0` 次 CDN 预拉流|`M3StreamControllerSnapshotTest` + `M3BilibiliAndMultiProviderTest` + 4 套既有套件全绿|PASS|
+|V-4.a|JVM `commonTest` (`MockEngine`)|RFC 1321 MD5 向量、WBI 黄金签名（`"周杰伦 晴天 & (Live)!"`）、双协程并发解析、56 P `view`、3 路 `mp4a.40.2` + 单档位 `30216`、30 分钟时钟推进|MD5 与 `%20` RFC 3986 `w_rid` 与请求 query 逐字节一致；并发仅 1 次 `spi` + 1 次 `nav`、30 分钟刷新、0 `KeyValueStore` 落盘；HTML 清洗 `&amp;` 最后解码、空作者兜底 `"Bilibili"`、封面无 `?@#` `https://`；`Q320K`/`Q128K`/单档位与 `cid` 缓存精确命中；`headers.keys == {"Referer","User-Agent"}` 零 Cookie；`expiresAtEpochMs` 落保守窗口|`M3BilibiliAndMultiProviderTest` (`desktopTest` & `testDebugUnitTest`)|PASS|
+|V-5.a|JVM `commonTest` (`MockEngine`)|并发搜索+解析首次 `-403`、`-352`/`-412` 风控、仅 `fLaC`/`opus` 流、`http://`/含 `userinfo`/空 `baseUrl` 回退 `https://` `backupUrl` 与全链非法|并发 `-403` 比较刷新仅额外请求 1 次 `nav` 并重试 1 次成功；风控、非 `mp4a.*` 过滤与全链非法均归一化脱敏 `NetworkFailure`（无 `buvid` 泄漏）；`http://`/含 `userinfo`/空主链均拒绝并回退合法 `https://` `backupUrl`|`M3BilibiliAndMultiProviderTest` (`desktopTest` & `testDebugUnitTest`)|PASS|
+|V-6.a|Robolectric Compose UI|0 LX 脚本加载 `MusicSearchScreen`（另测仅 `wy` 单平台脚本对照），注入 `BilibiliAudioProvider` 与真实 `MusicPlaybackController`|进页 0 次 B 站请求、空态文案 `"输入关键词搜索曲库"`、6 芯片含 `music_search_platform_bili`；0 LX 在 `wy` 显空态条且点播报 `"尚未配置音源脚本"`，切 `Bilibili` 隐空态条清 `playHint`，切回 `wy` 恢复；点 B 站曲目 `isPlaying == true && error == null`，`playNext` 插在 `currentIndex + 1`；B 站搜索报错仅在 Bilibili 标签展示；仅 `wy` 脚本点 `tx` 报 `"当前可用音源不支持QQ音乐"`|`M3MusicSearchUiTest` (2/2 PASS, `:app:testDebugUnitTest` 129/129)|PASS|
+|V-7.a|Robolectric (`OkHttp Interceptor` + `MockEngine`)|0 LX 脚本下 OkHttp 与 Ktor 分别经跨主机 HTTPS 302 `A -> B -> A`（带混合大小写双头与 `Authorization`/`Cookie`/`X-Token`），离线预置 64B `.part` 并以 `AudioQuality.FLAC` 入队 B 站曲目|两条路径边缘及回跳原域均粘性仅保留 `Referer`/`User-Agent`、严格剥离 `Authorization`/`Cookie`/`X-Token`；在线 206 字节完整；离线携带 `Range: bytes=64-` 且 `truncateCount == 0`，落盘 `.m4a`（`part + tail`）、`payload.quality == Q320K`（非 `FLAC`）、`mimeType == "audio/mp4"`、`groupTitle == "Bilibili"`；二次点播 `isOfflinePlayback == true` 且在线解析增量为 `0`|`M3StreamControllerSnapshotTest` & `M3BilibiliAndMultiProviderTest`|PASS|
+|V-8.a|Robolectric (`OkHttp Interceptor` + `MockEngine`)|OkHttp 与 Ktor 测降级/6 跳/`file://`/`userinfo`/缺 `Location`/`http->http` 剥全头/302 后假 200 与分片 BOM；真实 `MusicStreamCache` Seek `edge1 -> edge2` 触发 `MusicStreamVersionException` + 控制器恢复计数|降级/超跳/`file://`/`userinfo`/缺 `Location` 均拒绝，`http->http` 全剥头；假 200 与分片 BOM 拦截零缓存写入、离线 `truncateCount == 0` 清 `.part`；`loadErrorHandlingPolicy` 返回 `C.TIME_UNSET`；控制器首次 `versionChanged` 恢复保位置（`resolveCount == 2`），未再 `seekTo` 连续二次收敛（`resolveCount == 2`），再次 `seekTo` 后按单曲总上限 3 收敛（`resolveCount == 4`）；既有 403 单次刷新全绿|`M3StreamControllerSnapshotTest` & `M3BilibiliAndMultiProviderTest`|PASS|
+|V-9.a|Robolectric|混合 `LX_SCRIPT + BILIBILI`（含脏 `?@#` 封面与 `Cookie` `extra`、及 `bvid`/`cid`）、旧版 `v1` JSON、4 类篡改脏 JSON（`../evil`/`UPPER`/空格 `sourceCode`/未清洗 `?@#` 封面）与未注册 Provider 快照|写入端清洗 `?@#` 与 `Cookie` 并保留 `bvid`/`cid`，磁盘零敏感串；混合与旧 `v1` 无损恢复并由 `retryCurrentTrack` 在 `66000ms` 续播；全部篡改 JSON 严格 fail-closed 返回 `null`；未注册 Provider 快照恢复不崩溃、点播报 `"当前音源不可用"`|`M3StreamControllerSnapshotTest` (`:app:testDebugUnitTest` 129/129)|PASS|
+|V-10.a|本地 Android 16 AVD (`medium_phone`, `emulator-5554`)|1) `M3BilibiliFmp4PlaybackTest`（真实 `ExoPlayer` + `KiraMusicService.buildMediaSource` + 本地回环 302 播放 4.06s 标准 AAC-LC DASH fMP4 与本地 `.m4a`）；2) `app-debug.apk` 安装与 0 LX 脚本冷启冒烟|1) 确定性连接测试 `1/1 PASS`（0.989s）：达到 `STATE_READY`、选中 `C.TRACK_TYPE_AUDIO`、`duration > 0`、`currentPosition > 0`、`seekTo(2000L)` 恢复 `STATE_READY`、本地 `.m4a` 达 `STATE_READY`、0 `PlaybackException`；2) 冷启 `1073ms`、`PID=4839`、0 条 `AndroidRuntime:E` 与 `ExoPlayerImplInternal:E`|[verification/emulator.md](verification/emulator.md) & `connectedDebugAndroidTest` XML|PASS|
+|V-11.a|Shell + Gradle + `dexdump` + `make pre-merge`|`check_kmp_boundaries.sh`、4 目标 KMP 编译（Desktop/Android/IosArm64/IosSimulatorArm64）、全量单测（含 9 键、Room `v2`、`LrclibClient` 回退、`jsSandboxPort` 懒加载、3 套既有 UI 套件）、4 页面 `git diff` 零改动、零 GPL/新模块、`compliance_scan.sh`、Release R8 `dexdump` 与 `make pre-merge`|边界检查通过、4 目标 KMP 编译通过、`desktopTest` 41/41 + `core-music:testDebugUnitTest` 32/32 + `app:testDebugUnitTest` 129/129 全绿、4 页面与 `settings.gradle.kts` `git diff` 为空、零 GPL 依赖、合规 0 违规、Release DEX 保留全部既有及 15 个 `music/provider/bilibili/*$$serializer`、Debug/Release APK 构建通过、`make pre-merge` 通过|`build-tools/34.0.0/dexdump` 输出、`make pre-merge`、`assembleDebug`/`assembleRelease` SHA-256|PASS|
+
+|门禁|证据|结果|
+|---|---|---|
+|规格对齐|`make spec-check`、`make spec-diff`、`make spec-review-check` 均无错误/警告通过，5 个独立评审角色全通过且 `Approval-Digest` 匹配用户已批准版本 `a30193d2b39ebcb0edc633bd3a831ed106dfb507fec681fc6594a0a9302a011c`|PASS|
+|合入任务|`tasks.md` 全部 5 项 `[PRE_MERGE]` 任务（`T-1`–`T-5`）已完成并勾选，无遗留待办|PASS|
+|需求追踪|4 项 AC（`AC-1`–`AC-4`）、11 个场景（`S-1`–`S-11`）、11 条必测（`V-1.a`–`V-11.a`）与 4 项 `处置` 逐条闭合，4 个受保护页面及 `MusicPreferences` 9 键/Room `v2` 零回归|PASS|
+|合规与资源|`check_kmp_boundaries.sh`、`compliance_scan.sh`、零 GPL/新 Gradle 模块校验通过；`BilibiliSessionManager` 纯内存零落盘、`followRedirects=false`+`<=2MB`、双头 302 粘性白名单、`bvid->cid` 64 条有界 LRU、Release DEX 全部序列化器完整保留|PASS|
+|验证执行|KMP 4 目标编译、`:core-music:desktopTest`（41/41）、`:core-music:testDebugUnitTest`（32/32）、`:app:testDebugUnitTest`（129/129）、Android 16 AVD 确定性 `connectedDebugAndroidTest`（1/1）+ 冷启冒烟、Debug/Release APK 与 `make pre-merge` 全绿|PASS|
+
+## 交付制品指纹与残余风险
+
+- **本地构建制品（未推送/未发布）**：
+  - `apps/android/app/build/outputs/apk/debug/app-debug.apk` — SHA-256: `735d9d30b08a836b34d50dd66d3b92abcf4915a1825c280b91c259792de796ff`
+  - `apps/android/app/build/outputs/apk/release/app-release.apk` — SHA-256: `aef3218b0c80326f98217915fdc9027a9e9b3479600e9a5eec86822a23b9735d`
+- **未测范围与残余风险**：
+  - 本次按用户明确的本地模拟器验收标准完成 Android 16 AVD 确定性 Media3 fMP4（含 302、Seek 与本地 `.m4a`）及冷启闭环验证，未做物理真机测试；
+  - Bilibili 匿名接口（WBI / `buvid`）属上游非契约公开接口，存在风控波动（`-352`/`-412`）或边缘 302 节点调度变化风险，已通过脱敏错误归一化、有界 `versionChanged` 恢复与五平台 LX 全链路隔离兜底。
+- **回退方案与后续**：
+  - 如需下线 Bilibili 内置源，只需从 `KiraStreamApp.kt` 移除 `bilibiliAudioProvider` 注册即可零损回退（Room `v2`、9 键偏好与历史快照无损，含旧 B 站曲目快照恢复不崩溃、点播提示 `"当前音源不可用"`）；
+  - YouTube（需独立 PoToken/SABR）、Navidrome/WebDAV/本地音乐及按源启停开关留待后续独立 Spec 增量推进，当前开放式多 `SourceProviderId` 路由与 `MusicSearchSource` SPI 已就绪。
