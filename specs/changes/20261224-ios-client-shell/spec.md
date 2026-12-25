@@ -3,7 +3,7 @@
 Format: 2
 Spec ID: 20261224-ios-client-shell
 Tier: Full
-Status: APPROVED
+Status: IMPLEMENTED
 Branch: feat/ios-client-shell
 Base: 21b78dc3946e8d4e405777a009589570274d5f92
 
