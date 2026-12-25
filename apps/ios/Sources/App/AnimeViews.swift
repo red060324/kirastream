@@ -674,7 +674,7 @@ struct AnimeDetailView: View {
     }
 }
 
-extension RelatedSubject: Identifiable {
+extension RelatedSubject: @retroactive Identifiable {
     public var id: Int64 { bgmId }
 }
 

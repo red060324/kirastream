@@ -1032,7 +1032,7 @@ struct MusicPlayerFullView: View {
                     container.showToast("已离线下载（本地文件已保护，不误删）")
                 } else {
                     Task {
-                        let ok = (try? await container.facade.enqueueMusicOfflineDownload(track: track, quality: state.activeQuality)) ?? false
+                        let ok = (try? await container.facade.enqueueMusicOfflineDownload(track: track, quality: state.activeQuality))?.boolValue ?? false
                         container.showToast(ok ? "已加入离线下载队列" : "已在下载队列中")
                     }
                 }

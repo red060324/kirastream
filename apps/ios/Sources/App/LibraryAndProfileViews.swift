@@ -448,7 +448,7 @@ struct StorageSettingsView: View {
         musicUsage = try? await container.facade.inspectDomainStorageUsage(domainId: "music")
         animeUsage = try? await container.facade.inspectDomainStorageUsage(domainId: "anime")
         if let q = try? await container.facade.getDomainStreamQuota(domainId: "music") {
-            musicQuotaBytes = q
+            musicQuotaBytes = q.int64Value
         }
     }
 }
