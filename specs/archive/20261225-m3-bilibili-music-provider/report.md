@@ -18,7 +18,7 @@ Digest: d4e2a77c515eda8c906ee21c388d773cb8febfc1854c449142430caaabbf4424
 
 |门禁|证据|结果|
 |---|---|---|
-|规格对齐|对齐 `origin/main` `7f39e46`（v1.8.1）后 `make research-check`、`make spec-check`、`make spec-diff` 无结构错误，5 个独立评审角色（`m3-research`/`m3-scope`/`m3-prod`/`m3-tech`/`m3-qa`）已对当前摘要 `d4e2a77c515eda8c906ee21c388d773cb8febfc1854c449142430caaabbf4424` 全部复核通过；待用户最终确认对齐后摘要以更新 `Approval-Digest`（当前保留原批准指纹 `a30193d2...`）|PASS|
+|规格对齐|对齐 `origin/main` `7f39e46`（v1.8.1）后 `make research-check`、`make spec-check`、`make spec-diff`、`make spec-review-check` 均无错误/警告通过，5 个独立评审角色（`m3-research`/`m3-scope`/`m3-prod`/`m3-tech`/`m3-qa`）已全部复核通过且 `Approval-Digest` 匹配用户已批准版本 `d4e2a77c515eda8c906ee21c388d773cb8febfc1854c449142430caaabbf4424`|PASS|
 |合入任务|`tasks.md` 全部 5 项 `[PRE_MERGE]` 任务（`T-1`–`T-5`）已完成并勾选，无遗留待办|PASS|
 |需求追踪|4 项 AC（`AC-1`–`AC-4`）、11 个场景（`S-1`–`S-11`）、11 条必测（`V-1.a`–`V-11.a`）与 5 项 `处置`（含 `resolution.music-resolution-pipeline#1-#4` 与 `resolution.android-parity-and-data#1`）逐条闭合，4 个受保护页面、`MusicCryptoPort.ios.kt`、`MusicPreferences` 9 键与 Room `v2` 零回归|PASS|
 |合规与资源|`check_kmp_boundaries.sh`、`compliance_scan.sh`、零 GPL/新 Gradle 模块校验通过；`BilibiliSessionManager` 纯内存零落盘、`followRedirects=false`+`<=2MB`、双头 302 粘性白名单、`bvid->cid` 64 条有界 LRU、Release DEX 全部 20 个序列化器完整保留|PASS|

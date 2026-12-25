@@ -3,7 +3,7 @@
 Review: INDEPENDENT
 独立基线: 最小结果：1) :core-music 内部多 SourceProviderId 路由抽象（解耦 LxScriptProvider，平等注册 lx_script 与 Bilibili 及未来原生/插件 Provider）；2) :core-music commonMain 纯 KMP 原生 Bilibili 音频源（目录检索 + 音频流解析，免 LX 脚本可直接搜索起播、走通统一播放队列/假200拦截/收藏与自建歌单/队列快照恢复/离线下载/歌词自然回退）；3) 本地 Android 模拟器与 KMP/Android 自动化模拟测试闭环。必须保留：MIT 协议与 JDK 17/Gradle 8.10.2、不引入 GPL-3.0 PipePipeExtractor、YouTube 后置、微内核与零跨域依赖、T04 不新建 Gradle 模块、Room v2 零迁移、MusicPreferences 零跨域污染、进页对外部仓库零自动联网、主仓零内嵌 .js、假200拦截/离线优先/缓存隔离/300ms防抖/统一队列/零暗箱跨平台替换及五平台 LX 全链路零回归。越界排除：YouTube 接入或占位、B 站账号登录/Cookie持久化/大会员音质、B 站发现/榜单/收藏夹导入/视频与弹幕播放、跨平台暗箱自动回退、音源配置页大重构、擅改番剧 OST 默认空源行为、Room v3 或 Go 代理音频流。
 Digest: d4e2a77c515eda8c906ee21c388d773cb8febfc1854c449142430caaabbf4424
-Approval-Digest: a30193d2b39ebcb0edc633bd3a831ed106dfb507fec681fc6594a0a9302a011c
+Approval-Digest: d4e2a77c515eda8c906ee21c388d773cb8febfc1854c449142430caaabbf4424
 
 |阶段|角色|审阅者|摘要|判断依据与反例|残余风险|结论|
 |---|---|---|---|---|---|---|
