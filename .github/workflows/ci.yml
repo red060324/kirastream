@@ -87,6 +87,99 @@ jobs:
         working-directory: apps/android
         run: gradle :core-common:desktopTest :core-common:testDebugUnitTest :core-anime:desktopTest :core-anime:testDebugUnitTest :core-music:desktopTest :core-music:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
 
+  ios-gate:
+    name: iOS Native Gate (KMP XCFramework + Simulator Tests + SwiftUI)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Cache Kotlin/Native Konan toolchains
+        uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: ${{ runner.os }}-konan-${{ hashFiles('apps/android/gradle/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-konan-
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: apps/ios/Packages/KiraIOSCore/.build
+          key: ${{ runner.os }}-spm-${{ hashFiles('apps/ios/Packages/KiraIOSCore/Package.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
+
+      - name: Check KMP Architecture Boundaries
+        run: bash .agents/skills/kirastream-kmp-architecture/scripts/check_kmp_boundaries.sh
+
+      - name: Run KMP iOS Simulator Tests and Assemble Static XCFramework
+        working-directory: apps/android
+        run: |
+          START_TS=$(date +%s)
+          gradle \
+            :core-common:iosSimulatorArm64Test \
+            :core-anime:iosSimulatorArm64Test \
+            :core-music:iosSimulatorArm64Test \
+            :shared-ios:assembleKiraStreamKitXCFramework --no-daemon
+          XCF="shared-ios/build/XCFrameworks/release/KiraStreamKit.xcframework"
+          test -d "$XCF/ios-arm64/KiraStreamKit.framework"
+          test -d "$XCF/ios-arm64-simulator/KiraStreamKit.framework"
+          echo "KMP iOS test + XCFramework duration: $(( $(date +%s) - START_TS ))s"
+
+      - name: Run Pure-Swift KiraIOSCore Unit Tests
+        working-directory: apps/ios/Packages/KiraIOSCore
+        run: |
+          START_TS=$(date +%s)
+          swift test
+          echo "KiraIOSCore swift test duration: $(( $(date +%s) - START_TS ))s"
+
+      - name: Generate Xcode Project and Run iOS 17+ Simulator XCTests
+        working-directory: apps/ios
+        run: |
+          START_TS=$(date +%s)
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+          SIM_UDID=$(python3 - <<'PY'
+          import json, subprocess, re
+          raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"])
+          data = json.loads(raw)
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              m = re.search(r"iOS-(\d+)-(\d+)", runtime)
+              if not m:
+                  continue
+              ver = (int(m.group(1)), int(m.group(2)))
+              if ver[0] < 17:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      candidates.append((ver, d["name"], d["udid"]))
+          candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+          if not candidates:
+              raise SystemExit("No available iOS 17+ iPhone Simulator found")
+          print(candidates[0][2])
+          PY
+          )
+          echo "Using iOS Simulator UDID: $SIM_UDID"
+          xcodebuild test \
+            -project KiraStreamIOS.xcodeproj \
+            -scheme KiraStreamIOS \
+            -destination "id=$SIM_UDID" \
+            CODE_SIGNING_ALLOWED=NO
+          echo "XcodeGen + xcodebuild test duration: $(( $(date +%s) - START_TS ))s"
+
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [release-plan, pre-merge-gate, android-gate]
