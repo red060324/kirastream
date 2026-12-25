@@ -2,7 +2,7 @@
 
 ## 现状和证据
 
-本计划严格承接已通过独立调研复审（`R-1`、`R-3`、`R-4`、`R-5`）与盲审范围复审（`I-1..I-8`，排除未确认延伸 `I-9`）的结论，落地在 `origin/main` `7f39e466` 基线：
+本计划严格承接已通过独立调研复审（`R-1`、`R-3`、`R-4`、`R-5`）与盲审范围复审（`I-1..I-8`，排除未确认延伸 `I-9`）的结论，落地在 `origin/main` `fb218774` 基线（完整保留 PR #74 的开放多 Provider 路由与 Bilibili 内置源隔离契约）：
 
 - **可复用核心**：
   - `:core-music` 的 `AudioResponseGuard`、`DefaultAudioResolutionPipeline`（含 5 分钟失败短缓存与脚本优先级排序）、`CrossPlatformTrackMatcher`、`MusicPreferences`（`PlatformLock` 保护的 `music_*` 独立键集）；
@@ -53,13 +53,13 @@
   - 在 `onBackendTrialClipDetected(instance, actualDurationMs)`、`onBackendPlaybackStateChanged`（位于 `if (ended) onTrackEnded()` 之前，拦截 `startPositionMs >= 60s` 直达 `STATE_ENDED`）以及 `samplePosition()` 首次拿到有效 `dur > 0L` 时统一走 `handleTrialClipDetected(instance, actualDurationMs)`；
   - `handleTrialClipDetected` 强制守卫 `instance == cur.instance && prepared && !cur.isOfflinePlayback`：
     - 若 `!wantsPlayback`（缓冲期用户已暂停）：驱逐流缓存与直链、停播、清零 `pendingTrackBinding` 与 `pendingQualitySwitch`（恢复 `activeQuality`），**绝不自动顺延或起播**；
-  - **延迟提交 `TrackSourceBinding`**：移除 `playAtIndex` 在 `start()` 前对 `resolutionPipeline.recordTrackBinding(...)` 的提前写入，改为暂存 `pendingTrackBinding(targetInstance, trackKey, scriptId, scriptVersion)`，仅在首次确认非试听播放（`onBackendPlaybackStateChanged` 收到非试听有效时长或 `onBackendIsPlayingChanged(true)`）时一次性提交并清零；命中试听或出错直接丢弃，确保试听脚本绝不污染持久化绑定。
+  - **延迟提交 `TrackSourceBinding`**：移除 `playAtIndex` 在 `start()` 前对 `resolutionPipeline.recordTrackBinding(...)` 的提前写入，改为仅对 `track.key.providerId == SourceProviderId.LX_SCRIPT` 暂存 `pendingTrackBinding(targetInstance, trackKey, scriptId, scriptVersion)`，仅在首次确认非试听播放（`onBackendPlaybackStateChanged` 收到非试听有效时长或 `onBackendIsPlayingChanged(true)`）时一次性提交并清零；命中试听、非 LX 曲目或出错均不写入，确保试听脚本与非 LX 曲目绝不污染持久化绑定。
   - **`PendingQualitySwitch` 完整回落闭环**：
     - 保存 `PendingQualitySwitch(targetInstance, originalQuality, targetQuality, positionMs, originTrack, effectiveTrack, pinnedId, pinnedVersion, manualOverrideScriptId, fallbackScriptName)`；若缓冲期内重复 `switchQuality`，保留已验证的 `originalQuality`（或忽略重入）；
     - 移除 `switchQuality()` 中 `start()` 前的 `preferences.setPreferredQuality(...)` 与 `start()` 后的 `emitNotice("已切换至 ...")`，统一延迟至首次确认非试听播放时一次性写入偏好并弹出 `"已切换至 ${targetQuality.shortBadge}"`，同时清零 `pendingQualitySwitch`（同时兼容仅回调 `onBackendIsPlayingChanged(true)` 的既有测试桩）；
     - 在 `handleTrialClipDetected` 与 `onBackendError` 命中 `pendingQualitySwitch?.targetInstance == cur.instance` 时：先立即清零 `pendingQualitySwitch`（杜绝循环回落）、仅调用 `sources.invalidate(failedSelection.identity)` **绝不调用 `reportStreamFailure`**（不连坐拉黑原音质脚本）；若 `wantsPlayback` 为真，按原 `(effectiveTrack, pinnedId, pinnedVersion, originalQuality, positionMs)` 执行**受限同源回落**（复用缓存或同源重解析，绝不跨平台换歌，回落失败则停播报错）并弹出对应轻提示（「切换音质失败（疑似试听片段），已保持 xx」或「切换音质失败，保持当前音质」）；
     - `playAtIndex` / `clearSession` / `fail` 均同步清零 `pendingQualitySwitch` 与 `pendingTrackBinding`。
-  - **普通在线起播命中试听**：驱逐 `failedSelection.identity`（清 `StreamLinks` + `MusicStreamCache`）并 `reportStreamFailure` 写入 5 分钟失败短缓存；若 `cur.manualOverrideScriptId == null && resolutionPipeline.isAutoFallbackEnabled()`，将 `(effectiveTrack.key.serialized to failedId)` 加入 `attemptedPairs` 并顺延下一同平台/跨平台候选（沿用 `MAX_CROSS_PLATFORM_CANDIDATES = 3` 有界终止）；若关顺延或手动锁源，停播并 `fail(MusicError.NetworkFailure(userMessage = "疑似仅返回试听片段（${formatTrackDuration(actualDurationMs)}），请手动换源"))`。
+  - **普通在线起播命中试听**：驱逐 `failedSelection.identity`（清 `StreamLinks` + `MusicStreamCache`）并 `reportStreamFailure` 写入 5 分钟失败短缓存；若 `cur.currentTrack?.key?.providerId == SourceProviderId.LX_SCRIPT && cur.manualOverrideScriptId == null && resolutionPipeline.isAutoFallbackEnabled()`，将 `(effectiveTrack.key.serialized to failedId)` 加入 `attemptedPairs` 并顺延下一同平台/跨平台候选（沿用 `MAX_CROSS_PLATFORM_CANDIDATES = 3` 有界终止）；若关顺延、手动锁源或非 LX 曲目（如 Bilibili），停播并 `fail(MusicError.NetworkFailure(userMessage = "疑似仅返回试听片段（${formatTrackDuration(actualDurationMs)}），请手动换源"))`。
 
 ### 3. 全屏封面双模式、五平台分栏手动换源与两阶段歌词交互（`:app` `ui/music`）
 - **全屏封面双模式 & 边到边布局（`MusicPlayerScreen.kt`、`MusicCoverImage.kt`）**：
@@ -74,7 +74,7 @@
   - 签名向后兼容扩展：`activeScriptId: String? = null`、`manualOverrideScriptId: String? = null`、`fallbackPlaybackTrack: AudioTrack? = null`、`hasPlaybackError: Boolean = false`；
   - 顶部保留同平台已装脚本区：仅当 `fallbackPlaybackTrack == null && script.id == activeScriptId` 时标「当前生效」，`script.id == manualOverrideScriptId` 标「手动锁定」，其余兼容标「当前默认」；
   - 下方 5 平台水平 Tab（`MusicPlatform.entries`），状态均以 `remember(currentTrack.key)` 隔离防切歌串台：
-    - 确定性默认 Tab 优先级：① `fallbackPlaybackTrack?.platform` 有支持脚本 → 预选该替播平台；② 否则若 `hasPlaybackError` 或原平台无支持脚本 → 预选 `MusicPlatform.entries` 中首个有支持脚本的非原平台；③ 否则（原平台正常且有脚本，或无任何他平台有支持脚本）→ 预选 `currentTrack.platform ?: MusicPlatform.WY`；
+    - 确定性默认 Tab 优先级：① `fallbackPlaybackTrack?.platform` 有支持脚本 → 预选该替播平台；② 否则若 `hasPlaybackError` 或原平台无支持脚本（含 `currentTrack.platform == null` 的非五平台曲目如 Bilibili，自动隐藏顶部同平台脚本区并安全预选首个有脚本五平台） → 预选 `MusicPlatform.entries` 中首个有支持脚本的非原平台；③ 否则（原平台正常且有脚本，或无任何他平台有支持脚本）→ 预选 `currentTrack.platform ?: MusicPlatform.WY`；
     - 各 Tab 标示本机脚本可用状态；按选中 Tab 调用 `catalogService.searchPlatformPage(selectedPlatform, query, page = 1, limit = 10)`，仅在 `result.error == null` 时缓存该平台结果（来回切 Tab 零重复请求），失败展示脱敏错误与单 Tab 原地「重试」按钮，协程取消在 `finally` 复位加载态；
     - 候选行展示 `MusicCoverImage`、歌名、歌手、专辑名与 `formatTrackDuration(durationMs)`（`<= 0L` 显 `--:--`）；仅当 `track.key == currentTrack.key` 时禁用点击并标「当前曲目」（不禁用 `fallbackPlaybackTrack.key`）；
   - 严守 `I-9` 非目标边界：不包含可编辑搜索词框、「近期失败」徽标或「恢复自动换源」按钮。

@@ -3,7 +3,7 @@
 Kind: feature
 Risk: high
 Branch: feat/music-player-ux-and-source-switch
-Base: 7f39e466d10186858ecce716305960109ba410e4
+Base: fb218774afaba437f2c78ad606a3c671c25891e5
 
 |来源 ID|性质|原话或约束|出处|
 |---|---|---|---|
@@ -89,25 +89,25 @@ Base: 7f39e466d10186858ecce716305960109ba410e4
 
 |证据 ID|类型|位置|版本或环境|输入与操作|实际观察|
 |---|---|---|---|---|---|
-|E-1|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/data/music/KiraMusicService.kt#L157-L195|Base|审阅 `playResolvedSource` 与 `STATE_READY` 回调链|预设 `playWhenReady=true` 且在 `STATE_READY` 零时长校验即先 `cache?.confirmAudio(customCacheKey)`，再调 `onBackendPlaybackStateChanged`|
-|E-2|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/data/music/MusicPlaybackController.kt#L947-L961|Base|审阅 `onBackendPlaybackStateChanged` 实现|当 `durationMs > 0L` 时无条件覆盖 `cur.durationMs`，无试听截断判定与自动换源|
-|E-3|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/data/music/MusicPlaybackController.kt#L1614-L1655|Base|审阅 `start()` 与 200ms 轮询 `samplePosition()`|`samplePosition()` 同样用 `backend.currentDurationMs()` 覆盖 `state.durationMs`；`backend.playMedia` 传 `originTrack` 而非 `playbackTrack`|
-|E-4|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/data/music/MusicStreamRequest.kt#L42-L45|Base|审阅播放响应 `Content-Type` 守卫|仅按 `AudioResponseGuard.isRejectedContentType` 拒收非音频 MIME，合法音频直放行|
-|E-5|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/data/music/MusicStreamCache.kt#L218-L249|Base|审阅前 64B 魔数嗅探与分片写入|仅拦截文本签名，并在 `STATE_READY` 前向未确认条目写入流分片|
-|E-6|源码|apps/android/core-music/src/commonMain/kotlin/io/github/red060324/kirastream/music/catalog/MgCatalogPlatform.kt#L35-L42|Base|审阅咪咕搜索接口与 `parseSong` 时长解析|调用 `search_all.do`，`#L213` 在无 `duration` 字段时解析恒为 `0L`|
-|E-7|源码|apps/android/core-music/src/commonMain/kotlin/io/github/red060324/kirastream/music/provider/CrossPlatformTrackMatcher.kt#L77-L125|Base|审阅跨平台匹配时长护栏与排序|单边 `0L` 跳过 15s 护栏且设 `durationGap = 0L`，虽少 `durationBonus`（0..15），在平局或分差小场景可凭 `durationGap = 0L` 优先|
+|E-1|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/data/music/KiraMusicService.kt#L157-L195|7f39e466|审阅 `playResolvedSource` 与 `STATE_READY` 回调链|预设 `playWhenReady=true` 且在 `STATE_READY` 零时长校验即先 `cache?.confirmAudio(customCacheKey)`，再调 `onBackendPlaybackStateChanged`|
+|E-2|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/data/music/MusicPlaybackController.kt#L947-L961|7f39e466|审阅 `onBackendPlaybackStateChanged` 实现|当 `durationMs > 0L` 时无条件覆盖 `cur.durationMs`，无试听截断判定与自动换源|
+|E-3|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/data/music/MusicPlaybackController.kt#L1614-L1655|7f39e466|审阅 `start()` 与 200ms 轮询 `samplePosition()`|`samplePosition()` 同样用 `backend.currentDurationMs()` 覆盖 `state.durationMs`；`backend.playMedia` 传 `originTrack` 而非 `playbackTrack`|
+|E-4|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/data/music/MusicStreamRequest.kt#L42-L45|7f39e466|审阅播放响应 `Content-Type` 守卫|仅按 `AudioResponseGuard.isRejectedContentType` 拒收非音频 MIME，合法音频直放行|
+|E-5|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/data/music/MusicStreamCache.kt#L218-L249|7f39e466|审阅前 64B 魔数嗅探与分片写入|仅拦截文本签名，并在 `STATE_READY` 前向未确认条目写入流分片|
+|E-6|源码|apps/android/core-music/src/commonMain/kotlin/io/github/red060324/kirastream/music/catalog/MgCatalogPlatform.kt#L35-L42|7f39e466|审阅咪咕搜索接口与 `parseSong` 时长解析|调用 `search_all.do`，`#L213` 在无 `duration` 字段时解析恒为 `0L`|
+|E-7|源码|apps/android/core-music/src/commonMain/kotlin/io/github/red060324/kirastream/music/provider/CrossPlatformTrackMatcher.kt#L77-L125|7f39e466|审阅跨平台匹配时长护栏与排序|单边 `0L` 跳过 15s 护栏且设 `durationGap = 0L`，虽少 `durationBonus`（0..15），在平局或分差小场景可凭 `durationGap = 0L` 优先|
 |E-8|实验|evidence/five-platform-probe-20261226.md|2026-12-26 macOS 实网对照与截图记录|以「王力宏 落叶归根」探测 5 平台目录并核对用户两张网易云歌词截图|WY 原版 `st=-200`、Live 受限，TX/KW/KG/MG 均有原版且 MG 无时长字段；截图显示滑动仅细线、停驻现轻量窄底条|
-|E-9|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/ui/music/MusicPlayerSheets.kt#L241-L370|Base|审阅 `ManualSourceSwitchSheet` 实现|平铺混合 5 平台（WY 排最前）、缺专辑与时长、无平台 Tab、无搜索词编辑、无脚本状态与一键恢复自动换源|
-|E-10|源码|apps/android/core-music/src/commonMain/kotlin/io/github/red060324/kirastream/music/provider/AudioResolutionPipeline.kt#L125-L165|Base|审阅失败缓存与脚本排序（配合 `#L425-L465`）|`failureExpirations` 私有未暴露给 UI；`buildOrderedPlatformScripts` 优先使用持久化的 `TrackSourceBinding`|
-|E-11|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/data/music/MusicPlaybackController.kt#L800-L875|Base|审阅 `switchQuality`、`switchCurrentTrackScript` 与 `switchCurrentTrackCandidate`|`switchCurrentTrackScript` 成功后持久化单曲绑定；`switchQuality` 经 `start()` 切质|
+|E-9|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/ui/music/MusicPlayerSheets.kt#L241-L370|7f39e466|审阅 `ManualSourceSwitchSheet` 实现|平铺混合 5 平台（WY 排最前）、缺专辑与时长、无平台 Tab、无搜索词编辑、无脚本状态与一键恢复自动换源|
+|E-10|源码|apps/android/core-music/src/commonMain/kotlin/io/github/red060324/kirastream/music/provider/AudioResolutionPipeline.kt#L125-L165|7f39e466|审阅失败缓存与脚本排序（配合 `#L425-L465`）|`failureExpirations` 私有未暴露给 UI；`buildOrderedPlatformScripts` 优先使用持久化的 `TrackSourceBinding`|
+|E-11|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/data/music/MusicPlaybackController.kt#L800-L875|7f39e466|审阅 `switchQuality`、`switchCurrentTrackScript` 与 `switchCurrentTrackCandidate`|`switchCurrentTrackScript` 成功后持久化单曲绑定；`switchQuality` 经 `start()` 切质|
 |E-12|外部|https://github.com/lyswhut/lx-music-mobile/blob/master/src/screens/Home/Views/Mylist/MusicList/MusicToggleModal.tsx|2026-12-26|读取 LX Music 手动换源弹窗源码|采用多平台 Tab（保留原平台并禁用同 ID），展示歌名/歌手/专辑/时长|
 |E-13|外部|https://github.com/lyswhut/lx-music-mobile/blob/master/src/utils/musicSdk/mg/musicSearch.js|2026-12-26|读取 LX Music 咪咕搜索源码|旧版 `search_all.do`（`interval: null`）已注释，现行改用带签名的 `jadeite.migu.cn/music_search/v3/search/searchAll` 解析 `data.duration`|
 |E-14|外部|https://github.com/algerkong/AlgerMusicPlayer/blob/main/src/renderer/components/player/ReparsePopover.vue|2026-12-26|读取 AlgerMusicPlayer 单曲换源浮层源码|展示单曲各源可用性/当前源/解析中状态及一键清除自定义源恢复自动解析（不含失败历史徽标）|
 |E-15|外部|https://github.com/algerkong/AlgerMusicPlayer/blob/main/src/renderer/services/musicSource/mediaProbe.ts|2026-12-26|读取 AlgerMusicPlayer 媒体时长探针与 `resolver.ts` 源码|使用播前 `<audio preload="metadata">` 探针与对称 `±3s` 容差拒收试听流并顺延下一源|
 |E-16|外部|https://github.com/maotoumao/MusicFree/blob/master/src/core/player/sourceResolver.ts|2026-12-26|读取 MusicFree 音源解析器源码|对降级/替代流隔离标记，防止非精确流污染精确缓存|
-|E-17|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/ui/music/MusicPlayerScreen.kt#L95-L355|Base|审阅 `MusicPlayerScreen` 签名、封面舞台与 `#L495-L505` 离线引导|未直接传 `MusicPreferences`；仅居中卡片封面且 `if (showLyrics)` 硬切；跨平台替播态引导用户通过「更多 → 换源」手切以离线下载|
-|E-18|源码|apps/android/core-music/src/commonMain/kotlin/io/github/red060324/kirastream/music/port/MusicPorts.kt#L441-L452|Base|审阅 `MusicPreferences.ALL_KEYS` 定义|当前为 9 个 `music_*` 键，尚无全屏封面偏好键|
-|E-19|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/ui/music/MusicLyricsView.kt#L212-L360|Base|审阅歌词列表层级点击、活跃行样式、定位条与 `MusicPlayerLyricsUxTest.kt#L171-L216`|前景 `LazyColumn` 挡住 `lyrics_blank_tap_area`；活跃行无缩放动画；定位框全程常驻 `76dp` 重边框底块|
+|E-17|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/ui/music/MusicPlayerScreen.kt#L95-L355|7f39e466|审阅 `MusicPlayerScreen` 签名、封面舞台与 `#L495-L505` 离线引导|未直接传 `MusicPreferences`；仅居中卡片封面且 `if (showLyrics)` 硬切；跨平台替播态引导用户通过「更多 → 换源」手切以离线下载|
+|E-18|源码|apps/android/core-music/src/commonMain/kotlin/io/github/red060324/kirastream/music/port/MusicPorts.kt#L441-L452|7f39e466|审阅 `MusicPreferences.ALL_KEYS` 定义|当前为 9 个 `music_*` 键，尚无全屏封面偏好键|
+|E-19|源码|apps/android/app/src/main/java/io/github/red060324/kirastream/ui/music/MusicLyricsView.kt#L212-L360|7f39e466|审阅歌词列表层级点击、活跃行样式、定位条与 `MusicPlayerLyricsUxTest.kt#L171-L216`|前景 `LazyColumn` 挡住 `lyrics_blank_tap_area`；活跃行无缩放动画；定位框全程常驻 `76dp` 重边框底块|
 
 |结论 ID|确认程度|结论|证据 ID|反证或下一步|影响决策|
 |---|---|---|---|---|---|
