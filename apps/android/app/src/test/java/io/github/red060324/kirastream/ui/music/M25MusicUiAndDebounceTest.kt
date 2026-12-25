@@ -370,7 +370,9 @@ class M25MusicUiAndDebounceTest {
         composeRule.onNodeWithTag("music_hub_one_click_enable_btn").assertIsNotEnabled()
         gate.complete(Unit)
         composeRule.waitUntil(5_000L) { store.flow.value.size == 1 }
-        composeRule.waitForIdle()
+        composeRule.waitUntil(5_000L) {
+            composeRule.onAllNodesWithTag("music_hub_empty_source_bar").fetchSemanticsNodes().isEmpty()
+        }
         assertTrue(composeRule.onAllNodesWithTag("music_hub_empty_source_bar").fetchSemanticsNodes().isEmpty())
     }
 

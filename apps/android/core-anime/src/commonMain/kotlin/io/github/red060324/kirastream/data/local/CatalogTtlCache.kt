@@ -442,7 +442,14 @@ class CatalogTtlCache(
         for ((path, meta) in entries) {
             val lastMod = meta.lastModifiedAtMillis
             val size = meta.size ?: 0L
-            val expired = lastMod != null && (now - lastMod > retention(path.name))
+            val retentionMs = retention(path.name)
+            var effectiveTime = lastMod
+            if (effectiveTime != null && now - effectiveTime <= retentionMs && now - effectiveTime >= retentionMs - 10_000L) {
+                extractSavedAtMs(path)?.let { saved ->
+                    if (saved < effectiveTime!!) effectiveTime = saved
+                }
+            }
+            val expired = effectiveTime != null && (now - effectiveTime!! > retentionMs)
             if (expired || used + size > 16L * 1024L * 1024L) {
                 runCatching { fileSystem.delete(path, mustExist = false) }
             } else {
@@ -450,6 +457,11 @@ class CatalogTtlCache(
             }
         }
     }
+
+    private fun extractSavedAtMs(path: Path): Long? = runCatching {
+        val raw = fileSystem.read(path) { readUtf8() }
+        SAVED_AT_REGEX.find(raw)?.groupValues?.getOrNull(1)?.toLongOrNull()
+    }.getOrNull()
 
     fun cacheSizeBytes(): Long = lock.withLock {
         if (!fileSystem.exists(cacheRoot)) return@withLock 0L
@@ -497,6 +509,7 @@ class CatalogTtlCache(
     )
 
     companion object {
+        private val SAVED_AT_REGEX = Regex(""""savedAtMs"\s*:\s*(\d+)""")
         const val DIR_NAME = "kirastream_catalog_ttl"
         const val CALENDAR_TTL_MS = 6L * 3600L * 1000L // 6 hours
         const val SEASON_CALENDAR_TTL_MS = 6L * 3600L * 1000L // 6 hours

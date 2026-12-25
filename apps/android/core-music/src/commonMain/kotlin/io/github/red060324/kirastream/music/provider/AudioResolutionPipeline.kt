@@ -503,7 +503,7 @@ class DefaultAudioResolutionPipeline(
         val scripts = scriptStore.getScripts()
         if (scripts.isEmpty()) return false
         if (preferences.isAutoFallbackEnabled()) {
-            return scripts.any { it.supportsPlatform(track.key.sourceCode) }
+            return scripts.any { it.supportedPlatformCodes.isNotEmpty() }
         }
         val primary = resolvePrimaryScript(scripts)
         if (primary != null && primary.supportsPlatform(track.key.sourceCode)) return true

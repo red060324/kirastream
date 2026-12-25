@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-labelledby="kira-icon-title">
+  <title id="kira-icon-title">KiraStream App Icon</title>
+  <defs>
+    <linearGradient id="kira-bg" x1="64" y1="40" x2="960" y2="984" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EAF2FF"/>
+    </linearGradient>
+    <linearGradient id="kira-top" x1="248" y1="164" x2="920" y2="584" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#124BC4"/>
+      <stop offset="100%" stop-color="#1D75E6"/>
+    </linearGradient>
+    <linearGradient id="kira-low" x1="248" y1="500" x2="920" y2="872" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2894F2"/>
+      <stop offset="100%" stop-color="#43BEF8"/>
+    </linearGradient>
+    <clipPath id="kira-mark-clip">
+      <path clip-rule="evenodd" d="M 248.00 254.00 C 248.00 170.00 296.00 143.00 368.00 179.00 L 848.00 425.00 C 938.00 470.00 938.00 554.00 848.00 599.00 L 368.00 845.00 C 296.00 881.00 248.00 854.00 248.00 770.00 Z M 476.00 350.00 C 450.50 484.46 450.50 484.46 326.00 512.00 C 450.50 539.54 450.50 539.54 476.00 674.00 C 501.50 539.54 501.50 539.54 626.00 512.00 C 501.50 484.46 501.50 484.46 476.00 350.00 Z"/>
+    </clipPath>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#kira-bg)"/>
+  <g clip-path="url(#kira-mark-clip)">
+    <rect x="160" y="100" width="760" height="824" fill="url(#kira-top)"/>
+    <path d="M 200.00 614.00 C 404.00 608.00 548.00 428.00 956.00 500.00 L 956.00 932.00 L 200.00 932.00 Z" fill="url(#kira-low)"/>
+  </g>
+</svg>

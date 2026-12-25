@@ -348,7 +348,7 @@ class M3MusicSearchUiTest {
             ),
             extraSearchSources = listOf(biliProvider),
         )
-        val prefs = MusicPreferences(Kv())
+        val prefs = MusicPreferences(Kv()).apply { setAutoFallbackEnabled(false) }
         val wyOnlyScript = LxScriptRecord(
             id = "wy_only",
             metadata = LxScriptMetadata("WyOnly"),

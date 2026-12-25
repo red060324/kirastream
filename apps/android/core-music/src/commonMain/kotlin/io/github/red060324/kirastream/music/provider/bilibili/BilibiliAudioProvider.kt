@@ -144,10 +144,14 @@ class BilibiliAudioProvider(
     override suspend fun supportedQualities(sourceCode: String): List<AudioQuality> =
         if (sourceCode.equals(SOURCE_CODE, ignoreCase = true)) SUPPORTED_QUALITIES else emptyList()
 
-    override suspend fun searchTracks(query: String, limit: Int): List<AudioTrack> {
+    override suspend fun searchTracks(query: String, limit: Int): List<AudioTrack> =
+        searchTracks(query = query, limit = limit, page = 1)
+
+    override suspend fun searchTracks(query: String, limit: Int, page: Int): List<AudioTrack> {
         val clean = query.trim()
         if (clean.isEmpty()) return emptyList()
         val pageSize = limit.coerceIn(1, 50)
+        val safePage = page.coerceAtLeast(1)
 
         var staleMixinKey: String? = null
         for (attempt in 0..1) {
@@ -156,7 +160,7 @@ class BilibiliAudioProvider(
                 params = mapOf(
                     "search_type" to "video",
                     "keyword" to clean,
-                    "page" to "1",
+                    "page" to safePage.toString(),
                     "page_size" to pageSize.toString(),
                 ),
                 mixinKey = session.mixinKey,

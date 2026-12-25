@@ -1,0 +1,39 @@
+# QuickJS-kt 1.0.0-alpha13 iOS CInterop Artifact Audit
+Date: 2026-12-24
+Artifact: io.github.dokar3:quickjs-kt:1.0.0-alpha13 (resolved from local Gradle cache)
+
+## 1. quickjs-kt-iosarm64 cinterop klib
+File: quickjs-kt-iosarm64/1.0.0-alpha13/.../quickjs-cinterop-quickjs.klib
+Key entries:
+- default/targets/ios_arm64/native/cstubs.bc (80,480 bytes)
+- default/targets/ios_arm64/included/libquickjs_ios_aarch64.a (2,396,072 bytes)
+- default/linkdata/package_quickjs/{0..3}_quickjs.knm
+Manifest highlights:
+- builtins_platform=NATIVE
+- compiler_version=2.0.0
+- depends=stdlib org.jetbrains.kotlin.native.platform.posix
+- interop=true
+- native_targets=ios_arm64
+- package=quickjs
+- staticLibraries.ios_arm64=libquickjs_ios_aarch64.a
+- unique_name=quickjs-kt\:quickjs-cinterop-quickjs
+
+## 2. quickjs-kt-iossimulatorarm64 cinterop klib
+File: quickjs-kt-iossimulatorarm64/1.0.0-alpha13/.../quickjs-cinterop-quickjs.klib
+Key entries:
+- default/targets/ios_simulator_arm64/native/cstubs.bc (80,496 bytes)
+- default/targets/ios_simulator_arm64/included/libquickjs_ios_simulator_aarch64.a (2,393,344 bytes)
+Manifest highlights:
+- builtins_platform=NATIVE
+- compiler_version=2.0.0
+- depends=stdlib org.jetbrains.kotlin.native.platform.posix
+- interop=true
+- native_targets=ios_simulator_arm64
+- package=quickjs
+- staticLibraries.ios_simulator_arm64=libquickjs_ios_simulator_aarch64.a
+
+## 3. Observation Summary
+- quickjs-kt 1.0.0-alpha13 ships precompiled static libraries (.a) for both ios_arm64 and ios_simulator_arm64 inside its Kotlin/Native CInterop klib (zero JNI dependency on iOS).
+- Therefore :core-music compiles QuickJsSandboxAdapter directly for iOS targets without custom CInterop.
+- However, linking the static .a into a final XCFramework or iOS test binary requires Xcode/iOS SDK (verified by Experiment B in toolchain-and-klib-probe.txt).
+- Note on QuickJsSandboxAdapter.kt#L63-L125: QuickJsRuntimeFactory contains a JNI _clear_java_vm_cache() re-anchor workaround that instantiates an extra idle QuickJs runtime on close when liveInstances > 0; on iOS Native (non-JNI), its runtime behavior should be guarded or verified on macOS CI iosSimulatorArm64Test.

@@ -17,17 +17,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.runtime.mutableStateMapOf
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.ensureActive
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -38,8 +37,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -60,12 +61,27 @@ import io.github.red060324.kirastream.music.port.LxScriptStore
 import io.github.red060324.kirastream.music.provider.MusicHttpGuard
 import io.github.red060324.kirastream.music.provider.OneClickRecommendedSourceUseCase
 import io.github.red060324.kirastream.ui.designsystem.KiraStateView
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 private enum class MusicHubTab(val label: String) {
     DISCOVER("发现"),
     CHARTS("榜单"),
 }
+
+private const val DISCOVER_PAGE_SIZE: Int = 18
+private const val MAX_DISCOVER_PAGE: Int = 10
+
+private data class DiscoverPlatformState(
+    val items: List<MusicDiscoverPlaylist> = emptyList(),
+    val page: Int = 1,
+    val hasMore: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val loadMoreError: String? = null,
+    val pendingRefreshPage: Int? = null,
+)
 
 @Composable
 fun MusicHubScreen(
@@ -81,6 +97,7 @@ fun MusicHubScreen(
     var activeTab by rememberSaveable { mutableStateOf(MusicHubTab.DISCOVER) }
     var selectedPlatform by rememberSaveable { mutableStateOf(MusicPlatform.WY) }
     var reloadNonce by remember { mutableIntStateOf(0) }
+    var requestedPage by remember { mutableIntStateOf(1) }
     val scope = rememberCoroutineScope()
     val installedScripts = if (scriptStore != null) {
         scriptStore.observeScripts().collectAsStateWithLifecycle(initialValue = emptyList()).value
@@ -91,22 +108,106 @@ fun MusicHubScreen(
     var isEnablingRecommended by remember { mutableStateOf(false) }
     var enableError by remember { mutableStateOf<String?>(null) }
 
-    val cache = remember(catalogService) { mutableStateMapOf<MusicPlatform, List<MusicDiscoverPlaylist>>() }
+    val discoverStates = remember(catalogService) { mutableStateMapOf<MusicPlatform, DiscoverPlatformState>() }
+    var loadMoreJob by remember { mutableStateOf<Job?>(null) }
+    var loadMoreGeneration by remember { mutableIntStateOf(0) }
+
+    fun cancelLoadMoreAndReset() {
+        loadMoreGeneration++
+        loadMoreJob?.cancel()
+        loadMoreJob = null
+        discoverStates.keys.toList().forEach { key ->
+            val st = discoverStates[key]
+            if (st != null && st.isLoadingMore) {
+                discoverStates[key] = st.copy(isLoadingMore = false)
+            }
+        }
+    }
+
     val discovering = activeTab == MusicHubTab.DISCOVER
-    val discoverPlaylists = if (discovering) cache[selectedPlatform].orEmpty() else emptyList()
     val platform = selectedPlatform
+    val currentDiscoverState = if (discovering) discoverStates[platform] ?: DiscoverPlatformState() else DiscoverPlatformState()
+    val discoverPlaylists = currentDiscoverState.items
     var charts by remember(platform, activeTab) { mutableStateOf<List<MusicChartSummary>>(emptyList()) }
     var isLoading by remember(platform, activeTab, reloadNonce) { mutableStateOf(true) }
     var errorMessage by remember(platform, activeTab, reloadNonce) { mutableStateOf<String?>(null) }
 
     val miniPlayerPadding = LocalMiniPlayerBottomPadding.current
 
+    fun triggerLoadMore(targetPlatform: MusicPlatform) {
+        val st = discoverStates[targetPlatform] ?: return
+        if (!st.hasMore || st.isLoadingMore || st.page >= MAX_DISCOVER_PAGE) return
+        val nextPage = st.page + 1
+        val gen = ++loadMoreGeneration
+        loadMoreJob?.cancel()
+        discoverStates[targetPlatform] = st.copy(isLoadingMore = true, loadMoreError = null)
+        loadMoreJob = scope.launch {
+            try {
+                val more = catalogService.fetchDiscoverPlaylists(
+                    platform = targetPlatform,
+                    limit = DISCOVER_PAGE_SIZE,
+                    page = nextPage,
+                )
+                ensureActive()
+                if (gen != loadMoreGeneration || selectedPlatform != targetPlatform || activeTab != MusicHubTab.DISCOVER) {
+                    return@launch
+                }
+                val latest = discoverStates[targetPlatform] ?: return@launch
+                val existingIds = latest.items.mapTo(hashSetOf()) { it.id }
+                val fresh = more.filter { existingIds.add(it.id) }
+                val hasMore = fresh.isNotEmpty() && more.size >= DISCOVER_PAGE_SIZE && nextPage < MAX_DISCOVER_PAGE
+                discoverStates[targetPlatform] = latest.copy(
+                    items = latest.items + fresh,
+                    page = if (fresh.isNotEmpty()) nextPage else latest.page,
+                    hasMore = hasMore,
+                    isLoadingMore = false,
+                    loadMoreError = null,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                if (gen != loadMoreGeneration) return@launch
+                val latest = discoverStates[targetPlatform] ?: return@launch
+                discoverStates[targetPlatform] = latest.copy(
+                    isLoadingMore = false,
+                    loadMoreError = err.message ?: "加载更多失败",
+                )
+            }
+        }
+    }
+
     LaunchedEffect(catalogService, activeTab, platform, reloadNonce) {
+        cancelLoadMoreAndReset()
+        val targetPage = requestedPage.coerceAtLeast(1)
         try {
             if (discovering) {
-                val cards = catalogService.fetchDiscoverPlaylists(platform)
+                var actualPage = targetPage
+                var cards = catalogService.fetchDiscoverPlaylists(
+                    platform = platform,
+                    limit = DISCOVER_PAGE_SIZE,
+                    page = actualPage,
+                )
                 ensureActive()
-                cache[platform] = cards
+                // Exact multiple-of-18 tail page on explicit refresh (page > 1): auto-wrap once to page 1.
+                // Page 1 empty strictly clears old cards per F-1 (preserving MusicDiscoverRefreshTest).
+                if (cards.isEmpty() && actualPage > 1) {
+                    actualPage = 1
+                    cards = catalogService.fetchDiscoverPlaylists(
+                        platform = platform,
+                        limit = DISCOVER_PAGE_SIZE,
+                        page = 1,
+                    )
+                    ensureActive()
+                }
+                val hasMore = cards.size >= DISCOVER_PAGE_SIZE && actualPage < MAX_DISCOVER_PAGE
+                discoverStates[platform] = DiscoverPlatformState(
+                    items = cards,
+                    page = actualPage,
+                    hasMore = hasMore,
+                    isLoadingMore = false,
+                    loadMoreError = null,
+                    pendingRefreshPage = null,
+                )
             } else {
                 val result = catalogService.fetchCharts(platform)
                 ensureActive()
@@ -116,6 +217,13 @@ fun MusicHubScreen(
             throw cancelled
         } catch (err: Exception) {
             ensureActive()
+            if (discovering) {
+                val prev = discoverStates[platform]
+                discoverStates[platform] = (prev ?: DiscoverPlatformState()).copy(
+                    isLoadingMore = false,
+                    pendingRefreshPage = targetPage,
+                )
+            }
             errorMessage = err.message ?: "${platform.displayName}加载失败"
         }
         isLoading = false
@@ -146,14 +254,29 @@ fun MusicHubScreen(
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier
-                            .clickable { activeTab = tab }
+                            .clickable {
+                                if (activeTab != tab) {
+                                    cancelLoadMoreAndReset()
+                                    requestedPage = 1
+                                    activeTab = tab
+                                }
+                            }
                             .testTag("music_hub_tab_${tab.name.lowercase()}"),
                     )
                 }
             }
             if (discovering) {
                 IconButton(
-                    onClick = { reloadNonce++ },
+                    onClick = {
+                        cancelLoadMoreAndReset()
+                        val st = discoverStates[platform]
+                        requestedPage = if (st != null && st.hasMore && st.page < MAX_DISCOVER_PAGE) {
+                            st.page + 1
+                        } else {
+                            1
+                        }
+                        reloadNonce++
+                    },
                     enabled = !isLoading,
                     modifier = Modifier.testTag("music_discover_refresh"),
                 ) {
@@ -180,12 +303,18 @@ fun MusicHubScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.padding(bottom = 8.dp),
         ) {
-            items(MusicPlatform.entries, key = { it.code }) { platform ->
+            items(MusicPlatform.entries, key = { it.code }) { itemPlatform ->
                 FilterChip(
-                    selected = selectedPlatform == platform,
-                    onClick = { selectedPlatform = platform },
-                    label = { Text(platform.displayName) },
-                    modifier = Modifier.testTag("music_hub_platform_${platform.code}"),
+                    selected = selectedPlatform == itemPlatform,
+                    onClick = {
+                        if (selectedPlatform != itemPlatform) {
+                            cancelLoadMoreAndReset()
+                            requestedPage = 1
+                            selectedPlatform = itemPlatform
+                        }
+                    },
+                    label = { Text(itemPlatform.displayName) },
+                    modifier = Modifier.testTag("music_hub_platform_${itemPlatform.code}"),
                 )
             }
         }
@@ -228,7 +357,13 @@ fun MusicHubScreen(
             Text(
                 text = if (isLoading) "正在刷新…" else "刷新失败，显示上次结果 · 点击重试",
                 style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.clickable(enabled = !isLoading) { reloadNonce++ }.padding(16.dp),
+                modifier = Modifier
+                    .clickable(enabled = !isLoading) {
+                        cancelLoadMoreAndReset()
+                        requestedPage = discoverStates[platform]?.pendingRefreshPage ?: 1
+                        reloadNonce++
+                    }
+                    .padding(16.dp),
             )
         }
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -242,7 +377,11 @@ fun MusicHubScreen(
                         title = "${selectedPlatform.displayName}暂不可用",
                         subtitle = errorMessage!!,
                         actionLabel = "重试",
-                        onAction = { reloadNonce++ },
+                        onAction = {
+                            cancelLoadMoreAndReset()
+                            requestedPage = discoverStates[platform]?.pendingRefreshPage ?: 1
+                            reloadNonce++
+                        },
                         modifier = Modifier.align(Alignment.Center),
                     )
                 }
@@ -250,7 +389,34 @@ fun MusicHubScreen(
                     Text("暂无推荐歌单", modifier = Modifier.align(Alignment.Center))
                 }
                 discovering -> {
+                    val gridState = rememberLazyGridState()
+                    LaunchedEffect(platform, reloadNonce, discoverPlaylists.firstOrNull()?.id) {
+                        if (!isLoading && discoverPlaylists.isNotEmpty()) {
+                            gridState.scrollToItem(0)
+                        }
+                    }
+                    val shouldLoadMore by remember(platform, currentDiscoverState, isLoading) {
+                        derivedStateOf {
+                            if (isLoading || !currentDiscoverState.hasMore ||
+                                currentDiscoverState.isLoadingMore ||
+                                currentDiscoverState.loadMoreError != null ||
+                                currentDiscoverState.items.isEmpty()
+                            ) {
+                                return@derivedStateOf false
+                            }
+                            val layout = gridState.layoutInfo
+                            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: return@derivedStateOf false
+                            layout.totalItemsCount > 0 && lastVisible >= layout.totalItemsCount - 4
+                        }
+                    }
+                    LaunchedEffect(shouldLoadMore, platform, currentDiscoverState.page) {
+                        if (shouldLoadMore) {
+                            triggerLoadMore(platform)
+                        }
+                    }
+
                     LazyVerticalGrid(
+                        state = gridState,
                         columns = GridCells.Adaptive(minSize = 112.dp),
                         contentPadding = PaddingValues(
                             start = 16.dp,
@@ -260,7 +426,9 @@ fun MusicHubScreen(
                         ),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("music_discover_grid"),
                     ) {
                         items(discoverPlaylists, key = { "${it.sourceCode}_${it.id}" }) { pl ->
                             Column(
@@ -286,6 +454,56 @@ fun MusicHubScreen(
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                            }
+                        }
+
+                        if (currentDiscoverState.isLoadingMore ||
+                            currentDiscoverState.loadMoreError != null ||
+                            (!currentDiscoverState.hasMore && discoverPlaylists.size >= DISCOVER_PAGE_SIZE)
+                        ) {
+                            item(span = { GridItemSpan(maxLineSpan) }, key = "discover_footer") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 12.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    when {
+                                        currentDiscoverState.isLoadingMore -> {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                modifier = Modifier.testTag("music_discover_loading_more"),
+                                            ) {
+                                                CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                                Text(
+                                                    text = "正在加载更多…",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                        currentDiscoverState.loadMoreError != null -> {
+                                            Text(
+                                                text = "加载更多失败 · 点击重试",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier
+                                                    .clickable { triggerLoadMore(platform) }
+                                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                                    .testTag("music_discover_load_more_retry"),
+                                            )
+                                        }
+                                        else -> {
+                                            Text(
+                                                text = "已加载全部歌单",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.testTag("music_discover_end_footer"),
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

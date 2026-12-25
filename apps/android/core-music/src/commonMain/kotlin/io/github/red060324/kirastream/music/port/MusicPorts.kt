@@ -73,6 +73,9 @@ interface MusicSearchSource {
     val displayName: String
 
     suspend fun searchTracks(query: String, limit: Int = 20): List<AudioTrack>
+
+    suspend fun searchTracks(query: String, limit: Int = 20, page: Int): List<AudioTrack> =
+        if (page <= 1) searchTracks(query, limit) else emptyList()
 }
 
 data class LxScriptValidationResult(
@@ -133,6 +136,8 @@ interface MusicCryptoPort {
 }
 
 expect fun createPlatformMusicCrypto(): MusicCryptoPort
+
+internal expect val needsJniReanchorWorkaround: Boolean
 
 interface SingleThreadJsDispatcher {
     val dispatcher: CoroutineDispatcher
