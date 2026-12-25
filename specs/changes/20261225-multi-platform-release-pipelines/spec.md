@@ -3,7 +3,7 @@
 Format: 2
 Spec ID: 20261225-multi-platform-release-pipelines
 Tier: Full
-Status: APPROVED
+Status: IMPLEMENTED
 Branch: chore/multi-platform-release-pipelines
 Base: 92dd4ff66f2e45687d8985b970b23590cd76ea50
 
