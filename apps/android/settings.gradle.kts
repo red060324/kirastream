@@ -21,4 +21,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "KiraStream"
-include(":app", ":core-common", ":core-anime", ":core-music")
+include(":app", ":core-common", ":core-anime", ":core-music", ":shared-ios")
