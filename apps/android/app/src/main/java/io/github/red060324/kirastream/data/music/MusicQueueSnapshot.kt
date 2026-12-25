@@ -71,8 +71,8 @@ internal data class MusicQueueSnapshot(
             position = s.positionMs,
             mode = s.playMode,
             quality = s.activeQuality,
-            scriptId = s.activeScriptId,
-            scriptVersion = s.scriptVersion,
+            scriptId = if (s.fallbackPlaybackTrack == null) s.activeScriptId else null,
+            scriptVersion = if (s.fallbackPlaybackTrack == null) s.scriptVersion else null,
             queueContextId = sanitizeContextId(s.queueContextId),
         )
     }
