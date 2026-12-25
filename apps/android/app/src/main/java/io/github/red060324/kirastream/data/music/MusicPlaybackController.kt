@@ -1429,17 +1429,21 @@ class MusicPlaybackController(
                                     scriptVersion = candidateSel.ref.version,
                                 )
                             }
-                            start(track, track, stream, candidateSel, startPositionMs, manualOverrideScriptId)
-                            if (triggeredFallback && !suppressFallbackNotice) {
-                                emitNotice("主源不可用，已由「${candidateSel.scriptName}」播放")
+                            val fallbackNotice = if (triggeredFallback && !suppressFallbackNotice) {
+                                "主源不可用，已由「${candidateSel.scriptName}」播放"
+                            } else {
+                                null
                             }
+                            start(track, track, stream, candidateSel, startPositionMs, manualOverrideScriptId, fallbackNotice)
                         } else {
                             val effectivePos = clampedStartPosition(targetTrack, startPositionMs)
-                            start(track, targetTrack, stream, candidateSel, effectivePos, null)
-                            if (!suppressFallbackNotice) {
+                            val fallbackNotice = if (!suppressFallbackNotice) {
                                 val platformLabel = targetTrack.platform?.displayName ?: targetTrack.key.sourceCode
-                                emitNotice("原平台暂不可用，已切换至「$platformLabel · ${candidateSel.scriptName}」播放")
+                                "原平台暂不可用，已切换至「$platformLabel · ${candidateSel.scriptName}」播放"
+                            } else {
+                                null
                             }
+                            start(track, targetTrack, stream, candidateSel, effectivePos, null, fallbackNotice)
                         }
                         return true
                     }
@@ -1588,8 +1592,10 @@ class MusicPlaybackController(
         source: MusicSelection?,
         position: Long,
         manualOverrideScriptId: String?,
+        notice: String? = null,
     ) {
         val isCrossPlatform = playbackTrack.key != originTrack.key
+        val noticeEvent = notice?.let { NoticeEvent(++noticeSeq, it) }
         selection = source
         expires = stream.expiresAtEpochMs
         prepared = true
@@ -1608,6 +1614,7 @@ class MusicPlaybackController(
                 manualOverrideScriptId = manualOverrideScriptId,
                 scriptVersion = source?.ref?.version,
                 error = null,
+                statusNoticeEvent = noticeEvent ?: it.statusNoticeEvent,
                 lastCacheKey = source?.let { playbackTrack.key.stableCacheKey(stream.quality) },
                 fallbackPlaybackTrack = playbackTrack.takeIf { isCrossPlatform },
                 fallbackScriptName = source?.scriptName?.takeIf { isCrossPlatform },
