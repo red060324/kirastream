@@ -426,12 +426,15 @@ fun MusicSourceConfigScreen(
                         text = "已安装音源 (${scripts.size})",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
                         modifier = Modifier.weight(1f),
                     )
                     Text(
-                        text = "自动顺延",
-                        style = MaterialTheme.typography.labelMedium,
+                        text = "自动顺延（含跨平台）",
+                        style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier.testTag("music_auto_fallback_desc"),
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Switch(

@@ -1,0 +1,19 @@
+Sanitized Live Upstream Pagination Probe (2026-12-25, macOS local network, read-only public catalog APIs, no credentials)
+Base commit: 806d3d9dd43fe00ca8c6653b7213c3660b0d4d14
+
+1. Discover Playlists (page=1 vs page=2, limit=18):
+- WY (offset=0 vs offset=18): p1=18, p2=18, overlap=0
+- TX (sin=0 vs sin=18):       p1=18, p2=18, overlap=0
+- KW (pn=1 vs pn=2):          p1=18, p2=18, overlap=0
+- KG (?page=1 vs ?page=2):    p1=30, p2=30, overlap=0
+- MG (pageNo=1 vs pageNo=2):  p1=125, p2=125, overlap=121
+  - MG follow-up inspection on pageNo=1: 124 unique resType=2021 playlists returned in a single response.
+  - Because MgCatalogPlatform previously truncated at maxItems=limit (18) and ignored offset, sending pageNo=2 would return 121/125 overlapping playlists (effectively identical first 18).
+  - Slicing the deduplicated single-response pool by [(page - 1) * limit, page * limit) yields 6+ non-overlapping pages of 18 playlists (124 unique items).
+
+2. Track Search (query="周杰伦", page=1 vs page=2, limit=20):
+- WY (offset=0 vs offset=20):     p1=20, p2=20, overlap=0
+- TX (page_num=1 vs page_num=2):  p1=20, p2=20, overlap=0
+- KW (pn=0 vs pn=1):              p1=20, p2=20, overlap=0
+- KG (page=1 vs page=2):          p1=20, p2=20, overlap=0
+- MG (pageNo=1 vs pageNo=2):      p1=20, p2=20, overlap=0

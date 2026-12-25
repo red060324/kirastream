@@ -440,6 +440,26 @@ fun MusicPlayerScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        val fallbackTrack = state.fallbackPlaybackTrack
+                        if (fallbackTrack != null) {
+                            val platformLabel = fallbackTrack.platform?.displayName ?: fallbackTrack.key.sourceCode
+                            val scriptSuffix = state.fallbackScriptName?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color.White.copy(alpha = 0.14f),
+                                modifier = Modifier.testTag("music_player_fallback_badge"),
+                            ) {
+                                Text(
+                                    text = "已切至 $platformLabel$scriptSuffix",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.92f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     // Side-by-side ♥ / ＋ / ⬇
@@ -475,6 +495,10 @@ fun MusicPlayerScreen(
                             onClick = {
                                 if (track == null) return@IconButton
                                 val item = currentOfflineItem
+                                if (state.fallbackPlaybackTrack != null && item?.state != DownloadState.COMPLETED) {
+                                    transientBanner = "当前正由跨平台音源替播，离线下载仅支持原平台曲目；如需下载请通过「更多 → 换源」手动切换"
+                                    return@IconButton
+                                }
                                 scope.launch {
                                     when (item?.state) {
                                         null -> {
