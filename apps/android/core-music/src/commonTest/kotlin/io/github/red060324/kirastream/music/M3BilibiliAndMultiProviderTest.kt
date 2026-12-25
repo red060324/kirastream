@@ -227,7 +227,7 @@ class M3BilibiliAndMultiProviderTest {
     }
 
     @Test
-    fun `V-1a open multi provider routing and search SPI with synthetic custom_demo and duplicate rejection`() = runBlocking {
+    fun v1a_openMultiProviderRoutingAndSearchSpiWithSyntheticCustomDemoAndDuplicateRejection() = runBlocking {
         val kv = TrackingKv()
         val prefs = MusicPreferences(kv)
         val scripts = MemoryScriptStore()
@@ -386,7 +386,7 @@ class M3BilibiliAndMultiProviderTest {
     }
 
     @Test
-    fun `V-4a pure Kotlin Md5 and WBI golden vector, concurrency, TTL, HTML clean, cid cache and zero cookie leak`() = runBlocking {
+    fun v4a_pureKotlinMd5AndWbiGoldenVectorConcurrencyTtlHtmlCleanCidCacheAndZeroCookieLeak() = runBlocking {
         // RFC 1321 MD5 test vectors
         assertEquals("d41d8cd98f00b204e9800998ecf8427e", Md5.hex("".encodeToByteArray()))
         assertEquals("900150983cd24fb0d6963f7d28e17f72", Md5.hex("abc".encodeToByteArray()))
@@ -552,7 +552,7 @@ class M3BilibiliAndMultiProviderTest {
     }
 
     @Test
-    fun `V-5a WBI -403 concurrent compare-and-refresh, -352 risk control, non-mp4a filter, and strict https backupUrl fallback`() = runBlocking {
+    fun v5a_wbi403ConcurrentCompareAndRefresh352RiskControlNonMp4aFilterAndStrictHttpsBackupUrlFallback() = runBlocking {
         var navCalls = 0
         var playAttempts = 0
         var searchAttempts = 0
@@ -672,7 +672,7 @@ class M3BilibiliAndMultiProviderTest {
     }
 
     @Test
-    fun `V-7a Ktor offline cross-host HTTPS 302 sticky allowlist, FLAC to Q320K normalization, and 64B part 206 resume`() = runBlocking {
+    fun v7a_ktorOfflineCrossHostHttps302StickyAllowlistFlacToQ320kNormalizationAnd64BPart206Resume() = runBlocking {
         val kv = TrackingKv()
         val prefs = MusicPreferences(kv)
         val scripts = MemoryScriptStore()
@@ -812,7 +812,7 @@ class M3BilibiliAndMultiProviderTest {
     }
 
     @Test
-    fun `V-8a Ktor offline rejects downgrade, 6-hop loop, file scheme, userinfo, missing Location, http-to-http headers, and post-302 BOM fake 200`() = runBlocking {
+    fun v8a_ktorOfflineRejectsDowngrade6HopLoopFileSchemeUserinfoMissingLocationHttpToHttpHeadersAndPost302BomFake200() = runBlocking {
         suspend fun runOfflineCase(
             initialUrl: String,
             engine: MockEngine,
@@ -947,7 +947,7 @@ class M3BilibiliAndMultiProviderTest {
     }
 
     @Test
-    fun `V-3a and V-11a LX coexistence never crosses to Bilibili and Bilibili lyrics fall back to LrclibClient`() = runBlocking {
+    fun v3aAndV11a_lxCoexistenceNeverCrossesToBilibiliAndBilibiliLyricsFallBackToLrclibClient() = runBlocking {
         // 1. LX coexistence: LX fallback succeeds on backup, and when all LX fail Bilibili is called 0 times
         val kv = TrackingKv()
         val prefs = MusicPreferences(kv)
