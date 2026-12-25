@@ -40,7 +40,7 @@ def describe(branch, head, changed, data):
     lines = [d.START, "## 关联规范", " · ".join(links) or summary, "## 变更摘要", title,
              f"涉及 {len(changed)} 个文件，范围 {'、'.join(areas)[:250]}。",
              "## PRE_MERGE 门禁核验表", evidence, "提交 " + head,
-             "## 发布策略", "release:" + mode + (" · v" + target if target else ""),
+             "## 发布策略", "release:" + mode + (" · " + release.android_tag(target) if target else ""),
              "后端部署" if d.needs_ecs(changed) else "无后端部署",
              "## 用户更新说明", *["- "+s for s in notes], "## 交付记录", d.END]
     return title, "\n".join(lines), "release:" + mode
@@ -164,14 +164,14 @@ class Controller:
         if ok:
             if data["version"]:
                 require(self.status(run,"publish / release") == "通过", "发布未完成")
-                tag = "v"+data["version"]
+                tag = release.android_tag(data["version"])
                 require(release.latest() == tag and release.metadata(tag)["sha"] == self.base,
                         "版本附件未核实")
                 states.append(f"[已发布 {tag}](https://github.com/{self.repo}/releases/tag/{tag})")
             else:
                 states.append("仅合并，跳过 APK")
         else:
-            if data["version"] and release.latest() == "v"+data["version"]:
+            if data["version"] and release.latest() == release.android_tag(data["version"]):
                 states.append("GitHub 已公开，核对 OTA 和部署，恢复原任务，勿重发")
             else:
                 states.append("请核对 Actions、部署和版本页，暂时故障重跑同一提交")

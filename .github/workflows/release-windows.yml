@@ -1,0 +1,212 @@
+name: Release Windows MSI
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Semantic version without prefix, MAJOR >= 1 for Windows MSI (e.g. 1.0.0)"
+        required: true
+        type: string
+      mode:
+        description: "unsigned-msi (zero-secret KMP/CMP Desktop MSI) or signed (protected preflight placeholder)"
+        required: true
+        default: unsigned-msi
+        type: choice
+        options:
+          - unsigned-msi
+          - signed
+      publish_release:
+        description: "Publish non-latest GitHub Release windows-v<version> (main only)"
+        required: false
+        default: false
+        type: boolean
+      notes:
+        description: "Optional plain-text release notes"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kirastream-windows-release
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Preflight Windows Release Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.gate.outputs.tag }}
+      version: ${{ steps.gate.outputs.version }}
+      mode: ${{ steps.gate.outputs.mode }}
+      publish_release: ${{ steps.gate.outputs.publish_release }}
+      allow_protected: ${{ steps.gate.outputs.allow_protected }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate inputs, readiness, main HEAD, tag, and protected environment
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          python3 -B .agents/scripts/platform_release.py preflight \
+            --platform windows \
+            --version "$INPUT_VERSION" \
+            --mode "$INPUT_MODE" \
+            --publish-release "$INPUT_PUBLISH_RELEASE"
+
+  build-unsigned-msi:
+    name: Build Unsigned Windows MSI
+    needs: preflight
+    if: needs.preflight.outputs.mode == 'unsigned-msi'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      artifact_name: ${{ steps.checksum.outputs.artifact_name }}
+      sha256: ${{ steps.checksum.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build Compose Desktop Windows MSI
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          pushd apps/android >/dev/null
+          gradle -Pkirastream.desktopOnly=true :desktop-windows:packageMsi "-PKIRASTREAM_VERSION_NAME=$VERSION" --no-daemon
+          popd >/dev/null
+          MSI_FILES=()
+          while IFS= read -r line; do
+            MSI_FILES+=("$line")
+          done < <(find apps/android/desktop-windows/build/compose/binaries -type f -name '*.msi' | sort)
+          if [ "${#MSI_FILES[@]}" -ne 1 ]; then
+            echo "ERROR: expected exactly 1 .msi artifact, found ${#MSI_FILES[@]}" >&2
+            exit 1
+          fi
+          test -s "${MSI_FILES[0]}"
+          OUT_DIR="$RUNNER_TEMP/out"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+          cp "${MSI_FILES[0]}" "$OUT_DIR/KiraStream-${TAG}-x64.msi"
+
+      - name: Generate SHA-256 checksum
+        id: checksum
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python -B .agents/scripts/platform_release.py sha256 \
+            "$RUNNER_TEMP/out/KiraStream-${TAG}-x64.msi"
+
+      - name: Upload unsigned MSI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: |
+            ${{ runner.temp }}/out/KiraStream-${{ needs.preflight.outputs.tag }}-x64.msi
+            ${{ runner.temp }}/out/KiraStream-${{ needs.preflight.outputs.tag }}-x64.msi.sha256
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Non-Latest Windows GitHub Release
+    needs: [preflight, build-unsigned-msi]
+    if: needs.preflight.outputs.publish_release == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download built MSI artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Re-check main HEAD and tag uniqueness, verify checksum, and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          ARTIFACT_NAME: ${{ needs.build-unsigned-msi.outputs.artifact_name }}
+          EXPECTED_SHA256: ${{ needs.build-unsigned-msi.outputs.sha256 }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          python3 -B .agents/scripts/platform_release.py recheck-publish --tag "$TAG"
+          ASSET="$RUNNER_TEMP/release-assets/$ARTIFACT_NAME"
+          python3 -B .agents/scripts/platform_release.py verify-sha256 \
+            "$ASSET" \
+            --expected "$EXPECTED_SHA256"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.txt"
+          if [ -n "$INPUT_NOTES" ]; then
+            printf '%s\n' "$INPUT_NOTES" > "$NOTES_FILE"
+          else
+            printf 'Unsigned Windows x64 MSI build %s (non-latest release).\n' "$TAG" > "$NOTES_FILE"
+          fi
+          python3 -B .agents/scripts/platform_release.py publish \
+            --tag "$TAG" \
+            --sha "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes-file "$NOTES_FILE" \
+            "$ASSET" "${ASSET}.sha256"
+
+  publish-signed:
+    name: Protected Windows Signing Preflight Placeholder
+    needs: preflight
+    if: needs.preflight.outputs.allow_protected == 'true' && needs.preflight.outputs.mode == 'signed' && github.ref == 'refs/heads/main'
+    environment: windows-production
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify Windows signing secrets and fail-closed until code signing is wired
+        env:
+          WINDOWS_SIGN_CERT_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_BASE64 }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${WINDOWS_SIGN_CERT_BASE64:?missing WINDOWS_SIGN_CERT_BASE64}"
+          : "${WINDOWS_SIGN_CERT_PASSWORD:?missing WINDOWS_SIGN_CERT_PASSWORD}"
+          python -B .agents/scripts/platform_release.py protected-placeholder \
+            --platform windows --mode signed
