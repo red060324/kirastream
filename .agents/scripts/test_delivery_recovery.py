@@ -14,9 +14,14 @@ class Recovery(unittest.TestCase):
         old = "KIRASTREAM_LATEST_APP_VERSION=1.5.13\nOTHER=preserved\n"
         version = "1.5.14"
         notes = "修复播放"
-        good = dict(status="ok",latestVersion=version,downloadUrl=ota.URL+version,changelog=notes)
+        good = dict(
+            status="ok",
+            latestVersion=version,
+            downloadUrl="https://github.com/red060324/kirastream/releases/download/android-v1.5.14/KiraStream-android-v1.5.14.apk",
+            changelog=notes,
+        )
         for change in (dict(status="bad"),dict(latestVersion="1.5.13"),
-                       dict(downloadUrl="wrong"),dict(changelog="stale")):
+                       dict(downloadUrl="wrong"),dict(downloadUrl=ota.legacy_url(version)),dict(changelog="stale")):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as folder:
                 path = Path(folder)/"test.env"
                 path.write_text(old)
@@ -53,7 +58,7 @@ class ReleaseVerification(unittest.TestCase):
 
         sample = b"test-only"
         digest = hashlib.sha256(sample).hexdigest()
-        data = dict(version="1.5.14",sha="a"*40,sha256=digest)
+        data = dict(version="1.5.14",sha="a"*40,sha256=digest,tag="android-v1.5.14")
 
         def fixture(command,*args):
             if command == "curl":
@@ -68,7 +73,7 @@ class ReleaseVerification(unittest.TestCase):
 
         for checksum,reason in (("wrong","checksum mismatch"),(digest,"certificate mismatch")):
             with self.subTest(reason=reason), patch.object(release,"run",side_effect=fixture), \
-                    patch.object(release,"latest",return_value="v1.5.14"), \
+                    patch.object(release,"latest",return_value="android-v1.5.14"), \
                     patch.object(release,"verify_remote_tag"), patch.object(release,"summary") as success:
                 with self.assertRaisesRegex(ValueError,reason):
                     release.verify(data,Path("."),"https://example.org")

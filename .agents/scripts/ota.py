@@ -10,13 +10,24 @@ import tempfile
 import time
 from urllib.request import urlopen
 
-URL = "https://github.com/red060324/kirastream/releases/tag/v"
+LEGACY_URL = "https://github.com/red060324/kirastream/releases/tag/v"
+URL = LEGACY_URL
 
 
 def version(value):
     if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", value):
         raise ValueError("invalid version")
     return tuple(map(int, value.split(".")))
+
+
+def legacy_url(ver):
+    version(ver)
+    return LEGACY_URL + ver
+
+
+def download_url(ver):
+    version(ver)
+    return "https://github.com/red060324/kirastream/releases/download/android-v{0}/KiraStream-android-v{0}.apk".format(ver)
 
 
 def validate(text):
@@ -26,7 +37,7 @@ def validate(text):
 
 def render(old, new, text):
     validate(text)
-    fields = {"KIRASTREAM_LATEST_APP_VERSION": new, "KIRASTREAM_RELEASE_URL": URL + new,
+    fields = {"KIRASTREAM_LATEST_APP_VERSION": new, "KIRASTREAM_RELEASE_URL": download_url(new),
               "KIRASTREAM_RELEASE_CHANGELOG": text}
     rows = old.splitlines()
     for key, value in fields.items():
@@ -73,6 +84,7 @@ def apply(new, text):
         running_image = current_api_image()
         if running_image:
             compose_env["KIRASTREAM_IMAGE"] = running_image
+    expected_url = download_url(new)
     old = path.read_text(encoding="utf-8")
     updated = render(old, new, text)
     replace(path, updated)
@@ -85,7 +97,7 @@ def apply(new, text):
                         return json.loads(response.read())
                 data = get("/api/v1/app/version")
                 if (get("/healthz")["status"] == "ok" and data["latestVersion"] == new
-                        and data["downloadUrl"] == URL + new and data["changelog"] == text):
+                        and data["downloadUrl"] == expected_url and data["changelog"] == text):
                     return
             except (OSError, ValueError, KeyError):
                 pass
