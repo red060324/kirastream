@@ -32,7 +32,11 @@ internal data class MusicQueueSnapshot(
     fun restore(): MusicPlaybackUiState? {
         val track = queue.getOrNull(index) ?: return null
         if (version != 1 || track.key.serialized != trackKey || position < 0 ||
-            queue.any { it.platform == null || it.key.providerId != SourceProviderId.LX_SCRIPT || it != safe(it) }
+            queue.any {
+                !safeProviderOrSource.matches(it.key.providerId.value) ||
+                    !safeProviderOrSource.matches(it.key.sourceCode) ||
+                    it != safe(it)
+            }
         ) return null
         return MusicPlaybackUiState(
             queue = queue,
@@ -48,8 +52,12 @@ internal data class MusicQueueSnapshot(
     }
 
     companion object {
-        private val ids = setOf("songmid", "hash", "copyrightId", "strMediaMid", "albumMid", "albumId", "hqHash", "sqHash", "resHash")
+        private val ids = setOf(
+            "songmid", "hash", "copyrightId", "strMediaMid", "albumMid", "albumId",
+            "hqHash", "sqHash", "resHash", "bvid", "cid",
+        )
         private val safeId = Regex("[A-Za-z0-9_.-]{1,256}")
+        private val safeProviderOrSource = Regex("^[a-z0-9_]{1,32}$")
         private val safeContextId = Regex("^(playlist|online|offline):[A-Za-z0-9_.:-]{1,128}$")
 
         internal fun sanitizeContextId(raw: String?): String? {

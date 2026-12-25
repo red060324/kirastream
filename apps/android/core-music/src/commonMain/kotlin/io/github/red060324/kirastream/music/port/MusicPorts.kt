@@ -11,6 +11,9 @@ import io.github.red060324.kirastream.music.domain.LxScriptMetadata
 import io.github.red060324.kirastream.music.domain.LxScriptOriginMeta
 import io.github.red060324.kirastream.music.domain.LxScriptRecord
 import io.github.red060324.kirastream.music.domain.LyricsDocument
+import io.github.red060324.kirastream.music.domain.MusicDomainException
+import io.github.red060324.kirastream.music.domain.MusicError
+import io.github.red060324.kirastream.music.domain.MusicPlatform
 import io.github.red060324.kirastream.music.domain.PlayMode
 import io.github.red060324.kirastream.music.domain.Playlist
 import io.github.red060324.kirastream.music.domain.ResolvedAudioStream
@@ -27,6 +30,16 @@ interface AudioSourceProvider {
     val providerId: SourceProviderId
     val displayName: String
 
+    fun sourceDisplayName(sourceCode: String): String =
+        MusicPlatform.fromCode(sourceCode)?.displayName ?: sourceCode
+
+    fun preferredFileExtension(quality: AudioQuality): String = quality.preferredExtension
+
+    fun preferredMimeType(quality: AudioQuality): String =
+        if (preferredFileExtension(quality) == "flac") "audio/flac" else "audio/mpeg"
+
+    fun normalizeOfflineQuality(sourceCode: String, preferred: AudioQuality): AudioQuality = preferred
+
     suspend fun supportedPlatforms(): Set<String>
     suspend fun supportedQualities(sourceCode: String): List<AudioQuality>
 
@@ -36,7 +49,33 @@ interface AudioSourceProvider {
         overrideScriptId: String? = null,
     ): ResolvedAudioStream
 
+    suspend fun resolveStreamExactQuality(
+        track: AudioTrack,
+        exactQuality: AudioQuality,
+        overrideScriptId: String? = null,
+    ): ResolvedAudioStream {
+        val supported = supportedQualities(track.key.sourceCode)
+        if (supported.isNotEmpty() && exactQuality !in supported) {
+            throw MusicDomainException(MusicError.UnsupportedQuality(exactQuality))
+        }
+        return resolveStream(track, exactQuality, overrideScriptId)
+    }
+
     suspend fun resolveLyrics(track: AudioTrack): LyricsDocument? = null
+}
+
+/**
+ * Open search-catalog SPI for non-LX built-in or plugin music providers.
+ */
+interface MusicSearchSource {
+    val providerId: SourceProviderId
+    val sourceCode: String
+    val displayName: String
+
+    suspend fun searchTracks(query: String, limit: Int = 20): List<AudioTrack>
+
+    suspend fun searchTracks(query: String, limit: Int = 20, page: Int): List<AudioTrack> =
+        if (page <= 1) searchTracks(query, limit) else emptyList()
 }
 
 data class LxScriptValidationResult(

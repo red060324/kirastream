@@ -30,13 +30,23 @@ data class PlatformSearchState(
 data class MusicSearchUiState(
     val inputQuery: String = "",
     val committedQuery: String = "",
-    val selectedPlatform: MusicPlatform = MusicPlatform.WY,
+    val selectedSourceCode: String = MusicPlatform.WY.code,
     val isInitialSearching: Boolean = false,
-    val platforms: Map<MusicPlatform, PlatformSearchState> = emptyMap(),
-)
+    val sources: Map<String, PlatformSearchState> = emptyMap(),
+) {
+    val selectedPlatform: MusicPlatform
+        get() = MusicPlatform.fromCode(selectedSourceCode) ?: MusicPlatform.WY
+
+    val platforms: Map<MusicPlatform, PlatformSearchState>
+        get() = buildMap {
+            for ((code, state) in sources) {
+                MusicPlatform.fromCode(code)?.let { put(it, state) }
+            }
+        }
+}
 
 /**
- * Coroutine-scope-injected state holder for multi-platform paginated music search.
+ * Coroutine-scope-injected state holder for open multi-source paginated music search.
  * Hosted by [MusicSearchViewModel] (bound to `music_search` NavBackStackEntry lifecycle) in production,
  * or by `rememberCoroutineScope()` in standalone Compose UI tests — guaranteeing zero leaked coroutines.
  */
@@ -45,30 +55,40 @@ class MusicSearchStateHolder(
     private val scope: CoroutineScope,
     private val pageSize: Int = DEFAULT_PAGE_SIZE,
 ) {
-    private val _uiState = MutableStateFlow(MusicSearchUiState())
+    private val _uiState = MutableStateFlow(
+        MusicSearchUiState(
+            selectedSourceCode = catalogService.availableSearchSources().firstOrNull()?.sourceCode
+                ?: MusicPlatform.WY.code,
+        ),
+    )
     val uiState: StateFlow<MusicSearchUiState> = _uiState.asStateFlow()
 
     private var searchGeneration: Long = 0L
     private var initialSearchJob: Job? = null
-    private val loadMoreJobs: MutableMap<MusicPlatform, Job> = mutableMapOf()
+    private val loadMoreJobs: MutableMap<String, Job> = mutableMapOf()
 
     fun onInputQueryChange(value: String) {
         _uiState.update { it.copy(inputQuery = value) }
     }
 
-    fun selectPlatform(platform: MusicPlatform) {
-        _uiState.update { it.copy(selectedPlatform = platform) }
+    fun selectSource(sourceCode: String) {
+        _uiState.update { it.copy(selectedSourceCode = sourceCode) }
     }
 
-    fun updateScrollPosition(platform: MusicPlatform, index: Int, offset: Int) {
+    fun selectPlatform(platform: MusicPlatform) = selectSource(platform.code)
+
+    fun updateScrollPosition(sourceCode: String, index: Int, offset: Int) {
         _uiState.update { cur ->
-            val existing = cur.platforms[platform] ?: return@update cur
+            val existing = cur.sources[sourceCode] ?: return@update cur
             if (existing.scrollIndex == index && existing.scrollOffset == offset) return@update cur
             cur.copy(
-                platforms = cur.platforms + (platform to existing.copy(scrollIndex = index, scrollOffset = offset)),
+                sources = cur.sources + (sourceCode to existing.copy(scrollIndex = index, scrollOffset = offset)),
             )
         }
     }
+
+    fun updateScrollPosition(platform: MusicPlatform, index: Int, offset: Int) =
+        updateScrollPosition(platform.code, index, offset)
 
     fun submitSearch(rawKeyword: String = _uiState.value.inputQuery) {
         val clean = rawKeyword.trim()
@@ -88,10 +108,9 @@ class MusicSearchStateHolder(
 
         initialSearchJob = scope.launch {
             val results = try {
-                catalogService.searchAcrossPlatforms(
+                catalogService.searchAllSources(
                     query = clean,
-                    targetPlatforms = MusicPlatform.entries,
-                    limitPerPlatform = pageSize,
+                    limitPerSource = pageSize,
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -99,7 +118,7 @@ class MusicSearchStateHolder(
             if (gen != searchGeneration) return@launch
             val nextMap = results.associate { res ->
                 val deduped = res.tracks.distinctBy { it.key.serialized }
-                res.platform to PlatformSearchState(
+                res.sourceCode to PlatformSearchState(
                     tracks = deduped,
                     page = if (res.error == null) 1 else 0,
                     hasMore = res.error == null && deduped.size >= pageSize,
@@ -112,32 +131,32 @@ class MusicSearchStateHolder(
             }
             _uiState.update {
                 if (gen != searchGeneration) it
-                else it.copy(isInitialSearching = false, platforms = nextMap)
+                else it.copy(isInitialSearching = false, sources = nextMap)
             }
         }
     }
 
-    fun loadNextPage(platform: MusicPlatform) {
+    fun loadNextPage(sourceCode: String) {
         val cur = _uiState.value
         val query = cur.committedQuery.trim()
         if (query.isEmpty() || cur.isInitialSearching) return
-        val pState = cur.platforms[platform] ?: return
+        val pState = cur.sources[sourceCode] ?: return
         if (!pState.hasMore || pState.isLoadingMore || pState.error != null) return
 
         val gen = searchGeneration
         val nextPage = pState.page + 1
         _uiState.update { state ->
-            val latest = state.platforms[platform] ?: return@update state
+            val latest = state.sources[sourceCode] ?: return@update state
             state.copy(
-                platforms = state.platforms + (platform to latest.copy(isLoadingMore = true, loadMoreError = null)),
+                sources = state.sources + (sourceCode to latest.copy(isLoadingMore = true, loadMoreError = null)),
             )
         }
 
-        loadMoreJobs[platform]?.cancel()
-        loadMoreJobs[platform] = scope.launch {
+        loadMoreJobs[sourceCode]?.cancel()
+        loadMoreJobs[sourceCode] = scope.launch {
             val result = try {
-                catalogService.searchPlatformPage(
-                    platform = platform,
+                catalogService.searchSourcePage(
+                    sourceCode = sourceCode,
                     query = query,
                     page = nextPage,
                     limit = pageSize,
@@ -148,12 +167,12 @@ class MusicSearchStateHolder(
             if (gen != searchGeneration) return@launch
             _uiState.update { state ->
                 if (gen != searchGeneration) return@update state
-                val latest = state.platforms[platform] ?: return@update state
+                val latest = state.sources[sourceCode] ?: return@update state
                 val resultError = result.error
                 if (resultError != null) {
                     state.copy(
-                        platforms = state.platforms + (
-                            platform to latest.copy(
+                        sources = state.sources + (
+                            sourceCode to latest.copy(
                                 isLoadingMore = false,
                                 loadMoreError = resultError.userMessage,
                             )
@@ -164,8 +183,8 @@ class MusicSearchStateHolder(
                     val appended = result.tracks.filter { existingKeys.add(it.key.serialized) }
                     val hasMore = appended.isNotEmpty() && result.tracks.size >= pageSize
                     state.copy(
-                        platforms = state.platforms + (
-                            platform to latest.copy(
+                        sources = state.sources + (
+                            sourceCode to latest.copy(
                                 tracks = latest.tracks + appended,
                                 page = if (appended.isNotEmpty()) nextPage else latest.page,
                                 hasMore = hasMore,
@@ -179,13 +198,17 @@ class MusicSearchStateHolder(
         }
     }
 
-    fun retryLoadMore(platform: MusicPlatform) {
+    fun loadNextPage(platform: MusicPlatform) = loadNextPage(platform.code)
+
+    fun retryLoadMore(sourceCode: String) {
         _uiState.update { state ->
-            val latest = state.platforms[platform] ?: return@update state
-            state.copy(platforms = state.platforms + (platform to latest.copy(loadMoreError = null)))
+            val latest = state.sources[sourceCode] ?: return@update state
+            state.copy(sources = state.sources + (sourceCode to latest.copy(loadMoreError = null)))
         }
-        loadNextPage(platform)
+        loadNextPage(sourceCode)
     }
+
+    fun retryLoadMore(platform: MusicPlatform) = retryLoadMore(platform.code)
 
     companion object {
         const val DEFAULT_PAGE_SIZE: Int = 20
@@ -205,11 +228,16 @@ class MusicSearchViewModel(
         get() = stateHolder.uiState
 
     fun onInputQueryChange(value: String) = stateHolder.onInputQueryChange(value)
+    fun selectSource(sourceCode: String) = stateHolder.selectSource(sourceCode)
     fun selectPlatform(platform: MusicPlatform) = stateHolder.selectPlatform(platform)
+    fun updateScrollPosition(sourceCode: String, index: Int, offset: Int) =
+        stateHolder.updateScrollPosition(sourceCode, index, offset)
     fun updateScrollPosition(platform: MusicPlatform, index: Int, offset: Int) =
         stateHolder.updateScrollPosition(platform, index, offset)
     fun submitSearch(rawKeyword: String = uiState.value.inputQuery) = stateHolder.submitSearch(rawKeyword)
+    fun loadNextPage(sourceCode: String) = stateHolder.loadNextPage(sourceCode)
     fun loadNextPage(platform: MusicPlatform) = stateHolder.loadNextPage(platform)
+    fun retryLoadMore(sourceCode: String) = stateHolder.retryLoadMore(sourceCode)
     fun retryLoadMore(platform: MusicPlatform) = stateHolder.retryLoadMore(platform)
 
     companion object {
