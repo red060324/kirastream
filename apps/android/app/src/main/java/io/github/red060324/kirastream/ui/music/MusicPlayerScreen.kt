@@ -3,6 +3,7 @@ package io.github.red060324.kirastream.ui.music
 import android.app.Activity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -192,11 +193,13 @@ fun MusicPlayerScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                    .padding(vertical = 8.dp),
             ) {
                 // Top Bar: Collapse + Quality Capsule + More Menu
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
@@ -309,7 +312,19 @@ fun MusicPlayerScreen(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(vertical = 12.dp),
+                        .padding(vertical = 8.dp)
+                        .then(
+                            if (!showLyrics) {
+                                Modifier
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) { showLyrics = true }
+                                    .testTag("music_player_cover_stage")
+                            } else {
+                                Modifier
+                            },
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (showLyrics) {
@@ -317,16 +332,20 @@ fun MusicPlayerScreen(
                             lyrics = state.lyrics,
                             isLoading = state.isLyricsLoading,
                             positionMs = state.positionMs,
-                            onSeekTo = { controller.seekTo(it) },
+                            onSeekTo = { timeMs ->
+                                controller.seekTo(timeMs)
+                                if (!state.isPlaybackActiveOrLoading) {
+                                    controller.resume()
+                                }
+                            },
                             onToggleBackToCover = { showLyrics = false },
                         )
                     } else {
                         Box(
                             modifier = Modifier
+                                .padding(horizontal = 20.dp)
                                 .fillMaxWidth(0.82f)
-                                .aspectRatio(1f)
-                                .clickable { showLyrics = true }
-                                .testTag("music_player_cover_stage"),
+                                .aspectRatio(1f),
                             contentAlignment = Alignment.Center,
                         ) {
                             MusicCoverImage(
@@ -339,6 +358,12 @@ fun MusicPlayerScreen(
                         }
                     }
                 }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                ) {
 
                 // Transient notice or actionable error strip
                 val activeError = state.error
@@ -571,6 +596,7 @@ fun MusicPlayerScreen(
                     IconButton(onClick = { showQueueSheet = true }) {
                         Icon(Icons.AutoMirrored.Rounded.PlaylistPlay, contentDescription = "播放队列", tint = Color.White.copy(alpha = 0.85f))
                     }
+                }
                 }
             }
 
