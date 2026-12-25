@@ -19,14 +19,21 @@ import io.github.red060324.kirastream.core.domain.model.DownloadState
 import io.github.red060324.kirastream.core.domain.model.OfflineDownloadItem
 import io.github.red060324.kirastream.core.domain.port.InMemoryMediaFocusCoordinator
 import io.github.red060324.kirastream.core.domain.port.OfflineDownloadStore
+import io.github.red060324.kirastream.music.catalog.ExternalPlaylistDetail
+import io.github.red060324.kirastream.music.catalog.MusicCatalogPlatform
+import io.github.red060324.kirastream.music.catalog.MusicCatalogService
 import io.github.red060324.kirastream.music.domain.AudioQuality
 import io.github.red060324.kirastream.music.domain.AudioTrack
 import io.github.red060324.kirastream.music.domain.AudioTrackKey
 import io.github.red060324.kirastream.music.domain.LxPlatformCapability
 import io.github.red060324.kirastream.music.domain.LxScriptMetadata
 import io.github.red060324.kirastream.music.domain.LxScriptRecord
+import io.github.red060324.kirastream.music.domain.LyricsDocument
+import io.github.red060324.kirastream.music.domain.MusicChartSummary
+import io.github.red060324.kirastream.music.domain.MusicDiscoverPlaylist
 import io.github.red060324.kirastream.music.domain.MusicDomainException
 import io.github.red060324.kirastream.music.domain.MusicError
+import io.github.red060324.kirastream.music.domain.MusicPlatform
 import io.github.red060324.kirastream.music.domain.PlayMode
 import io.github.red060324.kirastream.music.domain.ResolvedAudioStream
 import io.github.red060324.kirastream.music.domain.SourceProviderId
@@ -39,8 +46,10 @@ import io.github.red060324.kirastream.music.port.JsSandboxPort
 import io.github.red060324.kirastream.music.port.LxScriptStore
 import io.github.red060324.kirastream.music.port.LxScriptValidationResult
 import io.github.red060324.kirastream.music.port.MusicPreferences
+import io.github.red060324.kirastream.music.port.MusicSearchSource
 import io.github.red060324.kirastream.music.provider.DefaultAudioResolutionPipeline
 import io.github.red060324.kirastream.music.provider.LxScriptProvider
+import io.github.red060324.kirastream.ui.music.MusicSearchStateHolder
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -857,5 +866,117 @@ class M3StreamControllerSnapshotTest {
         delegateField.isAccessible = true
         val lazyDelegate = delegateField.get(kiraApp) as Lazy<*>
         assertFalse("jsSandboxPort must remain strictly lazy during startup and Bilibili wiring", lazyDelegate.isInitialized())
+    }
+
+    @Test
+    fun `V-3a controller coexistence online fake-200 fallback and LX total failure with v181 cross-platform never invokes Bilibili, plus Bilibili searchSourcePage pagination`(): Unit = runBlocking {
+        val prefs = MusicPreferences(Kv())
+        val scripts = MemScripts()
+        val sA = LxScriptRecord(
+            id = "sA",
+            metadata = LxScriptMetadata("SourceA"),
+            rawScript = "/*A*/",
+            supportedSources = listOf(LxPlatformCapability("wy", listOf(AudioQuality.Q320K))),
+            isActive = true,
+        )
+        val sB = LxScriptRecord(
+            id = "sB",
+            metadata = LxScriptMetadata("SourceB"),
+            rawScript = "/*B*/",
+            supportedSources = listOf(LxPlatformCapability("wy", listOf(AudioQuality.Q320K))),
+            isActive = false,
+        )
+        scripts.saveScript(sA, activate = true)
+        scripts.saveScript(sB, activate = false)
+
+        var failAllLx = false
+        val lxCalls = mutableListOf<String>()
+        val sandbox = object : JsSandboxPort {
+            override suspend fun validateScript(rawScript: String) = LxScriptValidationResult(LxScriptMetadata("LX"), emptyList())
+            override suspend fun resolveMusicUrl(script: LxScriptRecord, track: AudioTrack, quality: AudioQuality): ResolvedAudioStream {
+                lxCalls += script.id
+                if (failAllLx) throw MusicDomainException(MusicError.NetworkFailure(userMessage = "${script.id} failed"))
+                return ResolvedAudioStream("https://lx.example/${script.id}/${track.key.trackId}.mp3", quality)
+            }
+            override suspend fun evictScript(scriptId: String) = Unit
+            override fun close() = Unit
+        }
+        val lxProvider = LxScriptProvider(scripts, { sandbox }, prefs)
+
+        val biliResolveCalls = AtomicInteger(0)
+        val biliSearchCalls = AtomicInteger(0)
+        val biliProvider = object : AudioSourceProvider, MusicSearchSource {
+            override val providerId = SourceProviderId.BILIBILI
+            override val sourceCode = "bili"
+            override val displayName = "Bilibili"
+            override suspend fun supportedPlatforms() = setOf("bili")
+            override suspend fun supportedQualities(sourceCode: String) = listOf(AudioQuality.Q320K)
+            override suspend fun resolveStream(track: AudioTrack, preferredQuality: AudioQuality, overrideScriptId: String?): ResolvedAudioStream {
+                biliResolveCalls.incrementAndGet()
+                return ResolvedAudioStream("https://upos.bilivideo.com/b.m4s", AudioQuality.Q320K)
+            }
+            override suspend fun searchTracks(query: String, limit: Int): List<AudioTrack> = searchTracks(query, limit, 1)
+            override suspend fun searchTracks(query: String, limit: Int, page: Int): List<AudioTrack> {
+                biliSearchCalls.incrementAndGet()
+                val start = (page - 1) * limit + 1
+                return (start until start + limit).map { i -> biliTrack("BV1p${page}_$i") }
+            }
+        }
+        val emptyWyPlatform = object : MusicCatalogPlatform {
+            override val platform = MusicPlatform.WY
+            override suspend fun searchTracks(query: String, limit: Int) = emptyList<AudioTrack>()
+            override suspend fun fetchDiscoverPlaylists(limit: Int) = emptyList<MusicDiscoverPlaylist>()
+            override suspend fun fetchCharts() = emptyList<MusicChartSummary>()
+            override suspend fun fetchChartTracks(chartId: String, limit: Int) = emptyList<AudioTrack>()
+            override suspend fun fetchPlaylistDetail(playlistId: String) = ExternalPlaylistDetail("wy", playlistId, "", "", emptyList())
+            override suspend fun fetchLyrics(track: AudioTrack): LyricsDocument? = null
+        }
+        val catalog = MusicCatalogService(platforms = listOf(emptyWyPlatform), extraSearchSources = listOf(biliProvider))
+        val pipeline = DefaultAudioResolutionPipeline(scripts, lxProvider, prefs, additionalProviders = listOf(biliProvider))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val offline = MusicOfflineManager(MemOfflineStore(), MemFilePort(), lxProvider, HttpClient(MockEngine { respond("") }), scope, resolutionPipeline = pipeline)
+        val backend = FakeBackend()
+        val controller = MusicPlaybackController(
+            resolutionPipeline = pipeline,
+            lyricsRepository = emptyLyricsRepo(),
+            offlineManager = offline,
+            preferences = prefs,
+            mediaFocusCoordinator = InMemoryMediaFocusCoordinator(),
+            backend = backend,
+            scope = scope,
+            catalogService = catalog,
+        )
+
+        // 1. Online fake-200 on sA -> falls back to sB cleanly, Bilibili resolve/search == 0
+        controller.playTrack(wyTrack("w_fake200"))
+        withTimeout(3_000L) { while (!controller.state.value.isPlaying) delay(10) }
+        assertEquals("sA", controller.state.value.activeScriptId)
+        controller.onBackendError(nonAudio = true)
+        withTimeout(3_000L) { while (controller.state.value.activeScriptId != "sB" || !controller.state.value.isPlaying) delay(10) }
+        assertTrue(controller.state.value.isPlaying)
+        assertEquals(0, biliResolveCalls.get())
+        assertEquals(0, biliSearchCalls.get())
+
+        // 2. Total LX failure with v1.8.1 cross-platform autoFallback ON -> sA/sB each tried once, Bilibili NEVER invoked!
+        failAllLx = true
+        lxCalls.clear()
+        controller.playTrack(wyTrack("w_allfail"))
+        withTimeout(3_000L) { while (controller.state.value.error == null) delay(10) }
+        assertEquals(listOf("sA", "sB"), lxCalls)
+        assertEquals(0, biliResolveCalls.get())
+        assertEquals(0, biliSearchCalls.get())
+
+        // 3. Open-source MusicSearchStateHolder pagination for Bilibili (page 1 -> loadNextPage page 2)
+        val holder = MusicSearchStateHolder(catalogService = catalog, scope = scope, pageSize = 5)
+        holder.submitSearch("YOASOBI")
+        withTimeout(3_000L) { while (holder.uiState.value.isInitialSearching) delay(10) }
+        assertEquals(5, holder.uiState.value.sources["bili"]?.tracks?.size)
+        assertEquals(true, holder.uiState.value.sources["bili"]?.hasMore)
+        holder.loadNextPage("bili")
+        withTimeout(3_000L) { while ((holder.uiState.value.sources["bili"]?.tracks?.size ?: 0) < 10) delay(10) }
+        assertEquals(10, holder.uiState.value.sources["bili"]?.tracks?.size)
+        assertEquals(2, holder.uiState.value.sources["bili"]?.page)
+
+        scope.cancel()
     }
 }

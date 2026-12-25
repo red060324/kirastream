@@ -4,7 +4,7 @@
 
 关联已获独立复核通过的调研结论 `R-1`–`R-6`（[research.md](research.md)）及实测证据 [evidence/m3-source-probe.txt](evidence/m3-source-probe.txt)：
 - **可复用底座**：`SourceProviderId`、`AudioTrackKey(providerId, sourceCode, trackId)`、`RoomMusicPlaylistStore` / `MusicRoomEntities`（`v2` 已用开放字符串存 `providerId`/`sourceCode`）、`MusicHttpGuard`、`AudioResponseGuard`、`MusicStreamCache`、`MusicLyricsRepository`（自然回退 `LrclibClient`）、`MiniPlayerBar` 与 M2.5 统一队列语义。
-- **已核查的 iOS 补口**：`MusicCryptoPort.ios.kt#L8-L9` 的 `md5Hex` 当前抛 `UnsupportedOperationException`，本次在 `:core-music` `commonMain` 新增纯 Kotlin RFC 1321 `Md5` 并同步接入 `iosMain`，使四端（Android / Desktop / iOS Arm64 / iOS Simulator）均原生支持 WBI MD5 签名。
+- **已核查的 iOS 兼容**：`origin/main`（PR #68）已基于 Apple `CoreCrypto`（`CC_MD5`/AES/RSA/zlib）完整实现 `MusicCryptoPort.ios.kt`，本次保留主干 `MusicCryptoPort.ios.kt` 零改动，并在 `:core-music` `commonMain` 新增纯 Kotlin RFC 1321 `Md5` 供 `BilibiliWbiSigner` 跨四端复用。
 - **必须隔离保护的旧行为**：`MusicPlatform` 五平台枚举（`WY/TX/KW/KG/MG`）、`QuickJsSandboxAdapter` 单槽 32 MB 契约、`MusicPreferences` 精确 9 键（显式撤回调研原提议的第 10 键与配置页开关）、`MusicHubScreen`（含 0 LX 脚本空态条）、`RelatedOstPreviewSheet`、`MusicSourceConfigScreen`、`ManualSourceSwitchSheet`、以及既有 LX 同平台多脚本顺延/失败短缓存/单曲绑定。
 
 ## 最小替代与推荐
@@ -34,7 +34,7 @@
        - `canPlayTrack(track)` 与 `effectiveSupportedPlatforms()`：移除 `scripts.isEmpty()` 早退，合并 `additionalProviders` 支持平台（0 LX 脚本下 Bilibili 曲目 `canPlayTrack == true`）。
 
 2. **纯 KMP `commonMain` 净室原创 Bilibili 音源包（`apps/android/core-music/.../provider/bilibili/`）**：
-   - `Md5.kt`（`commonMain` 纯 Kotlin RFC 1321，~60 行，参照同模块 `Sha256` 风格）：同时在 `MusicCryptoPort.ios.kt` 接入 `Md5.hex(data)` 补齐 iOS 端 `md5Hex`。
+   - `Md5.kt`（`commonMain` 纯 Kotlin RFC 1321，~60 行，参照同模块 `Sha256` 风格，供 `BilibiliWbiSigner` 跨四端调用；保留 `origin/main` PR #68 已实现的 `MusicCryptoPort.ios.kt` 零改动）。
    - `BilibiliWbiSigner.kt`（纯函数）：
      - 实现 64 位 WBI mixin 置换表、先剔除参数值 `!'()*`、再使用自研 `commonMain` RFC 3986 编码器（空格编为 `%20`、大写十六进制、仅保留 `A-Za-z0-9-_.~`）、按 key 字典序拼接查询串并用 `Md5.hex(query + mixinKey)` 生成 `w_rid`，同一编码串直接作为最终请求 URL 查询串（逐字节一致，彻底避免空格 `+` 导致中文/多词 `-403`）；
      - 标题 HTML 清洗：先剥 `<[^>]+>` 标签，再解码 `&lt;`/`&gt;`/`&quot;`/`&#39;`/`&#x27;`/`&apos;`/`&nbsp;` 及常见十进制/十六进制实体，**最后解码 `&amp;`** 防二次反转义；
@@ -44,7 +44,7 @@
    - `BilibiliAudioProvider.kt`（同时实现 `AudioSourceProvider` 与 `MusicSearchSource`）：
      - `providerId = SourceProviderId.BILIBILI`、`sourceCode = "bili"`、`displayName = "Bilibili"`、`preferredFileExtension = "m4a"`、`preferredMimeType = "audio/mp4"`、`supportedQualities = [Q128K, Q320K]`；
      - 内部有界 64 条内存 LRU（受 `PlatformLock` 保护）缓存 `bvid -> cid`；
-     - `searchTracks(query, limit)`：调 `/x/web-interface/wbi/search/type?search_type=video&keyword=...&page=1&page_size=...`，附匿名 `buvid3; buvid4` Cookie（仅限 API 请求）与 `Referer`/`User-Agent`；遇 `-403`/`-352` 调用 `getSession(staleMixinKey)` 重试最多 1 次；空作者兜底 `"Bilibili"`，过滤空 `bvid` 条目，产出 `AudioTrack(key = AudioTrackKey(BILIBILI, "bili", bvid), ..., extra = mapOf("bvid" to bvid))`；
+     - `searchTracks(query, limit, page)`：调 `/x/web-interface/wbi/search/type?search_type=video&keyword=...&page=<safePage>&page_size=...`，附匿名 `buvid3; buvid4` Cookie（仅限 API 请求）与 `Referer`/`User-Agent`；遇 `-403`/`-352` 调用 `getSession(staleMixinKey)` 重试最多 1 次；空作者兜底 `"Bilibili"`，过滤空 `bvid` 条目，产出 `AudioTrack(key = AudioTrackKey(BILIBILI, "bili", bvid), ..., extra = mapOf("bvid" to bvid))`；
      - `resolveStream(track, preferredQuality, overrideScriptId)`：优先读 `track.extra["cid"]` 或 LRU 缓存，缺失时调 `/x/web-interface/view?bvid=$bvid` 取 P1 `cid`；WBI 签名调 `/x/player/wbi/playurl?bvid=$bvid&cid=$cid&fnval=16&fnver=0&fourk=0`（`-403`/`-352` 最多比较刷新重试 1 次）；仅筛选 `mimeType == "audio/mp4"` 且 `codecs` 以 `"mp4a."` 开头的 AAC-LC 流；`Q320K` 优先 `id == 30280` 否则最高 `bandwidth`，`Q128K` 优先 `id == 30232` 否则 `id == 30216` 否则最低 `bandwidth`；按 `baseUrl` -> `backupUrl` 依次经 `MusicHttpGuard.validateHttpUrl(url, requireHttps = true)` 且显式拒收含 `userinfo`（`Url(url).user != null || password != null`）校验，首个合法地址构造 `ResolvedAudioStream(url, quality = chosenQuality, headers = mapOf("Referer" to "https://www.bilibili.com/", "User-Agent" to BILIBILI_UA), expiresAtEpochMs = computedExpiry)`（**严格不含 `Cookie`**）；全链非法/风控/无可用流均归一化抛出脱敏 `MusicError.NetworkFailure`。
 
 3. **安全跨主机 HTTPS 重定向、有界 Seek 恢复、队列快照与离线下载（`:app` & `:core-music`）**：
@@ -66,11 +66,12 @@
 
 4. **装配与最小 UI 接线（`:app`）**：
    - `KiraStreamApp.kt`：创建单一 `BilibiliAudioProvider`（API 请求使用 `MusicHttpGuard.createCookieFreeClient()` 或等价 `followRedirects = false` 受控客户端，避免复用 `followRedirects = true` 的 `musicCatalogHttpClient` 导致 `buvid` Cookie 跨源跳转），注入 `MusicCatalogService(extraSearchSources = listOf(bilibiliProvider))` 与 `DefaultAudioResolutionPipeline(additionalProviders = listOf(bilibiliProvider))`；`jsSandboxPort` 继续保持严格懒加载。
-   - `MusicSearchScreen.kt`：
-     - 使用 `catalogService.availableSearchSources()` 动态渲染顶部芯片（五平台 + Bilibili），`triggerSearch` 记录并取消前一次 `searchJob` 后调用 `catalogService.searchAllSources(clean, limitPerSource = 20)`；
+   - `MusicSearchScreen.kt` & `MusicSearchViewModel.kt`：
+     - 升级 `MusicSearchStateHolder` / `MusicSearchUiState` 为开放 `sourceCode`（兼容 `selectedPlatform`/`platforms` 只读视图与既有 `MusicPlatform` 重载），调用 `catalogService.searchAllSources` 与 `searchSourcePage` 实现五平台 + Bilibili + 未来开放源的统一分页、滚动位置保持与并发防重；
+     - 使用 `catalogService.availableSearchSources()` 动态渲染顶部芯片（五平台 + Bilibili）；
      - 初始空态文案更新为中立的 `"输入关键词搜索曲库"`；
      - 唯一锁定空态条展示条件：`EmptySourceQuickEnableBar` 仅在 `installedScripts.isEmpty() && selectedSource.providerId == SourceProviderId.LX_SCRIPT && !emptySourceDismissed` 时展示（默认选 `wy`，与既有 0 脚本测试完全兼容；切至 `Bilibili` 芯片自动隐藏并执行 `playHint = null`）；
-     - 精准区分 `onPlay` 阻断提示：1) 先调 `resolutionPipeline?.canPlayTrack(track)`（Bilibili 0 LX 脚本直接放行）；2) 若不可播：`track.key.providerId == SourceProviderId.LX_SCRIPT && installedScripts.isEmpty()` 提示 `"尚未配置音源脚本"`，`track.key.providerId == SourceProviderId.LX_SCRIPT` 其余情况保持 `"当前可用音源不支持${selectedSource.displayName}"`，非 LX 未注册提示 `"当前音源不可用"`。
+     - 精准区分 `onPlay` 阻断提示：1) 先调 `resolutionPipeline?.canPlayTrack(track)`（Bilibili 0 LX 脚本直接放行；LX 曲目遵循 `v1.8.1` 自动顺延策略）；2) 若不可播：`track.key.providerId == SourceProviderId.LX_SCRIPT && installedScripts.isEmpty()` 提示 `"尚未配置音源脚本"`，`track.key.providerId == SourceProviderId.LX_SCRIPT` 其余情况保持 `"当前可用音源不支持${selectedSource.displayName}"`，非 LX 未注册提示 `"当前音源不可用"`。
    - 严守不改动 `MusicHubScreen`、`RelatedOstPreviewSheet`、`MusicSourceConfigScreen`、`ManualSourceSwitchSheet`。
 
 ## 约束与清理

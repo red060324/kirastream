@@ -3,7 +3,7 @@
 Kind: architecture
 Risk: high
 Branch: feat/m3-pipepipe-music-provider
-Base: bdd9d492bc674d449786a63df385da217df5788f
+Base: 7f39e466d10186858ecce716305960109ba410e4
 
 |来源 ID|性质|原话或约束|出处|
 |---|---|---|---|
@@ -16,7 +16,7 @@ Base: bdd9d492bc674d449786a63df385da217df5788f
 
 ## 用户现场与影响
 
-在主干 `bdd9d492bc674d449786a63df385da217df5788f`（`v1.8.0`）上，KiraStream 已完成 M2 + M2.5 华语五平台（网易/QQ/酷我/酷狗/咪咕）洛雪脚本音源、多源自动顺延、假 200 拦截与队列交互优化。但当前新装或无外部洛雪脚本时，用户无法开箱播放任何内置音乐源；同时此前预留的 Phase 2（`PipePipeExtractor`：YouTube / Bilibili）尚未接入，且 `:core-music` 与 `:app` 多处源码仍硬编码假设所有曲目均来自 `SourceProviderId.LX_SCRIPT` 与 5 平台枚举 `MusicPlatform`。
+在主干 `7f39e466d10186858ecce716305960109ba410e4`（`v1.8.1`，含 PR #68 iOS CoreCrypto 壳与 PR #72 音乐分页搜索 + 华语五平台跨平台自动换源）上，KiraStream 已完成 M2 + M2.5 + `v1.8.1` 华语五平台（网易/QQ/酷我/酷狗/咪咕）洛雪脚本音源、多源自动顺延、跨五平台透明回退、假 200 拦截与队列交互优化。但当前新装或无外部洛雪脚本时，用户无法开箱播放任何内置音乐源；同时此前预留的 Phase 2（`PipePipeExtractor`：YouTube / Bilibili）尚未接入，且 `:core-music` 与 `:app` 多处源码仍硬编码假设所有曲目均来自 `SourceProviderId.LX_SCRIPT` 与 5 平台枚举 `MusicPlatform`。
 
 本次目标受影响对象为 Android 消费端（以及未来复用的 KMP Desktop / iOS 端）：在不污染微内核与既有洛雪架构的前提下，以纯 KMP `commonMain` 净室原创方式接入 **Bilibili 内置音频源（零脚本开箱可用）**，并将音乐解析管线、搜索目录、播放控制器、流重定向、队列快照与离线下载升级为真正开放的 **多 `SourceProviderId` 插件架构**，使未来接入 YouTube、Navidrome、WebDAV 或本地音频时零侵入、零数据库迁移。
 

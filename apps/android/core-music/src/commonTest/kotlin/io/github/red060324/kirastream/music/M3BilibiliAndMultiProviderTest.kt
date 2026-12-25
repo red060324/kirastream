@@ -536,6 +536,19 @@ class M3BilibiliAndMultiProviderTest {
         assertEquals(2, spiCalls)
         assertEquals(2, navCalls)
         assertEquals(0, kv.writeCount)
+
+        // Open-source pagination (page >= 2) propagates page=2 through WBI query and MusicCatalogService.searchSourcePage
+        val page2Found = provider.searchTracks("Idol", limit = 20, page = 2)
+        assertEquals(2, page2Found.size)
+        assertTrue(lastSearchRawQuery.contains("page=2"))
+        val pagedCatalog = MusicCatalogService(
+            platforms = listOf(StubPlatform(MusicPlatform.WY)),
+            extraSearchSources = listOf(provider),
+        )
+        val page2Result = pagedCatalog.searchSourcePage("bili", "Idol", page = 2, limit = 20)
+        assertNull(page2Result.error)
+        assertEquals(2, page2Result.tracks.size)
+        assertTrue(lastSearchRawQuery.contains("page=2"))
     }
 
     @Test
@@ -978,6 +991,37 @@ class M3BilibiliAndMultiProviderTest {
             assertFailsWith<MusicDomainException> { pipeline.resolveCandidate(wyTrack(), c) }
         }
         assertEquals(0, biliCalls)
+
+        // 1b. Coexistence offline fake-200 fallback: sA returns fake 200 HTML -> falls back to sB cleanly, Bilibili calls == 0
+        val offlineSandbox = StubSandbox { script, _, quality ->
+            if (script.id == "sA") {
+                ResolvedAudioStream("https://cdn.lx.example/fake200.mp3", quality)
+            } else {
+                ResolvedAudioStream("https://cdn.lx.example/real_b.mp3", quality)
+            }
+        }
+        val offlineLxProvider = LxScriptProvider(scripts, { offlineSandbox }, prefs)
+        val offlinePipeline = DefaultAudioResolutionPipeline(scripts, offlineLxProvider, prefs, additionalProviders = listOf(biliProvider))
+        val offStore = MemoryOfflineStore()
+        val offFiles = MemoryFilePort()
+        val offScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val audioBytes = ByteArray(128) { 0x55 }
+        val offClient = HttpClient(MockEngine { req ->
+            if (req.url.encodedPath.endsWith("fake200.mp3")) {
+                respond("<html>blocked</html>", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "text/html"))
+            } else {
+                respond(audioBytes, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "audio/mpeg"))
+            }
+        }) { followRedirects = false }
+        val offMgr = MusicOfflineManager(offStore, offFiles, offlineLxProvider, offClient, offScope, resolutionPipeline = offlinePipeline)
+        val offTrack = wyTrack("w_coexist_off")
+        offMgr.enqueueTrack(offTrack, AudioQuality.Q320K)
+        withTimeout(5_000L) {
+            while (offStore.findById(MusicOfflineManager.itemIdFor(offTrack.key))?.state != DownloadState.COMPLETED) delay(15)
+        }
+        assertEquals(DownloadState.COMPLETED, offStore.findById(MusicOfflineManager.itemIdFor(offTrack.key))?.state)
+        assertEquals(0, biliCalls)
+        offScope.cancel()
 
         // 2. Bilibili track lyrics naturally fall back to LrclibClient
         var lrclibCalls = 0
