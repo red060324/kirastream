@@ -350,6 +350,7 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
             queueStore = io.github.red060324.kirastream.data.music.MusicQueueStore(noBackupFilesDir, appScope),
             streamCache = { musicStreamCache },
             network = io.github.red060324.kirastream.data.music.unmeteredNetworks(applicationContext),
+            catalogService = musicCatalogService,
         )
     }
 

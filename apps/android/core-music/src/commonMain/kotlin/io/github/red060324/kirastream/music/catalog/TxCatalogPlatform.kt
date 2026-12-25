@@ -34,7 +34,12 @@ class TxCatalogPlatform(
         "Origin" to "https://y.qq.com",
     )
 
-    override suspend fun searchTracks(query: String, limit: Int): List<AudioTrack> {
+    override suspend fun searchTracks(query: String, limit: Int): List<AudioTrack> =
+        searchTracks(query, limit, 1)
+
+    override suspend fun searchTracks(query: String, limit: Int, page: Int): List<AudioTrack> {
+        val safeLimit = limit.coerceIn(1, 50)
+        val safePage = page.coerceAtLeast(1)
         val payload = buildJsonObject {
             put("comm", buildJsonObject {
                 put("ct", "19")
@@ -46,8 +51,8 @@ class TxCatalogPlatform(
                 put("module", "music.search.SearchCgiService")
                 put("param", buildJsonObject {
                     put("grp", 1)
-                    put("num_per_page", limit.coerceIn(1, 50))
-                    put("page_num", 1)
+                    put("num_per_page", safeLimit)
+                    put("page_num", safePage)
                     put("query", query)
                     put("search_type", 0)
                 })
@@ -63,7 +68,13 @@ class TxCatalogPlatform(
         return list.mapNotNull { it.asObj()?.let(::parseSong) }
     }
 
-    override suspend fun fetchDiscoverPlaylists(limit: Int): List<MusicDiscoverPlaylist> {
+    override suspend fun fetchDiscoverPlaylists(limit: Int): List<MusicDiscoverPlaylist> =
+        fetchDiscoverPlaylists(limit, 1)
+
+    override suspend fun fetchDiscoverPlaylists(limit: Int, page: Int): List<MusicDiscoverPlaylist> {
+        val safeLimit = limit.coerceIn(1, 30)
+        val safePage = page.coerceAtLeast(1)
+        val sin = (safePage - 1) * safeLimit
         val payload = buildJsonObject {
             put("comm", buildJsonObject { put("cv", 1602); put("ct", 20) })
             put("playlist", buildJsonObject {
@@ -71,8 +82,8 @@ class TxCatalogPlatform(
                 put("module", "playlist.PlayListPlazaServer")
                 put("param", buildJsonObject {
                     put("id", 10000000)
-                    put("sin", 0)
-                    put("size", limit.coerceIn(1, 30))
+                    put("sin", sin)
+                    put("size", safeLimit)
                     put("order", 5)
                     put("is_parent", 0)
                 })

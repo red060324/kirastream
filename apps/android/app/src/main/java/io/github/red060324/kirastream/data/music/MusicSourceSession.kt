@@ -75,6 +75,11 @@ internal class MusicSourceSession(
         pipeline.clearFailureCache()
     }
 
+    fun invalidate(identity: String) {
+        links.remove(identity)
+        cache?.invoke()?.invalidate(identity)
+    }
+
     fun toSelection(track: AudioTrack, candidate: AudioResolutionCandidate, preferred: AudioQuality): MusicSelection {
         val ref = ScriptRef(candidate.scriptId, candidate.scriptVersion)
         val identity = listOf(

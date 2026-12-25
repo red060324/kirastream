@@ -3,11 +3,13 @@ package io.github.red060324.kirastream.data.music
 import io.github.red060324.kirastream.core.currentTimeMillis
 import io.github.red060324.kirastream.core.domain.model.DownloadState
 import io.github.red060324.kirastream.core.domain.port.MediaFocusCoordinator
+import io.github.red060324.kirastream.music.catalog.MusicCatalogService
 import io.github.red060324.kirastream.music.domain.AudioQuality
 import io.github.red060324.kirastream.music.domain.AudioTrack
 import io.github.red060324.kirastream.music.domain.LyricsDocument
 import io.github.red060324.kirastream.music.domain.MusicDomainException
 import io.github.red060324.kirastream.music.domain.MusicError
+import io.github.red060324.kirastream.music.domain.MusicPlatform
 import io.github.red060324.kirastream.music.domain.PlayMode
 import io.github.red060324.kirastream.music.domain.QueueNavigationPolicy
 import io.github.red060324.kirastream.music.domain.ResolvedAudioStream
@@ -18,6 +20,7 @@ import io.github.red060324.kirastream.music.lyrics.MusicLyricsRepository
 import io.github.red060324.kirastream.music.offline.MusicOfflineManager
 import io.github.red060324.kirastream.music.port.MusicPreferences
 import io.github.red060324.kirastream.music.provider.AudioResolutionPipeline
+import io.github.red060324.kirastream.music.provider.CrossPlatformTrackMatcher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +35,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class NoticeEvent(
     val id: Long,
@@ -63,9 +67,15 @@ data class MusicPlaybackUiState(
     val activeScriptId: String? = null,
     val manualOverrideScriptId: String? = null,
     val lastCacheKey: String? = null,
+    val fallbackPlaybackTrack: AudioTrack? = null,
+    val fallbackScriptName: String? = null,
 ) {
     val currentTrack: AudioTrack?
         get() = queue.getOrNull(currentIndex)
+
+    /** Actual track currently backing stream resolution/playback (differs from [currentTrack] during cross-platform fallback). */
+    val effectivePlaybackTrack: AudioTrack?
+        get() = fallbackPlaybackTrack ?: currentTrack
 
     val hasActiveTrack: Boolean
         get() = currentTrack != null
@@ -95,6 +105,8 @@ class MusicPlaybackController(
     streamCache: (() -> MusicStreamCache)? = null,
     network: Flow<android.net.Network?>? = null,
     private val now: () -> Long = ::currentTimeMillis,
+    internal val catalogService: MusicCatalogService? = null,
+    private val crossPlatformSearchTimeoutMs: Long = DEFAULT_CROSS_PLATFORM_SEARCH_TIMEOUT_MS,
 ) {
     private val _state = MutableStateFlow(
         MusicPlaybackUiState(
@@ -109,6 +121,7 @@ class MusicPlaybackController(
     private var noticeSeq = 0L
     private var resolveJob: Job? = null
     private var lyricsJob: Job? = null
+    private var fallbackLyricsJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var progressJob: Job? = null
     @Volatile private var preloadJob: Job? = null
@@ -120,7 +133,10 @@ class MusicPlaybackController(
     private var prepared = false
     private var refreshing = false
     private var selection: MusicSelection? = null
-    private var currentAttemptedScriptIds: MutableSet<String> = linkedSetOf()
+    private var currentAttemptedPairs: MutableSet<Pair<String, String>> = linkedSetOf()
+    private var currentAttemptedCrossTrackKeys: MutableSet<String> = linkedSetOf()
+    private var currentCrossPlatformCandidates: List<AudioTrack>? = null
+    private var lastFailureError: MusicError? = null
     internal var expires: Long? = null
         private set
     @Volatile private var pendingPreference: AudioQuality? = null
@@ -673,12 +689,16 @@ class MusicPlaybackController(
         generation++
         resolveJob?.cancel()
         lyricsJob?.cancel()
+        fallbackLyricsJob?.cancel()
         sleepTimerJob?.cancel()
         progressJob?.cancel()
         prepared = false
         selection = null
         pendingPlayNextCount = 0
-        currentAttemptedScriptIds.clear()
+        currentAttemptedPairs.clear()
+        currentAttemptedCrossTrackKeys.clear()
+        currentCrossPlatformCandidates = null
+        lastFailureError = null
         backend.stopAndClear()
         (backend as? ServiceBackedMusicPlayerBackend)?.detach()
         _state.value = MusicPlaybackUiState(
@@ -703,8 +723,55 @@ class MusicPlaybackController(
     fun retryCurrentTrack() {
         val cur = _state.value
         if (cur.currentTrack == null) return
+        if (cur.error != null) {
+            // Manual retry after terminal error: reset cross-platform context and start clean from originTrack.
+            val strictPin = cur.manualOverrideScriptId != null || !resolutionPipeline.isAutoFallbackEnabled()
+            val pinId = if (strictPin && cur.fallbackPlaybackTrack == null) {
+                cur.manualOverrideScriptId ?: cur.activeScriptId
+            } else {
+                null
+            }
+            val pinVer = if (pinId != null) cur.scriptVersion else null
+            playAtIndex(
+                queue = cur.queue,
+                index = cur.currentIndex,
+                startPositionMs = cur.positionMs,
+                manualOverrideScriptId = cur.manualOverrideScriptId,
+                resetSleepTimerIfManual = false,
+                pinnedScriptId = pinId,
+                pinnedVersion = pinVer,
+                retry = true,
+                preferred = cur.activeQuality,
+                queueContextId = cur.queueContextId,
+            )
+            return
+        }
+
+        val existingFallback = cur.fallbackPlaybackTrack
+        if (existingFallback != null) {
+            // Resuming after onServiceDetached() while in cross-platform playback: never pin foreign script to originTrack.
+            playAtIndex(
+                queue = cur.queue,
+                index = cur.currentIndex,
+                startPositionMs = cur.positionMs,
+                manualOverrideScriptId = null,
+                resetSleepTimerIfManual = false,
+                pinnedScriptId = cur.activeScriptId,
+                pinnedVersion = cur.scriptVersion,
+                retry = false,
+                preferred = cur.activeQuality,
+                fallbackTrack = existingFallback,
+                attemptedPairs = currentAttemptedPairs.toSet(),
+                attemptedCrossTrackKeys = currentAttemptedCrossTrackKeys.toSet(),
+                crossPlatformCandidates = currentCrossPlatformCandidates,
+                suppressFallbackNotice = true,
+                queueContextId = cur.queueContextId,
+            )
+            return
+        }
+
         val strictPin = cur.manualOverrideScriptId != null || !resolutionPipeline.isAutoFallbackEnabled()
-        val isResumeFromSnapshot = !prepared && cur.error == null && cur.manualOverrideScriptId == null
+        val isResumeFromSnapshot = !prepared && cur.manualOverrideScriptId == null
         val pinId = when {
             strictPin -> cur.manualOverrideScriptId ?: cur.activeScriptId
             isResumeFromSnapshot -> cur.activeScriptId
@@ -719,7 +786,7 @@ class MusicPlaybackController(
             resetSleepTimerIfManual = false,
             pinnedScriptId = pinId,
             pinnedVersion = pinVer,
-            retry = cur.error != null,
+            retry = false,
             preferred = cur.activeQuality,
             queueContextId = cur.queueContextId,
         )
@@ -731,7 +798,8 @@ class MusicPlaybackController(
      */
     fun switchQuality(targetQuality: AudioQuality) {
         val cur = _state.value
-        val track = cur.currentTrack ?: return
+        val originTrack = cur.currentTrack ?: return
+        val effectiveTrack = cur.effectivePlaybackTrack ?: return
         if (cur.isOfflinePlayback) {
             emitNotice("当前为离线 ${cur.activeQuality.shortBadge}，不可切换在线音质")
             return
@@ -745,15 +813,15 @@ class MusicPlaybackController(
         resetPreload()
         resolveJob = scope.launch {
             try {
-                val target = sources.selectPinned(track, targetQuality, pinnedId, cur.scriptVersion)
+                val target = sources.selectPinned(effectiveTrack, targetQuality, pinnedId, cur.scriptVersion)
                 if (target.quality != targetQuality) throw MusicDomainException(MusicError.UnsupportedQuality(targetQuality))
-                val stream = sources.resolve(track, target, exact = true)
+                val stream = sources.resolve(effectiveTrack, target, exact = true)
                 if (!isActive || cur.instance != state.value.instance || mediaFocusCoordinator.isExclusiveForegroundActive.value) return@launch
                 val position = backend.currentPositionMs()
                 preferences.setPreferredQuality(stream.quality)
                 generation++
                 refreshing = false
-                start(track, stream, target, position, cur.manualOverrideScriptId)
+                start(originTrack, effectiveTrack, stream, target, position, cur.manualOverrideScriptId)
                 emitNotice("已切换至 ${stream.quality.shortBadge}")
             } catch (e: CancellationException) {
                 throw e
@@ -841,7 +909,7 @@ class MusicPlaybackController(
     internal fun resolveMissingBytes(): (suspend () -> ResolvedAudioStream)? {
         val source = selection ?: return null
         val current = state.value
-        val track = current.currentTrack ?: return null
+        val track = current.effectivePlaybackTrack ?: return null
         return {
             check(state.value.instance == current.instance)
             val fresh = sources.selectPinned(track, source.preferred, source.ref.id, source.ref.version)
@@ -917,6 +985,11 @@ class MusicPlaybackController(
                     resetSleepTimerIfManual = false,
                     retry = cur.error != null,
                     preferred = cur.activeQuality,
+                    fallbackTrack = cur.fallbackPlaybackTrack,
+                    attemptedPairs = currentAttemptedPairs.toSet(),
+                    attemptedCrossTrackKeys = currentAttemptedCrossTrackKeys.toSet(),
+                    crossPlatformCandidates = currentCrossPlatformCandidates,
+                    suppressFallbackNotice = cur.fallbackPlaybackTrack != null,
                     queueContextId = cur.queueContextId,
                 )
             }
@@ -929,46 +1002,47 @@ class MusicPlaybackController(
         httpCode: Int? = null,
         versionChanged: Boolean = false,
         nonAudio: Boolean = false,
+        sourceError: Boolean = true,
     ) {
         val cur = state.value
-        if (nonAudio && wantsPlayback && !cur.isOfflinePlayback && cur.hasActiveTrack) {
-            val failedSelection = selection
-            val track = cur.currentTrack!!
-            if (failedSelection != null) {
-                sources.links.remove(failedSelection.identity)
-                resolutionPipeline.reportStreamFailure(
-                    trackKey = track.key,
-                    scriptId = failedSelection.ref.id,
-                    scriptVersion = failedSelection.ref.version,
-                    nonAudio = true,
-                )
-            }
-            val failedId = failedSelection?.ref?.id ?: cur.activeScriptId
-            if (cur.manualOverrideScriptId == null && resolutionPipeline.isAutoFallbackEnabled()) {
-                val nextAttempted = currentAttemptedScriptIds.toMutableSet().apply {
-                    if (!failedId.isNullOrBlank()) add(failedId)
-                }
-                playAtIndex(
-                    queue = cur.queue,
-                    index = cur.currentIndex,
-                    startPositionMs = cur.positionMs,
-                    manualOverrideScriptId = null,
-                    resetSleepTimerIfManual = false,
-                    forceOnline = true,
-                    retry = false,
-                    preferred = cur.activeQuality,
-                    attemptedScriptIds = nextAttempted,
-                    queueContextId = cur.queueContextId,
-                )
-                return
-            }
+        if (!wantsPlayback || !cur.hasActiveTrack) {
+            if (!cur.hasActiveTrack) return
             resolveJob?.cancel()
-            fail(MusicError.NetworkFailure(httpCode, "音源返回非音频内容，请换源或重试"))
+            fail(
+                if (!sourceError) {
+                    MusicError.Unexpected("音频播放异常，请重试")
+                } else {
+                    MusicError.NetworkFailure(
+                        httpCode,
+                        when {
+                            cur.isOfflinePlayback -> "本地音频播放失败"
+                            nonAudio -> "音源返回非音频内容，请换源或重试"
+                            httpCode == 403 || httpCode == 401 -> "音频访问被拒绝，请检查音源权限"
+                            else -> "音频请求失败，请重试"
+                        },
+                    )
+                },
+            )
+            return
+        }
+
+        if (!sourceError) {
+            // Local service-binding / AudioTrack / offload / decoder-reclaimed / DRM / runtime error:
+            // NEVER invalidate healthy links/cache, NEVER pollute failure cache, NEVER trigger fallback.
+            resolveJob?.cancel()
+            fail(MusicError.Unexpected("音频播放异常，请重试"))
+            return
+        }
+
+        if (cur.isOfflinePlayback) {
+            resolveJob?.cancel()
+            fail(MusicError.NetworkFailure(httpCode, "本地音频播放失败"))
             return
         }
 
         val expired = httpCode in setOf(401, 403, 410) && expires?.let { it <= now() } == true
-        if (wantsPlayback && (expired || versionChanged) && !refreshing && !cur.isOfflinePlayback && cur.hasActiveTrack) {
+        if (!nonAudio && (expired || versionChanged) && !refreshing) {
+            // Single same-source refresh preserving cross-platform & attempted context to prevent loops.
             playAtIndex(
                 queue = cur.queue,
                 index = cur.currentIndex,
@@ -981,22 +1055,62 @@ class MusicPlaybackController(
                 retry = true,
                 preferred = cur.activeQuality,
                 recovery = true,
+                fallbackTrack = cur.fallbackPlaybackTrack,
+                attemptedPairs = currentAttemptedPairs.toSet(),
+                attemptedCrossTrackKeys = currentAttemptedCrossTrackKeys.toSet(),
+                crossPlatformCandidates = currentCrossPlatformCandidates,
+                lastError = lastFailureError,
+                suppressFallbackNotice = true,
                 queueContextId = cur.queueContextId,
             )
             return
         }
-        resolveJob?.cancel()
-        selection?.let { sources.links.remove(it.identity) }
-        fail(
-            MusicError.NetworkFailure(
-                httpCode,
-                when {
-                    cur.isOfflinePlayback -> "本地音频播放失败"
-                    httpCode == 403 || httpCode == 401 -> "音频访问被拒绝，请检查音源权限"
-                    else -> "音频请求失败，请重试"
-                },
-            ),
+
+        val backendError = MusicError.NetworkFailure(
+            httpCode,
+            when {
+                nonAudio -> "音源返回非音频内容，请换源或重试"
+                httpCode == 403 || httpCode == 401 -> "音频访问被拒绝，请检查音源权限"
+                else -> "音频请求失败，请重试"
+            },
         )
+        val failedSelection = selection
+        val effectiveTrack = cur.effectivePlaybackTrack!!
+        if (failedSelection != null) {
+            sources.invalidate(failedSelection.identity)
+            resolutionPipeline.reportStreamFailure(
+                trackKey = effectiveTrack.key,
+                scriptId = failedSelection.ref.id,
+                scriptVersion = failedSelection.ref.version,
+                nonAudio = nonAudio,
+            )
+        }
+        val failedId = failedSelection?.ref?.id ?: cur.activeScriptId
+        if (cur.manualOverrideScriptId == null && resolutionPipeline.isAutoFallbackEnabled()) {
+            val nextAttemptedPairs = currentAttemptedPairs.toMutableSet().apply {
+                if (!failedId.isNullOrBlank()) add(effectiveTrack.key.serialized to failedId)
+            }
+            playAtIndex(
+                queue = cur.queue,
+                index = cur.currentIndex,
+                startPositionMs = cur.positionMs,
+                manualOverrideScriptId = null,
+                resetSleepTimerIfManual = false,
+                forceOnline = true,
+                retry = false,
+                preferred = cur.activeQuality,
+                fallbackTrack = cur.fallbackPlaybackTrack,
+                attemptedPairs = nextAttemptedPairs,
+                attemptedCrossTrackKeys = currentAttemptedCrossTrackKeys.toSet(),
+                crossPlatformCandidates = currentCrossPlatformCandidates,
+                lastError = backendError,
+                queueContextId = cur.queueContextId,
+            )
+            return
+        }
+
+        resolveJob?.cancel()
+        fail(backendError)
     }
 
     private fun fail(error: MusicError) {
@@ -1030,21 +1144,35 @@ class MusicPlaybackController(
         retry: Boolean = false,
         preferred: AudioQuality = preferences.getPreferredQuality(),
         recovery: Boolean = false,
-        attemptedScriptIds: Set<String> = emptySet(),
+        fallbackTrack: AudioTrack? = null,
+        attemptedPairs: Set<Pair<String, String>> = emptySet(),
+        attemptedCrossTrackKeys: Set<String> = emptySet(),
+        crossPlatformCandidates: List<AudioTrack>? = null,
+        lastError: MusicError? = null,
+        suppressFallbackNotice: Boolean = false,
         queueContextId: String? = state.value.queueContextId,
     ) {
         val track = queue.getOrNull(index) ?: return
+        val prevState = state.value
+        val sameOriginTrack = prevState.currentTrack?.key == track.key
+        val keepExistingLyrics = sameOriginTrack && prevState.lyrics != null
         val gen = ++generation
         resolveJob?.cancel()
-        lyricsJob?.cancel()
+        if (!keepExistingLyrics) {
+            lyricsJob?.cancel()
+            fallbackLyricsJob?.cancel()
+        }
         progressJob?.cancel()
         prepared = false
         wantsPlayback = true
         refreshing = recovery
-        pendingPreference = if (!retry && manualOverrideScriptId == null && attemptedScriptIds.isEmpty()) preferred else null
+        pendingPreference = if (!retry && manualOverrideScriptId == null && attemptedPairs.isEmpty() && fallbackTrack == null) preferred else null
         selection = null
         expires = null
-        currentAttemptedScriptIds = attemptedScriptIds.toMutableSet()
+        currentAttemptedPairs = attemptedPairs.toMutableSet()
+        currentAttemptedCrossTrackKeys = attemptedCrossTrackKeys.toMutableSet()
+        currentCrossPlatformCandidates = crossPlatformCandidates
+        lastFailureError = lastError
         backend.stopAndClear()
         _state.update {
             it.copy(
@@ -1057,16 +1185,18 @@ class MusicPlaybackController(
                 isBuffering = false,
                 bufferedPositionMs = 0,
                 positionMs = startPositionMs,
-                durationMs = track.durationMs.coerceAtLeast(0),
+                durationMs = (fallbackTrack?.durationMs?.takeIf { d -> d > 0L } ?: track.durationMs).coerceAtLeast(0),
                 activeQuality = preferred,
                 activeScriptId = pinnedScriptId ?: manualOverrideScriptId,
                 manualOverrideScriptId = manualOverrideScriptId,
                 scriptVersion = pinnedVersion,
                 isOfflinePlayback = false,
                 lastCacheKey = null,
+                fallbackPlaybackTrack = fallbackTrack,
+                fallbackScriptName = if (fallbackTrack != null) prevState.fallbackScriptName else null,
                 dismissedWhilePlaying = false,
-                lyrics = null,
-                isLyricsLoading = true,
+                lyrics = if (keepExistingLyrics) prevState.lyrics else null,
+                isLyricsLoading = !keepExistingLyrics,
                 error = null,
                 statusNoticeEvent = null,
                 offlineMissingTrack = null,
@@ -1075,22 +1205,32 @@ class MusicPlaybackController(
         if (resetSleepTimerIfManual && state.value.sleepTimer.preset == SleepTimerPreset.END_OF_TRACK) cancelSleepTimer()
         resetPreload()
         queueStore?.save(state.value)
-        lyricsJob = scope.launch {
-            val doc = try {
-                withContext(Dispatchers.IO) { lyricsRepository.loadLyrics(track) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
-            }
-            if (isActive && state.value.currentTrack?.key == track.key) {
-                _state.update { it.copy(lyrics = doc, isLyricsLoading = false) }
+        if (!keepExistingLyrics) {
+            lyricsJob = scope.launch {
+                val doc = try {
+                    withContext(Dispatchers.IO) { lyricsRepository.loadLyrics(track) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                if (!isActive || state.value.currentTrack?.key != track.key) return@launch
+                if (doc != null) {
+                    _state.update { it.copy(lyrics = doc, isLyricsLoading = false) }
+                    return@launch
+                }
+                val activeFallback = state.value.fallbackPlaybackTrack
+                if (activeFallback != null && activeFallback.key != track.key) {
+                    loadFallbackLyrics(track, activeFallback)
+                } else {
+                    _state.update { it.copy(lyrics = null, isLyricsLoading = false) }
+                }
             }
         }
 
         resolveJob = scope.launch {
             try {
-                val local = if (forceOnline) null else withContext(Dispatchers.IO) {
+                val local = if (forceOnline || fallbackTrack != null) null else withContext(Dispatchers.IO) {
                     val item = offlineManager.findItemForTrack(track.key)
                     if (item?.state != DownloadState.COMPLETED) return@withContext null
                     val file = offlineManager.findCompletedLocalFile(track.key)
@@ -1107,117 +1247,288 @@ class MusicPlaybackController(
                         pause()
                         return@launch
                     }
-                    start(track, local, null, startPositionMs, manualOverrideScriptId)
+                    start(track, track, local, null, startPositionMs, manualOverrideScriptId)
                     return@launch
                 }
+
+                val allowAutoFallback = manualOverrideScriptId == null && resolutionPipeline.isAutoFallbackEnabled()
 
                 if (pinnedScriptId != null) {
-                    val pinned = sources.selectPinned(track, preferred, pinnedScriptId, pinnedVersion) { ref ->
-                        if (isActive && gen == generation) {
-                            _state.update { it.copy(activeScriptId = ref.id, scriptVersion = ref.version) }
-                            queueStore?.save(state.value)
+                    val activeTarget = fallbackTrack ?: track
+                    val pinnedSuccess: Pair<MusicSelection, ResolvedAudioStream>? = try {
+                        val pinned = sources.selectPinned(activeTarget, preferred, pinnedScriptId, pinnedVersion) { ref ->
+                            if (isActive && gen == generation) {
+                                _state.update { it.copy(activeScriptId = ref.id, scriptVersion = ref.version) }
+                                queueStore?.save(state.value)
+                            }
                         }
-                    }
-                    if (!isActive || gen != generation) return@launch
-                    val stream = sources.resolve(track, pinned, retry = retry)
-                    if (!isActive || gen != generation) return@launch
-                    if (mediaFocusCoordinator.isExclusiveForegroundActive.value) {
-                        pause()
-                        return@launch
-                    }
-                    start(track, stream, pinned, startPositionMs, manualOverrideScriptId)
-                    return@launch
-                }
-
-                val candidates = try {
-                    sources.planSelections(
-                        track = track,
-                        preferred = preferred,
-                        manualOverrideScriptId = manualOverrideScriptId,
-                        excludeScriptIds = attemptedScriptIds,
-                    )
-                } catch (e: MusicDomainException) {
-                    if (e.error is MusicError.UnsupportedPlatform &&
-                        manualOverrideScriptId == null &&
-                        !resolutionPipeline.isAutoFallbackEnabled()
-                    ) {
-                        val primaryRef = withContext(Dispatchers.IO) { resolutionPipeline.activePrimaryScriptRef() }
-                        if (primaryRef != null && isActive && gen == generation) {
-                            _state.update { it.copy(activeScriptId = primaryRef.first, scriptVersion = primaryRef.second) }
-                            queueStore?.save(state.value)
+                        if (!isActive || gen != generation) return@launch
+                        val stream = try {
+                            sources.resolve(activeTarget, pinned, retry = retry)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (allowAutoFallback) {
+                                resolutionPipeline.reportStreamFailure(
+                                    trackKey = activeTarget.key,
+                                    scriptId = pinned.ref.id,
+                                    scriptVersion = pinned.ref.version,
+                                    nonAudio = false,
+                                )
+                                currentAttemptedPairs.add(activeTarget.key.serialized to pinned.ref.id)
+                                lastFailureError = safeError((e as? MusicDomainException)?.error)
+                                null
+                            } else {
+                                throw e
+                            }
                         }
-                    }
-                    throw e
-                }
-                if (!isActive || gen != generation) return@launch
-
-                if (candidates.isEmpty()) {
-                    val exhaustedError = if (attemptedScriptIds.isNotEmpty()) {
-                        MusicError.NetworkFailure(userMessage = "音源返回非音频内容，请换源或重试")
-                    } else {
-                        MusicError.NoActiveScript("音源不可用，请重新选择音源")
-                    }
-                    fail(exhaustedError)
-                    return@launch
-                }
-
-                val attempted = attemptedScriptIds.toMutableSet()
-                var lastError: Throwable? = null
-                for ((idx, candidateSel) in candidates.withIndex()) {
-                    if (!isActive || gen != generation) return@launch
-                    attempted += candidateSel.ref.id
-                    currentAttemptedScriptIds = attempted
-                    _state.update {
-                        it.copy(
-                            activeScriptId = candidateSel.ref.id,
-                            scriptVersion = candidateSel.ref.version,
-                        )
-                    }
-                    queueStore?.save(state.value)
-
-                    val stream = try {
-                        sources.resolve(track, candidateSel, retry = retry && idx == 0)
+                        stream?.let { pinned to it }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (e: Exception) {
-                        lastError = e
-                        resolutionPipeline.reportStreamFailure(
-                            trackKey = track.key,
-                            scriptId = candidateSel.ref.id,
-                            scriptVersion = candidateSel.ref.version,
-                            nonAudio = false,
-                        )
-                        if (manualOverrideScriptId != null || !resolutionPipeline.isAutoFallbackEnabled()) {
-                            break
+                    } catch (e: MusicDomainException) {
+                        if (allowAutoFallback) {
+                            // If script was deleted or upgraded (v1 -> v2), do NOT poison or exclude the upgraded script.
+                            if (e.error !is MusicError.NoActiveScript) {
+                                if (!pinnedVersion.isNullOrBlank()) {
+                                    resolutionPipeline.reportStreamFailure(
+                                        trackKey = activeTarget.key,
+                                        scriptId = pinnedScriptId,
+                                        scriptVersion = pinnedVersion,
+                                        nonAudio = false,
+                                    )
+                                }
+                                currentAttemptedPairs.add(activeTarget.key.serialized to pinnedScriptId)
+                            }
+                            lastFailureError = safeError(e.error)
+                            null
+                        } else {
+                            throw e
                         }
-                        continue
+                    } catch (e: Exception) {
+                        if (allowAutoFallback) {
+                            if (!pinnedVersion.isNullOrBlank()) {
+                                resolutionPipeline.reportStreamFailure(
+                                    trackKey = activeTarget.key,
+                                    scriptId = pinnedScriptId,
+                                    scriptVersion = pinnedVersion,
+                                    nonAudio = false,
+                                )
+                            }
+                            currentAttemptedPairs.add(activeTarget.key.serialized to pinnedScriptId)
+                            lastFailureError = safeError((e as? MusicDomainException)?.error)
+                            null
+                        } else {
+                            throw e
+                        }
                     }
-
                     if (!isActive || gen != generation) return@launch
-                    if (mediaFocusCoordinator.isExclusiveForegroundActive.value) {
-                        pause()
+                    if (pinnedSuccess != null) {
+                        if (mediaFocusCoordinator.isExclusiveForegroundActive.value) {
+                            pause()
+                            return@launch
+                        }
+                        val (pinned, stream) = pinnedSuccess
+                        start(
+                            originTrack = track,
+                            playbackTrack = activeTarget,
+                            stream = stream,
+                            source = pinned,
+                            position = clampedStartPosition(activeTarget, startPositionMs),
+                            manualOverrideScriptId = manualOverrideScriptId,
+                        )
                         return@launch
                     }
+                    refreshing = false
+                }
 
-                    // Persist single-track binding on manual switch success OR transparent fallback hit
-                    val triggeredFallback = manualOverrideScriptId == null &&
-                        (candidateSel.isFallback || attemptedScriptIds.isNotEmpty())
-                    if (manualOverrideScriptId != null || triggeredFallback) {
-                        resolutionPipeline.recordTrackBinding(
-                            trackKey = track.key,
-                            scriptId = candidateSel.ref.id,
-                            scriptVersion = candidateSel.ref.version,
+                suspend fun tryPlatformCandidates(
+                    targetTrack: AudioTrack,
+                    isCrossPlatform: Boolean,
+                    firstRetry: Boolean,
+                ): Boolean {
+                    val excludeScriptIds = currentAttemptedPairs
+                        .filter { it.first == targetTrack.key.serialized }
+                        .mapTo(hashSetOf()) { it.second }
+                    val overrideId = if (isCrossPlatform) null else manualOverrideScriptId
+                    val candidates = try {
+                        sources.planSelections(
+                            track = targetTrack,
+                            preferred = preferred,
+                            manualOverrideScriptId = overrideId,
+                            excludeScriptIds = excludeScriptIds,
                         )
+                    } catch (e: MusicDomainException) {
+                        if (!isCrossPlatform &&
+                            e.error is MusicError.UnsupportedPlatform &&
+                            manualOverrideScriptId == null &&
+                            !resolutionPipeline.isAutoFallbackEnabled()
+                        ) {
+                            val primaryRef = withContext(Dispatchers.IO) { resolutionPipeline.activePrimaryScriptRef() }
+                            if (primaryRef != null && isActive && gen == generation) {
+                                _state.update { it.copy(activeScriptId = primaryRef.first, scriptVersion = primaryRef.second) }
+                                queueStore?.save(state.value)
+                            }
+                        }
+                        if (allowAutoFallback && e.error is MusicError.UnsupportedPlatform) {
+                            lastFailureError = safeError(e.error)
+                            return false
+                        }
+                        if (isCrossPlatform) {
+                            lastFailureError = safeError(e.error)
+                            return false
+                        }
+                        throw e
                     }
-                    start(track, stream, candidateSel, startPositionMs, manualOverrideScriptId)
-                    if (triggeredFallback) {
-                        emitNotice("主源不可用，已由「${candidateSel.scriptName}」播放")
+                    if (!isActive || gen != generation) return false
+                    if (candidates.isEmpty()) return false
+
+                    for ((idx, candidateSel) in candidates.withIndex()) {
+                        if (!isActive || gen != generation) return false
+                        currentAttemptedPairs.add(targetTrack.key.serialized to candidateSel.ref.id)
+                        _state.update {
+                            it.copy(
+                                activeScriptId = candidateSel.ref.id,
+                                scriptVersion = candidateSel.ref.version,
+                            )
+                        }
+                        if (!isCrossPlatform) {
+                            queueStore?.save(state.value)
+                        }
+
+                        val stream = try {
+                            sources.resolve(targetTrack, candidateSel, retry = firstRetry && idx == 0)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            lastFailureError = safeError((e as? MusicDomainException)?.error)
+                            resolutionPipeline.reportStreamFailure(
+                                trackKey = targetTrack.key,
+                                scriptId = candidateSel.ref.id,
+                                scriptVersion = candidateSel.ref.version,
+                                nonAudio = false,
+                            )
+                            if (overrideId != null || !resolutionPipeline.isAutoFallbackEnabled()) {
+                                break
+                            }
+                            continue
+                        }
+
+                        if (!isActive || gen != generation) return false
+                        if (mediaFocusCoordinator.isExclusiveForegroundActive.value) {
+                            pause()
+                            return true
+                        }
+
+                        if (!isCrossPlatform) {
+                            val triggeredFallback = manualOverrideScriptId == null &&
+                                (candidateSel.isFallback || attemptedPairs.isNotEmpty())
+                            if (manualOverrideScriptId != null || triggeredFallback) {
+                                resolutionPipeline.recordTrackBinding(
+                                    trackKey = track.key,
+                                    scriptId = candidateSel.ref.id,
+                                    scriptVersion = candidateSel.ref.version,
+                                )
+                            }
+                            start(track, track, stream, candidateSel, startPositionMs, manualOverrideScriptId)
+                            if (triggeredFallback && !suppressFallbackNotice) {
+                                emitNotice("主源不可用，已由「${candidateSel.scriptName}」播放")
+                            }
+                        } else {
+                            val effectivePos = clampedStartPosition(targetTrack, startPositionMs)
+                            start(track, targetTrack, stream, candidateSel, effectivePos, null)
+                            if (!suppressFallbackNotice) {
+                                val platformLabel = targetTrack.platform?.displayName ?: targetTrack.key.sourceCode
+                                emitNotice("原平台暂不可用，已切换至「$platformLabel · ${candidateSel.scriptName}」播放")
+                            }
+                        }
+                        return true
+                    }
+                    return false
+                }
+
+                // 1) Try same-platform candidates for originTrack (when not already in cross-platform stage)
+                if (fallbackTrack == null) {
+                    if (tryPlatformCandidates(track, isCrossPlatform = false, firstRetry = retry)) {
+                        return@launch
+                    }
+                } else {
+                    // Already playing a cross-platform candidate: try any remaining scripts for that same cross-platform track first
+                    if (tryPlatformCandidates(fallbackTrack, isCrossPlatform = true, firstRetry = false)) {
+                        return@launch
+                    }
+                    currentAttemptedCrossTrackKeys.add(fallbackTrack.key.serialized)
+                }
+
+                if (!isActive || gen != generation) return@launch
+
+                // 2) Option B Cross-platform auto-fallback (only when auto-fallback ON, no manual lock, catalogService wired)
+                val catalog = catalogService
+                if (allowAutoFallback && catalog != null) {
+                    var crossSearchTimedOut = false
+                    val crossCandidates = currentCrossPlatformCandidates ?: run {
+                        val targetCodes = withContext(Dispatchers.IO) {
+                            resolutionPipeline.effectiveSupportedPlatforms()
+                        } - track.key.sourceCode.lowercase()
+                        val targetPlatforms = targetCodes.mapNotNull { MusicPlatform.fromCode(it) }
+                        if (targetPlatforms.isEmpty()) {
+                            emptyList<AudioTrack>().also { currentCrossPlatformCandidates = it }
+                        } else {
+                            if (!suppressFallbackNotice) {
+                                emitNotice("原平台暂不可用，正在尝试其他平台…")
+                            }
+                            val query = CrossPlatformTrackMatcher.buildSearchQuery(track)
+                            val searchResults = withContext(Dispatchers.IO) {
+                                withTimeoutOrNull(crossPlatformSearchTimeoutMs) {
+                                    catalog.searchAcrossPlatforms(
+                                        query = query,
+                                        targetPlatforms = targetPlatforms,
+                                        limitPerPlatform = CROSS_PLATFORM_SEARCH_LIMIT_PER_PLATFORM,
+                                    )
+                                }
+                            }
+                            if (!isActive || gen != generation) return@launch
+                            if (searchResults == null) {
+                                crossSearchTimedOut = true
+                                emptyList<AudioTrack>().also { currentCrossPlatformCandidates = it }
+                            } else {
+                                val rawTracks = searchResults.flatMap { it.tracks }
+                                CrossPlatformTrackMatcher.rankCandidates(
+                                    origin = track,
+                                    candidates = rawTracks,
+                                    maxResults = MAX_CROSS_PLATFORM_CANDIDATES,
+                                ).also { currentCrossPlatformCandidates = it }
+                            }
+                        }
+                    }
+
+                    for (candTrack in crossCandidates) {
+                        if (!isActive || gen != generation) return@launch
+                        if (currentAttemptedCrossTrackKeys.size >= MAX_CROSS_PLATFORM_CANDIDATES) break
+                        if (candTrack.key.serialized in currentAttemptedCrossTrackKeys) continue
+                        if (tryPlatformCandidates(candTrack, isCrossPlatform = true, firstRetry = false)) {
+                            return@launch
+                        }
+                        currentAttemptedCrossTrackKeys.add(candTrack.key.serialized)
+                    }
+
+                    if (isActive && gen == generation) {
+                        val terminal = when {
+                            crossSearchTimedOut -> MusicError.NetworkFailure(userMessage = "跨平台寻源超时，请重试或手动换源")
+                            crossCandidates.isEmpty() -> MusicError.NetworkFailure(userMessage = "未在其他平台找到匹配曲目，请手动换源或重试")
+                            else -> lastFailureError ?: MusicError.NetworkFailure(userMessage = "可用音源均播放失败，请重试或手动换源")
+                        }
+                        fail(terminal)
                     }
                     return@launch
                 }
 
                 if (isActive && gen == generation) {
-                    fail(safeError((lastError as? MusicDomainException)?.error))
+                    val terminal = lastFailureError ?: if (attemptedPairs.isNotEmpty()) {
+                        MusicError.NetworkFailure(userMessage = "可用音源均播放失败，请重试或手动换源")
+                    } else {
+                        MusicError.NoActiveScript("音源不可用，请重新选择音源")
+                    }
+                    fail(terminal)
                 }
             } catch (e: CancellationException) {
                 if (isActive && gen == generation) fail(MusicError.ScriptTimeout())
@@ -1225,6 +1536,30 @@ class MusicPlaybackController(
             } catch (e: Exception) {
                 if (isActive && gen == generation) fail(safeError((e as? MusicDomainException)?.error))
             }
+        }
+    }
+
+    private fun clampedStartPosition(targetTrack: AudioTrack, startPositionMs: Long): Long {
+        if (startPositionMs <= 0L) return 0L
+        val dur = targetTrack.durationMs
+        if (dur > 0L && startPositionMs >= (dur - CROSS_PLATFORM_EOF_GUARD_MS).coerceAtLeast(0L)) {
+            return 0L
+        }
+        return startPositionMs
+    }
+
+    private suspend fun loadFallbackLyrics(originTrack: AudioTrack, fallbackTrack: AudioTrack) {
+        val fallbackDoc = try {
+            withContext(Dispatchers.IO) { lyricsRepository.loadLyrics(fallbackTrack) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (state.value.currentTrack?.key == originTrack.key &&
+            state.value.fallbackPlaybackTrack?.key == fallbackTrack.key
+        ) {
+            _state.update { it.copy(lyrics = fallbackDoc, isLyricsLoading = false) }
         }
     }
 
@@ -1247,12 +1582,14 @@ class MusicPlaybackController(
     }
 
     private fun start(
-        track: AudioTrack,
+        originTrack: AudioTrack,
+        playbackTrack: AudioTrack,
         stream: ResolvedAudioStream,
         source: MusicSelection?,
         position: Long,
         manualOverrideScriptId: String?,
     ) {
+        val isCrossPlatform = playbackTrack.key != originTrack.key
         selection = source
         expires = stream.expiresAtEpochMs
         prepared = true
@@ -1264,16 +1601,20 @@ class MusicPlaybackController(
                 isBuffering = true,
                 positionMs = position,
                 bufferedPositionMs = position,
+                durationMs = playbackTrack.durationMs.takeIf { d -> d > 0L } ?: it.durationMs,
                 isOfflinePlayback = source == null,
                 activeQuality = stream.quality,
                 activeScriptId = source?.ref?.id,
                 manualOverrideScriptId = manualOverrideScriptId,
                 scriptVersion = source?.ref?.version,
                 error = null,
-                lastCacheKey = source?.let { track.key.stableCacheKey(stream.quality) },
+                lastCacheKey = source?.let { playbackTrack.key.stableCacheKey(stream.quality) },
+                fallbackPlaybackTrack = playbackTrack.takeIf { isCrossPlatform },
+                fallbackScriptName = source?.scriptName?.takeIf { isCrossPlatform },
             )
         }
-        backend.playMedia(track, stream.url, stream.headers, source?.identity, source == null, position)
+        // Keep mediaId & notification metadata bound to originTrack while customCacheKey isolates playbackTrack bytes.
+        backend.playMedia(originTrack, stream.url, stream.headers, source?.identity, source == null, position)
         if (backend.isRunning()) {
             _state.update { it.copy(isBuffering = false) }
             onBackendIsPlayingChanged(true)
@@ -1281,6 +1622,15 @@ class MusicPlaybackController(
         queueStore?.save(state.value)
         lastSave = android.os.SystemClock.elapsedRealtime()
         ensureProgressPoller()
+
+        // Dual-order lyrics fallback: if originTrack lyrics already finished with null before cross-platform start(),
+        // load fallbackTrack lyrics now cleanly without racing with track switches.
+        if (isCrossPlatform && state.value.lyrics == null && !state.value.isLyricsLoading) {
+            fallbackLyricsJob?.cancel()
+            fallbackLyricsJob = scope.launch {
+                loadFallbackLyrics(originTrack, playbackTrack)
+            }
+        }
     }
 
     private fun samplePosition() {
@@ -1306,5 +1656,12 @@ class MusicPlaybackController(
                 delay(pollIntervalMs)
             }
         }
+    }
+
+    companion object {
+        const val DEFAULT_CROSS_PLATFORM_SEARCH_TIMEOUT_MS: Long = 5_000L
+        const val MAX_CROSS_PLATFORM_CANDIDATES: Int = CrossPlatformTrackMatcher.DEFAULT_MAX_CANDIDATES
+        private const val CROSS_PLATFORM_SEARCH_LIMIT_PER_PLATFORM: Int = 5
+        private const val CROSS_PLATFORM_EOF_GUARD_MS: Long = 3_000L
     }
 }

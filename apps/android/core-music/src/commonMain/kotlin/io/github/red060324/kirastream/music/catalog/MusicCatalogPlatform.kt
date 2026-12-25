@@ -43,7 +43,13 @@ interface MusicCatalogPlatform {
     val platform: MusicPlatform
 
     suspend fun searchTracks(query: String, limit: Int = 25): List<AudioTrack>
+    suspend fun searchTracks(query: String, limit: Int = 25, page: Int): List<AudioTrack> =
+        if (page <= 1) searchTracks(query, limit) else emptyList()
+
     suspend fun fetchDiscoverPlaylists(limit: Int = 18): List<MusicDiscoverPlaylist>
+    suspend fun fetchDiscoverPlaylists(limit: Int = 18, page: Int): List<MusicDiscoverPlaylist> =
+        fetchDiscoverPlaylists(limit)
+
     suspend fun fetchCharts(): List<MusicChartSummary>
     suspend fun fetchChartTracks(chartId: String, limit: Int = 50): List<AudioTrack>
     suspend fun fetchPlaylistDetail(playlistId: String): ExternalPlaylistDetail
@@ -108,30 +114,52 @@ class MusicCatalogService(
         if (clean.isEmpty()) return@coroutineScope emptyList()
         targetPlatforms.mapNotNull { platformMap[it] }.map { adapter ->
             async {
-                try {
-                    MusicSearchResult(
-                        platform = adapter.platform,
-                        tracks = adapter.searchTracks(clean, limitPerPlatform),
-                    )
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: MusicDomainException) {
-                    MusicSearchResult(platform = adapter.platform, error = e.error)
-                } catch (e: Throwable) {
-                    MusicSearchResult(
-                        platform = adapter.platform,
-                        error = MusicError.NetworkFailure(userMessage = "${adapter.platform.displayName}加载失败"),
-                    )
-                }
+                searchPlatformPage(adapter.platform, clean, page = 1, limit = limitPerPlatform)
             }
         }.awaitAll()
     }
 
-    suspend fun fetchDiscoverPlaylists(platform: MusicPlatform, limit: Int = 18): List<MusicDiscoverPlaylist> {
+    suspend fun searchPlatformPage(
+        platform: MusicPlatform,
+        query: String,
+        page: Int = 1,
+        limit: Int = 20,
+    ): MusicSearchResult {
+        val clean = query.trim()
+        if (clean.isEmpty()) return MusicSearchResult(platform = platform)
+        val adapter = platformMap[platform]
+            ?: return MusicSearchResult(platform = platform, error = MusicError.UnsupportedPlatform(platform.code))
+        val safePage = page.coerceAtLeast(1)
+        return try {
+            MusicSearchResult(
+                platform = adapter.platform,
+                tracks = adapter.searchTracks(clean, limit, safePage).distinctBy { it.key.serialized },
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: MusicDomainException) {
+            MusicSearchResult(platform = adapter.platform, error = e.error)
+        } catch (_: Throwable) {
+            MusicSearchResult(
+                platform = adapter.platform,
+                error = MusicError.NetworkFailure(userMessage = "${adapter.platform.displayName}加载失败"),
+            )
+        }
+    }
+
+    suspend fun fetchDiscoverPlaylists(platform: MusicPlatform, limit: Int = 18): List<MusicDiscoverPlaylist> =
+        fetchDiscoverPlaylists(platform, limit, page = 1)
+
+    suspend fun fetchDiscoverPlaylists(
+        platform: MusicPlatform,
+        limit: Int = 18,
+        page: Int,
+    ): List<MusicDiscoverPlaylist> {
         val adapter = platformMap[platform]
             ?: throw MusicDomainException(MusicError.UnsupportedPlatform(platform.code))
+        val safePage = page.coerceAtLeast(1)
         return try {
-            adapter.fetchDiscoverPlaylists(limit).onEach {
+            adapter.fetchDiscoverPlaylists(limit, safePage).onEach {
                 require(it.sourceCode == platform.code && it.id.isNotBlank() && it.name.isNotBlank())
             }.distinctBy { it.id }
         } catch (e: CancellationException) {

@@ -184,6 +184,7 @@ class KiraMusicService : MediaSessionService() {
                     httpCode = causes.filterIsInstance<MusicStreamHttpException>().firstOrNull()?.statusCode,
                     versionChanged = causes.any { it is MusicStreamVersionException },
                     nonAudio = causes.any { it is MusicStreamNonAudioException },
+                    sourceError = isSourcePlaybackError(error),
                 )
             }
         }
@@ -347,18 +348,41 @@ class KiraMusicService : MediaSessionService() {
                 .createMediaSource(mediaItemBuilder.build())
         }
 
+        /**
+         * Explicit whitelist for upstream/stream/media-format errors eligible for auto-fallback.
+         * Local audio output (`5000..5999`, incl. offload `5003`/`5004`), decoder resource
+         * reclamation (`4006`), DRM (`6000..6999`), and runtime/remote errors (`1000..1999`)
+         * are strictly classified as `false` so they never poison healthy scripts or trigger fallback.
+         */
+        internal fun isSourcePlaybackError(error: PlaybackException): Boolean {
+            val causes = generateSequence<Throwable>(error) { it.cause }.take(12).toList()
+            if (causes.any {
+                    it is MusicStreamHttpException ||
+                        it is MusicStreamNonAudioException ||
+                        it is MusicStreamVersionException ||
+                        it is MusicHoleException ||
+                        it is java.io.IOException
+                }
+            ) {
+                return true
+            }
+            val code = error.errorCode
+            return code in 2000..2999 || code in 3000..3999 || code in 4001..4005
+        }
+
         internal fun loadErrorHandlingPolicy(): LoadErrorHandlingPolicy = object : DefaultLoadErrorHandlingPolicy() {
             override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
-                // Expiry, representation changes, client HTTP errors, and non-audio payloads belong to controller recovery.
+                // Expiry, representation changes, HTTP 4xx/5xx, and non-audio payloads belong to controller recovery.
                 val noRetry = generateSequence<Throwable>(info.exception) { it.cause }
                     .take(8)
                     .any { cause ->
                         cause is MusicStreamNonAudioException ||
                             cause is MusicStreamVersionException ||
                             cause is MusicHoleException ||
-                            (cause is MusicStreamHttpException && cause.statusCode in 400..499)
+                            (cause is MusicStreamHttpException && cause.statusCode in 400..599)
                     }
                 if (noRetry) return C.TIME_UNSET
+                if (info.errorCount >= 2) return C.TIME_UNSET
                 return super.getRetryDelayMsFor(info)
             }
         }
@@ -408,7 +432,7 @@ class ServiceBackedMusicPlayerBackend(
                         controllerFuture = null
                         if (pendingAction != null) {
                             pendingAction = null
-                            (context.applicationContext as KiraStreamApp).musicPlaybackController.onBackendError()
+                            (context.applicationContext as KiraStreamApp).musicPlaybackController.onBackendError(sourceError = false)
                         }
                     }
                 }, androidx.core.content.ContextCompat.getMainExecutor(context))

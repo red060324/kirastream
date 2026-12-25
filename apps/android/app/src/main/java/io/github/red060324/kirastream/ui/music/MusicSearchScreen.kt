@@ -9,13 +9,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -45,8 +45,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -65,7 +68,6 @@ import io.github.red060324.kirastream.data.music.MusicPlaybackController
 import io.github.red060324.kirastream.music.catalog.MusicCatalogService
 import io.github.red060324.kirastream.music.domain.AudioTrack
 import io.github.red060324.kirastream.music.domain.MusicPlatform
-import io.github.red060324.kirastream.music.domain.MusicSearchResult
 import io.github.red060324.kirastream.music.offline.MusicOfflineManager
 import io.github.red060324.kirastream.music.port.LxScriptStore
 import io.github.red060324.kirastream.music.port.MusicPlaylistStore
@@ -90,6 +92,7 @@ fun MusicSearchScreen(
     onBack: () -> Unit,
     resolutionPipeline: AudioResolutionPipeline? = null,
     oneClickUseCase: OneClickRecommendedSourceUseCase? = null,
+    viewModel: MusicSearchViewModel? = null,
 ) {
     val activeScript by scriptStore.observeActiveScript().collectAsStateWithLifecycle(initialValue = null)
     val installedScripts by scriptStore.observeScripts().collectAsStateWithLifecycle(initialValue = emptyList())
@@ -97,41 +100,40 @@ fun MusicSearchScreen(
     val scope = rememberCoroutineScope()
     val miniPlayerPadding = LocalMiniPlayerBottomPadding.current
 
-    var query by rememberSaveable { mutableStateOf("") }
-    var selectedPlatform by rememberSaveable { mutableStateOf(MusicPlatform.WY) }
-    var isSearching by remember { mutableStateOf(false) }
-    var resultsByPlatform by remember { mutableStateOf<Map<MusicPlatform, MusicSearchResult>>(emptyMap()) }
+    // Single source of truth: NavBackStackEntry-scoped ViewModel in production, or scope-bound holder in standalone tests.
+    val stateHolder = viewModel?.stateHolder ?: remember(catalogService, scope) {
+        MusicSearchStateHolder(catalogService = catalogService, scope = scope)
+    }
+    val uiState by stateHolder.uiState.collectAsStateWithLifecycle()
+
     var playHint by remember { mutableStateOf<String?>(null) }
     var emptySourceDismissed by rememberSaveable { mutableStateOf(false) }
     var isEnablingRecommended by remember { mutableStateOf(false) }
     var enableError by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(installedScripts.size) {
-        if (installedScripts.isNotEmpty() && playHint == "尚未配置音源脚本") {
+    LaunchedEffect(installedScripts) {
+        if (installedScripts.isNotEmpty()) {
             playHint = null
         }
     }
 
-    fun triggerSearch(keyword: String) {
-        val clean = keyword.trim()
-        if (clean.isEmpty()) return
-        scope.launch {
-            isSearching = true
+    LaunchedEffect(resolutionPipeline) {
+        resolutionPipeline?.observeSourceChanges()?.collect {
             playHint = null
-            val all = catalogService.searchAcrossPlatforms(clean, MusicPlatform.entries, limitPerPlatform = 20)
-            resultsByPlatform = all.associateBy { it.platform }
-            isSearching = false
         }
     }
 
     LaunchedEffect(prefillQuery) {
         val pre = prefillQuery?.trim()
         if (!pre.isNullOrEmpty()) {
-            query = pre
             onConsumePrefillQuery()
-            triggerSearch(pre)
+            playHint = null
+            stateHolder.submitSearch(pre)
         }
     }
+
+    val selectedPlatform = uiState.selectedPlatform
+    val currentPlatformState = uiState.platforms[selectedPlatform]
 
     Scaffold(
         topBar = {
@@ -152,20 +154,25 @@ fun MusicSearchScreen(
                 .testTag("music_search_screen"),
         ) {
             OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
+                value = uiState.inputQuery,
+                onValueChange = { stateHolder.onInputQueryChange(it) },
                 singleLine = true,
                 placeholder = { Text("歌名、歌手或专辑") },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                 trailingIcon = {
-                    if (query.isNotEmpty()) {
-                        IconButton(onClick = { query = "" }) {
+                    if (uiState.inputQuery.isNotEmpty()) {
+                        IconButton(onClick = { stateHolder.onInputQueryChange("") }) {
                             Icon(Icons.Rounded.Clear, contentDescription = "清空")
                         }
                     }
                 },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { triggerSearch(query) }),
+                keyboardActions = KeyboardActions(
+                    onSearch = {
+                        playHint = null
+                        stateHolder.submitSearch()
+                    },
+                ),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -181,7 +188,7 @@ fun MusicSearchScreen(
                 items(MusicPlatform.entries, key = { it.code }) { platform ->
                     FilterChip(
                         selected = selectedPlatform == platform,
-                        onClick = { selectedPlatform = platform },
+                        onClick = { stateHolder.selectPlatform(platform) },
                         label = { Text(platform.displayName) },
                         modifier = Modifier.testTag("music_search_platform_${platform.code}"),
                     )
@@ -248,11 +255,10 @@ fun MusicSearchScreen(
                 }
             }
 
-            val currentResult = resultsByPlatform[selectedPlatform]
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when {
-                    isSearching -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
-                    currentResult == null -> {
+                    uiState.isInitialSearching -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                    currentPlatformState == null -> {
                         Text(
                             text = "输入关键词搜索五平台曲库",
                             style = MaterialTheme.typography.bodyMedium,
@@ -260,18 +266,21 @@ fun MusicSearchScreen(
                             modifier = Modifier.align(Alignment.Center),
                         )
                     }
-                    currentResult.error != null -> {
-                        val err = currentResult.error!!
+                    currentPlatformState.error != null -> {
+                        val err = currentPlatformState.error
                         KiraStateView(
                             icon = Icons.Rounded.CloudOff,
                             title = "${selectedPlatform.displayName}搜索失败",
                             subtitle = err.userMessage,
                             actionLabel = "重试",
-                            onAction = { triggerSearch(query) },
+                            onAction = {
+                                playHint = null
+                                stateHolder.submitSearch(uiState.committedQuery.ifBlank { uiState.inputQuery })
+                            },
                             modifier = Modifier.align(Alignment.Center),
                         )
                     }
-                    currentResult.tracks.isEmpty() -> {
+                    currentPlatformState.tracks.isEmpty() -> {
                         Text(
                             text = "未找到相关曲目",
                             style = MaterialTheme.typography.bodyMedium,
@@ -280,67 +289,157 @@ fun MusicSearchScreen(
                         )
                     }
                     else -> {
-                        LazyColumn(
-                            contentPadding = PaddingValues(
-                                start = 16.dp,
-                                end = 16.dp,
-                                top = 6.dp,
-                                bottom = 16.dp + miniPlayerPadding,
-                            ),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxSize(),
-                        ) {
-                            items(currentResult.tracks, key = { it.key.serialized }) { track ->
-                                MusicTrackListItem(
-                                    track = track,
-                                    isFavorite = track.key.serialized in favoriteKeys,
-                                    onPlay = {
-                                        scope.launch {
-                                            val canPlay = when {
-                                                installedScripts.isEmpty() -> {
-                                                    playHint = "尚未配置音源脚本"
-                                                    false
-                                                }
-                                                resolutionPipeline != null -> {
-                                                    val allowed = resolutionPipeline.canPlayTrack(track)
-                                                    if (!allowed) {
-                                                        playHint = "当前可用音源不支持${selectedPlatform.displayName}"
+                        key(selectedPlatform, uiState.committedQuery) {
+                            val listState = rememberLazyListState(
+                                initialFirstVisibleItemIndex = currentPlatformState.scrollIndex,
+                                initialFirstVisibleItemScrollOffset = currentPlatformState.scrollOffset,
+                            )
+
+                            DisposableEffect(selectedPlatform, listState) {
+                                onDispose {
+                                    stateHolder.updateScrollPosition(
+                                        platform = selectedPlatform,
+                                        index = listState.firstVisibleItemIndex,
+                                        offset = listState.firstVisibleItemScrollOffset,
+                                    )
+                                }
+                            }
+
+                            val shouldLoadMore by remember(currentPlatformState) {
+                                derivedStateOf {
+                                    if (!currentPlatformState.hasMore ||
+                                        currentPlatformState.isLoadingMore ||
+                                        currentPlatformState.loadMoreError != null ||
+                                        currentPlatformState.tracks.isEmpty()
+                                    ) {
+                                        return@derivedStateOf false
+                                    }
+                                    val layout = listState.layoutInfo
+                                    val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: return@derivedStateOf false
+                                    layout.totalItemsCount > 0 && lastVisible >= layout.totalItemsCount - 3
+                                }
+                            }
+                            LaunchedEffect(shouldLoadMore, selectedPlatform, currentPlatformState.page) {
+                                if (shouldLoadMore) {
+                                    stateHolder.loadNextPage(selectedPlatform)
+                                }
+                            }
+
+                            LazyColumn(
+                                state = listState,
+                                contentPadding = PaddingValues(
+                                    start = 16.dp,
+                                    end = 16.dp,
+                                    top = 6.dp,
+                                    bottom = 16.dp + miniPlayerPadding,
+                                ),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("music_search_result_list"),
+                            ) {
+                                items(currentPlatformState.tracks, key = { it.key.serialized }) { track ->
+                                    MusicTrackListItem(
+                                        track = track,
+                                        isFavorite = track.key.serialized in favoriteKeys,
+                                        onPlay = {
+                                            scope.launch {
+                                                val canPlay = when {
+                                                    installedScripts.isEmpty() -> {
+                                                        playHint = "尚未配置音源脚本"
+                                                        false
                                                     }
-                                                    allowed
+                                                    resolutionPipeline != null -> {
+                                                        val allowed = resolutionPipeline.canPlayTrack(track)
+                                                        if (!allowed) {
+                                                            playHint = "当前可用音源不支持${selectedPlatform.displayName}"
+                                                        }
+                                                        allowed
+                                                    }
+                                                    else -> {
+                                                        val script = activeScript
+                                                        when {
+                                                            script == null -> {
+                                                                playHint = "尚未配置音源脚本"
+                                                                false
+                                                            }
+                                                            !script.supportsPlatform(track.key.sourceCode) -> {
+                                                                playHint = "当前脚本不支持${selectedPlatform.displayName}"
+                                                                false
+                                                            }
+                                                            else -> true
+                                                        }
+                                                    }
+                                                }
+                                                if (canPlay) {
+                                                    playHint = null
+                                                    controller.playSingleInsert(track)
+                                                }
+                                            }
+                                        },
+                                        onToggleFavorite = {
+                                            scope.launch { playlistStore.toggleFavorite(track) }
+                                        },
+                                        onDownload = {
+                                            scope.launch {
+                                                offlineManager.enqueueTrack(track, controller.state.value.activeQuality)
+                                            }
+                                        },
+                                        onPlayNext = {
+                                            controller.playNext(track)
+                                        },
+                                    )
+                                }
+
+                                if (currentPlatformState.isLoadingMore ||
+                                    currentPlatformState.loadMoreError != null ||
+                                    !currentPlatformState.hasMore
+                                ) {
+                                    item(key = "search_footer_${selectedPlatform.code}") {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 12.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            when {
+                                                currentPlatformState.isLoadingMore -> {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                        modifier = Modifier.testTag("music_search_loading_more"),
+                                                    ) {
+                                                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                                                        Text(
+                                                            text = "正在加载更多…",
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        )
+                                                    }
+                                                }
+                                                currentPlatformState.loadMoreError != null -> {
+                                                    Text(
+                                                        text = "加载更多失败 · 点击重试",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier
+                                                            .clickable { stateHolder.retryLoadMore(selectedPlatform) }
+                                                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                                                            .testTag("music_search_load_more_retry"),
+                                                    )
                                                 }
                                                 else -> {
-                                                    val script = activeScript
-                                                    when {
-                                                        script == null -> {
-                                                            playHint = "尚未配置音源脚本"
-                                                            false
-                                                        }
-                                                        !script.supportsPlatform(track.key.sourceCode) -> {
-                                                            playHint = "当前脚本不支持${selectedPlatform.displayName}"
-                                                            false
-                                                        }
-                                                        else -> true
-                                                    }
+                                                    Text(
+                                                        text = "已显示全部结果",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.testTag("music_search_end_footer"),
+                                                    )
                                                 }
                                             }
-                                            if (canPlay) {
-                                                playHint = null
-                                                controller.playSingleInsert(track)
-                                            }
                                         }
-                                    },
-                                    onToggleFavorite = {
-                                        scope.launch { playlistStore.toggleFavorite(track) }
-                                    },
-                                    onDownload = {
-                                        scope.launch {
-                                            offlineManager.enqueueTrack(track, controller.state.value.activeQuality)
-                                        }
-                                    },
-                                    onPlayNext = {
-                                        controller.playNext(track)
-                                    },
-                                )
+                                    }
+                                }
                             }
                         }
                     }
