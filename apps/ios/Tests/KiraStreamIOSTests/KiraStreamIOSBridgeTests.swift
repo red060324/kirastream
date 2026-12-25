@@ -54,10 +54,13 @@ final class KiraStreamIOSBridgeTests: XCTestCase {
             }
         }
 
-        // Initial emission = 1; trigger 2 more mutations from background queue
+        // Initial emission = 1; trigger 2 more mutations from background queue with spacing to avoid StateFlow conflation
+        let settingsStore = container.facade.settingsStore
         await Task.detached {
-            _ = container.facade.settingsStore.setApiBaseUrl(raw: "https://one.example.com/")
-            _ = container.facade.settingsStore.setApiBaseUrl(raw: "https://two.example.com/")
+            try? await Task.sleep(for: .milliseconds(50))
+            _ = settingsStore.setApiBaseUrl(raw: "https://one.example.com/")
+            try? await Task.sleep(for: .milliseconds(80))
+            _ = settingsStore.setApiBaseUrl(raw: "https://two.example.com/")
         }.value
 
         await fulfillment(of: [exp], timeout: 5.0)

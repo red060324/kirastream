@@ -36,7 +36,18 @@ public final class KiraIOSContainer {
     public var isFullMusicPlayerPresented: Bool = false
     public var toastMessage: String?
 
-    private var handles: [CancellableHandle] = []
+    private final class HandleBag {
+        var handles: [CancellableHandle] = []
+        var onDeinit: (() -> Void)?
+        deinit {
+            for handle in handles {
+                handle.cancel()
+            }
+            onDeinit?()
+        }
+    }
+
+    private let handleBag = HandleBag()
 
     public init(
         appSupportRoot: URL? = nil,
@@ -135,15 +146,9 @@ public final class KiraIOSContainer {
         self.lxScripts = []
         self.musicOfflineDownloads = []
 
+        handleBag.onDeinit = { facade.close() }
         subscribeWatchers()
         facade.bootstrapAsync()
-    }
-
-    deinit {
-        for handle in handles {
-            handle.cancel()
-        }
-        facade.close()
     }
 
     public func reloadNetworkContainer(apiBaseUrl: String) {
@@ -195,34 +200,34 @@ public final class KiraIOSContainer {
     }
 
     private func subscribeWatchers() {
-        handles.append(facade.watchPlaybackState { [weak self] state in
+        handleBag.handles.append(facade.watchPlaybackState { [weak self] state in
             self?.playbackState = state
         })
-        handles.append(facade.watchSettings { [weak self] s in
+        handleBag.handles.append(facade.watchSettings { [weak self] s in
             self?.settings = s
         })
-        handles.append(facade.watchRules { [weak self] r in
+        handleBag.handles.append(facade.watchRules { [weak self] r in
             self?.rules = r
         })
-        handles.append(facade.watchWatchHistory { [weak self] h in
+        handleBag.handles.append(facade.watchWatchHistory { [weak self] h in
             self?.watchHistory = h
         })
-        handles.append(facade.watchAnimeFavorites { [weak self] f in
+        handleBag.handles.append(facade.watchAnimeFavorites { [weak self] f in
             self?.animeFavorites = f
         })
-        handles.append(facade.watchPlaylists { [weak self] p in
+        handleBag.handles.append(facade.watchPlaylists { [weak self] p in
             self?.playlists = p
         })
-        handles.append(facade.watchFavoriteTrackKeys { [weak self] keys in
+        handleBag.handles.append(facade.watchFavoriteTrackKeys { [weak self] keys in
             self?.favoriteTrackKeys = keys
         })
-        handles.append(facade.watchLxScripts { [weak self] scripts in
+        handleBag.handles.append(facade.watchLxScripts { [weak self] scripts in
             self?.lxScripts = scripts
         })
-        handles.append(facade.watchMusicOfflineDownloads { [weak self] downloads in
+        handleBag.handles.append(facade.watchMusicOfflineDownloads { [weak self] downloads in
             self?.musicOfflineDownloads = downloads
         })
-        handles.append(facade.watchExclusiveForeground { [weak self] exclusive in
+        handleBag.handles.append(facade.watchExclusiveForeground { [weak self] exclusive in
             self?.isExclusiveForegroundActive = exclusive.boolValue
         })
     }
