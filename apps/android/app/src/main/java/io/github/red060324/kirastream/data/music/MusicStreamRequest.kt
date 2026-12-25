@@ -1,6 +1,7 @@
 package io.github.red060324.kirastream.data.music
 
 import io.github.red060324.kirastream.music.provider.AudioResponseGuard
+import io.github.red060324.kirastream.music.provider.MusicHttpGuard
 import java.io.IOException
 import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -12,19 +13,33 @@ import okio.ByteString.Companion.encodeUtf8
 private val rangePattern = Regex("""bytes (\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
 private val strongTag = Regex(""""[!#-~]+"""")
 private val managed = setOf("range", "if-range", "host", "connection", "content-length", "transfer-encoding", "accept-encoding", "proxy-authorization")
+private val safeCrossOriginHttpsHeaders = setOf("referer", "user-agent")
+private val allowedRedirectCodes = setOf(301, 302, 303, 307, 308)
 
 internal data class MusicStreamRequest(val uri: String, val headers: Map<String, String>) {
     override fun toString() = "MusicStreamRequest"
 
     fun execute(http: OkHttpClient, start: Long, end: Long, tag: String?, onCall: (Call) -> Unit): Response {
-        var url = uri.toHttpUrlOrNull() ?: throw IOException("无效音频地址")
-        var forwardHeaders = true
-        repeat(6) {
+        val initialRaw = uri.trim()
+        if (initialRaw.isEmpty() || initialRaw.length > MusicHttpGuard.MAX_URL_LENGTH) {
+            throw IOException("无效音频地址")
+        }
+        var url = initialRaw.toHttpUrlOrNull() ?: throw IOException("无效音频地址")
+        var crossOriginRedirect = false
+        var allowHttpsSafeHeaders = true
+        for (hop in 0..MusicHttpGuard.MAX_REDIRECTS) {
             if (url.username.isNotEmpty() || url.password.isNotEmpty()) throw IOException("地址包含凭据")
             val request = try {
                 Request.Builder().url(url).apply {
-                    if (forwardHeaders) headers.forEach { (key, value) ->
-                        if (key.lowercase() !in managed) header(key, value)
+                    headers.forEach { (key, value) ->
+                        val lower = key.lowercase()
+                        if (lower in managed) return@forEach
+                        val permitted = when {
+                            !crossOriginRedirect -> true
+                            allowHttpsSafeHeaders -> lower in safeCrossOriginHttpsHeaders
+                            else -> false
+                        }
+                        if (permitted) header(key, value)
                     }
                     header("Accept-Encoding", "identity")
                     if (start > 0 || end < Long.MAX_VALUE) {
@@ -37,7 +52,7 @@ internal data class MusicStreamRequest(val uri: String, val headers: Map<String,
                 throw IOException("无效音频请求")
             }
             val reply = http.newCall(request).also(onCall).execute()
-            if (!reply.isRedirect) {
+            if (reply.code !in allowedRedirectCodes) {
                 if (reply.code in listOf(200, 206)) {
                     if (AudioResponseGuard.isRejectedContentType(reply.header("Content-Type"))) {
                         reply.close()
@@ -48,10 +63,22 @@ internal data class MusicStreamRequest(val uri: String, val headers: Map<String,
                 reply.close()
                 throw MusicStreamHttpException(reply.code)
             }
-            val next = reply.use { it.header("Location")?.let(url::resolve) }
+            val location = reply.use { it.header("Location")?.trim()?.takeIf(String::isNotEmpty) }
                 ?: throw IOException("无效重定向")
+            if (hop == MusicHttpGuard.MAX_REDIRECTS) throw IOException("重定向次数过多")
+            val next = url.resolve(location) ?: throw IOException("无效重定向")
+            if (next.toString().length > MusicHttpGuard.MAX_URL_LENGTH) throw IOException("无效重定向")
+            if (next.username.isNotEmpty() || next.password.isNotEmpty()) throw IOException("地址包含凭据")
             if (url.isHttps && !next.isHttps) throw IOException("禁止降级重定向")
-            if (url.host != next.host || url.port != next.port || url.scheme != next.scheme) forwardHeaders = false
+            val sameOrigin = url.scheme.equals(next.scheme, ignoreCase = true) &&
+                url.host.equals(next.host, ignoreCase = true) &&
+                url.port == next.port
+            if (!sameOrigin) {
+                crossOriginRedirect = true
+                allowHttpsSafeHeaders = allowHttpsSafeHeaders && url.isHttps && next.isHttps
+            } else if (crossOriginRedirect) {
+                allowHttpsSafeHeaders = allowHttpsSafeHeaders && url.isHttps && next.isHttps
+            }
             url = next
         }
         throw IOException("重定向次数过多")

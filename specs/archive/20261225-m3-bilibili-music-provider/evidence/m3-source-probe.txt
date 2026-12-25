@@ -1,0 +1,59 @@
+# M3 Audio Source Architecture & Live Endpoint Probe Evidence (Desensitized)
+Date: 2026-12-25
+Base: bdd9d492bc674d449786a63df385da217df5788f (v1.8.0)
+
+## 1. Upstream PipePipeExtractor Verification (GitHub API)
+- Repo: InfinityLoop1308/PipePipeExtractor (pushed_at: 2026-12-24T05:31:58Z, version: v5.7.1)
+- License: GPL-3.0 (strong copyleft) vs KiraStream repo LICENSE: MIT
+- build.gradle toolchain:
+    java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }
+- jitpack.yml:
+    jdk: openjdk25
+- extractor/build.gradle notable transitive dependencies:
+    com.squareup.okhttp3:okhttp:5.4.0 (KiraStream uses okhttp 4.12.0 + media3-datasource-okhttp)
+    org.bouncycastle:bcprov-jdk18on:1.85
+    com.google.protobuf:protobuf-java:4.35.1
+    org.java-websocket:Java-WebSocket:1.6.0
+    org.apache.commons:commons-lang3:3.20.0
+- JitPack POM probe:
+    curl -fsSI --max-time 15 https://jitpack.io/com/github/InfinityLoop1308/PipePipeExtractor/3f0e7424/PipePipeExtractor-3f0e7424.pom
+    Observed: curl (28) Operation timed out after 15004 ms with 0 bytes received.
+
+## 2. Open-Source Architecture Reference Verification (GitHub API, Read-Only)
+- MetrolistGroup/Metrolist (pushed_at: 2026-12-25T04:19:41Z, 16637 stars, GPL-3.0, KMP: shared + androidApp + desktopApp + iosApp):
+    - Replaced NewPipeExtractor with pure KMP innertubex (shared/src/commonMain/kotlin/com/metrolist/shared/youtube/playback/DefaultStreamResolver.kt).
+    - Android requires dedicated `:potoken` WebView process (shared/src/androidMain/kotlin/com/metrolist/shared/youtube/playback/MetrolistPoTokenService.kt : WebViewPoTokenService) plus SABR stream transport (SabrInputStream.kt).
+- maotoumao/MusicFreePlugins (pushed_at: 2026-03-19T04:00:04Z, GPL-3.0):
+    - Public protocol reference only (clean-room Kotlin implementation, zero GPL code copied): confirms 4 public Bilibili HTTP endpoints (finger/spi, search, view, playurl).
+
+## 3. Bilibili Anonymous Public API, Cover, Codecs & Redirected CDN Probe (Live)
+- Environment: macOS dev host, Python urllib (with explicit non-redirect handler for CDN hops), anonymous (zero user login cookie)
+- Step A: GET https://api.bilibili.com/x/web-interface/nav -> wbi_img img_url & sub_url present (True, True)
+- Step B: GET https://api.bilibili.com/x/frontend/finger/spi -> returned anonymous b_3/b_4 (redacted)
+- Step C (Single-variable search comparison with identical buvid3+buvid4 Cookie):
+    - wbi/search/type?search_type=video&keyword=YOASOBI&page=1&page_size=10 -> code=0, count=10, sample[0]=BV19Dq6BcEwW, pic=//i1.hdslb.com/bfs/archive/...
+    - wbi/search/all/v2?keyword=YOASOBI -> code=0, count=20
+    (Earlier empty count on wbi/search/type was caused by missing buvid4; with buvid3+buvid4 wbi/search/type works cleanly with page/page_size support.)
+- Step D (Cover image WITHOUT Referer, simulating Coil sharedImageHttpClient):
+    - GET https://i1.hdslb.com/bfs/archive/<redacted>.jpg (UA only, no Referer) -> HTTP 200, Content-Type: image/jpeg, 412098 bytes
+- Step E (View & DASH PlayURL metadata):
+    - GET /x/web-interface/view?bvid=BV19Dq6BcEwW -> pages=56, P1 cid=34869019050
+    - GET /x/player/wbi/playurl?bvid=BV19Dq6BcEwW&cid=34869019050&fnval=16&fnver=0&fourk=0 (signed WBI) -> code=0, dash.audio count=3:
+      - id=30216, bandwidth=66124, mimeType=audio/mp4, codecs=mp4a.40.2, host=upos-sz-estgoss.bilivideo.com, deadline=1798189992, backupHosts=[upos-sz-estgoss.bilivideo.com, upos-sz-mirroralib.bilivideo.com]
+      - id=30232, bandwidth=111867, mimeType=audio/mp4, codecs=mp4a.40.2, host=upos-sz-mirrorbd.bilivideo.com, deadline=1798189992, backupHosts=[upos-sz-mirrorbd.bilivideo.com, upos-sz-mirrorbdb.bilivideo.com]
+      - id=30280, bandwidth=217742, mimeType=audio/mp4, codecs=mp4a.40.2, host=upos-sz-mirrorhw.bilivideo.com, deadline=1798189992, backupHosts=[upos-sz-mirrorhw.bilivideo.com, upos-sz-mirrorhwb.bilivideo.com]
+- Step F (Non-redirect CDN hop & Referer-strip falsification test on 30280 baseUrl):
+    - Hop 1 (upos-sz-mirrorhw.bilivideo.com, Range: bytes=0-1023, WITH Referer+UA): HTTP 302 -> Location host zz12.yirujs.com (cross-host HTTPS redirect!)
+    - Hop 2 WITHOUT Referer (simulating current MusicStreamRequest cross-host header strip): HTTP 403 Forbidden!
+    - Hop 2 WITH Referer + UA (Range: bytes=0-1023): HTTP 206, Content-Type: video/mp4, Content-Range: bytes 0-1023/6766330, ETag: "e56fe5b451103d68feb1dfd472b977af" (strong ETag), Cache-Control: None, bytes=1024, magic=b'\x00\x00\x00$ftypisom'
+    - Hop 2 WITH Referer + UA (Range: bytes=1024-2047): HTTP 206, Content-Type: video/mp4, Content-Range: bytes 1024-2047/6766330, ETag: "e56fe5b451103d68feb1dfd472b977af" (identical strong ETag), bytes=1024
+- Limitation noted: Media3 ProgressiveMediaSource playback & Seek of Bilibili fMP4 (.m4s/audio/mp4) has NOT yet been run in ExoPlayer and must be verified on Android emulator/unit tests during implementation.
+
+## 4. YouTube Anonymous InnerTube Probe (Live)
+- Environment: same macOS dev host, anonymous (zero user login cookie, zero PO Token)
+- Search: POST https://www.youtube.com/youtubei/v1/search (ANDROID_VR 1.60.19) -> returned videoId=ZRtdQ81jPUQ
+- Player attempts for videoId=ZRtdQ81jPUQ:
+    - ANDROID_VR 1.60.19: playabilityStatus.status=LOGIN_REQUIRED, audioFormats=0, directUrlCount=0
+    - IOS 20.10.4: playabilityStatus.status=LOGIN_REQUIRED, reason="Sign in to confirm you're not a bot", audioFormats=0, direct=0
+    - TVHTML5_SIMPLY_EMBEDDED_PLAYER 2.0: HTTP 403 Forbidden
+    - WEB_EMBEDDED_PLAYER 1.20250310.01.00: playabilityStatus.status=ERROR, reason="This video is unavailable", audioFormats=0, direct=0

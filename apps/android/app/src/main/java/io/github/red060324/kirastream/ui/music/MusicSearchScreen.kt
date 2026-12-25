@@ -68,6 +68,7 @@ import io.github.red060324.kirastream.data.music.MusicPlaybackController
 import io.github.red060324.kirastream.music.catalog.MusicCatalogService
 import io.github.red060324.kirastream.music.domain.AudioTrack
 import io.github.red060324.kirastream.music.domain.MusicPlatform
+import io.github.red060324.kirastream.music.domain.SourceProviderId
 import io.github.red060324.kirastream.music.offline.MusicOfflineManager
 import io.github.red060324.kirastream.music.port.LxScriptStore
 import io.github.red060324.kirastream.music.port.MusicPlaylistStore
@@ -100,6 +101,7 @@ fun MusicSearchScreen(
     val scope = rememberCoroutineScope()
     val miniPlayerPadding = LocalMiniPlayerBottomPadding.current
 
+    val searchSources = remember(catalogService) { catalogService.availableSearchSources() }
     // Single source of truth: NavBackStackEntry-scoped ViewModel in production, or scope-bound holder in standalone tests.
     val stateHolder = viewModel?.stateHolder ?: remember(catalogService, scope) {
         MusicSearchStateHolder(catalogService = catalogService, scope = scope)
@@ -132,8 +134,11 @@ fun MusicSearchScreen(
         }
     }
 
-    val selectedPlatform = uiState.selectedPlatform
-    val currentPlatformState = uiState.platforms[selectedPlatform]
+    val selectedSource = searchSources.firstOrNull { it.sourceCode == uiState.selectedSourceCode }
+        ?: searchSources.firstOrNull()
+    val selectedSourceCode = selectedSource?.sourceCode ?: uiState.selectedSourceCode
+    val currentSourceDisplayName = selectedSource?.displayName ?: MusicPlatform.WY.displayName
+    val currentSourceState = uiState.sources[selectedSourceCode]
 
     Scaffold(
         topBar = {
@@ -185,17 +190,24 @@ fun MusicSearchScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.padding(vertical = 4.dp),
             ) {
-                items(MusicPlatform.entries, key = { it.code }) { platform ->
+                items(searchSources, key = { it.sourceCode }) { source ->
                     FilterChip(
-                        selected = selectedPlatform == platform,
-                        onClick = { stateHolder.selectPlatform(platform) },
-                        label = { Text(platform.displayName) },
-                        modifier = Modifier.testTag("music_search_platform_${platform.code}"),
+                        selected = selectedSourceCode == source.sourceCode,
+                        onClick = {
+                            if (selectedSourceCode != source.sourceCode) {
+                                stateHolder.selectSource(source.sourceCode)
+                                playHint = null
+                            }
+                        },
+                        label = { Text(source.displayName) },
+                        modifier = Modifier.testTag("music_search_platform_${source.sourceCode}"),
                     )
                 }
             }
 
-            if (installedScripts.isEmpty() && !emptySourceDismissed) {
+            val isLxSourceSelected =
+                (selectedSource?.providerId ?: SourceProviderId.LX_SCRIPT) == SourceProviderId.LX_SCRIPT
+            if (installedScripts.isEmpty() && isLxSourceSelected && !emptySourceDismissed) {
                 EmptySourceQuickEnableBar(
                     tagPrefix = "music_search",
                     isEnabling = isEnablingRecommended,
@@ -258,19 +270,19 @@ fun MusicSearchScreen(
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 when {
                     uiState.isInitialSearching -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
-                    currentPlatformState == null -> {
+                    currentSourceState == null -> {
                         Text(
-                            text = "输入关键词搜索五平台曲库",
+                            text = "输入关键词搜索曲库",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.align(Alignment.Center),
                         )
                     }
-                    currentPlatformState.error != null -> {
-                        val err = currentPlatformState.error
+                    currentSourceState.error != null -> {
+                        val err = currentSourceState.error
                         KiraStateView(
                             icon = Icons.Rounded.CloudOff,
-                            title = "${selectedPlatform.displayName}搜索失败",
+                            title = "${currentSourceDisplayName}搜索失败",
                             subtitle = err.userMessage,
                             actionLabel = "重试",
                             onAction = {
@@ -280,7 +292,7 @@ fun MusicSearchScreen(
                             modifier = Modifier.align(Alignment.Center),
                         )
                     }
-                    currentPlatformState.tracks.isEmpty() -> {
+                    currentSourceState.tracks.isEmpty() -> {
                         Text(
                             text = "未找到相关曲目",
                             style = MaterialTheme.typography.bodyMedium,
@@ -289,28 +301,28 @@ fun MusicSearchScreen(
                         )
                     }
                     else -> {
-                        key(selectedPlatform, uiState.committedQuery) {
+                        key(selectedSourceCode, uiState.committedQuery) {
                             val listState = rememberLazyListState(
-                                initialFirstVisibleItemIndex = currentPlatformState.scrollIndex,
-                                initialFirstVisibleItemScrollOffset = currentPlatformState.scrollOffset,
+                                initialFirstVisibleItemIndex = currentSourceState.scrollIndex,
+                                initialFirstVisibleItemScrollOffset = currentSourceState.scrollOffset,
                             )
 
-                            DisposableEffect(selectedPlatform, listState) {
+                            DisposableEffect(selectedSourceCode, listState) {
                                 onDispose {
                                     stateHolder.updateScrollPosition(
-                                        platform = selectedPlatform,
+                                        sourceCode = selectedSourceCode,
                                         index = listState.firstVisibleItemIndex,
                                         offset = listState.firstVisibleItemScrollOffset,
                                     )
                                 }
                             }
 
-                            val shouldLoadMore by remember(currentPlatformState) {
+                            val shouldLoadMore by remember(currentSourceState) {
                                 derivedStateOf {
-                                    if (!currentPlatformState.hasMore ||
-                                        currentPlatformState.isLoadingMore ||
-                                        currentPlatformState.loadMoreError != null ||
-                                        currentPlatformState.tracks.isEmpty()
+                                    if (!currentSourceState.hasMore ||
+                                        currentSourceState.isLoadingMore ||
+                                        currentSourceState.loadMoreError != null ||
+                                        currentSourceState.tracks.isEmpty()
                                     ) {
                                         return@derivedStateOf false
                                     }
@@ -319,9 +331,9 @@ fun MusicSearchScreen(
                                     layout.totalItemsCount > 0 && lastVisible >= layout.totalItemsCount - 3
                                 }
                             }
-                            LaunchedEffect(shouldLoadMore, selectedPlatform, currentPlatformState.page) {
+                            LaunchedEffect(shouldLoadMore, selectedSourceCode, currentSourceState.page) {
                                 if (shouldLoadMore) {
-                                    stateHolder.loadNextPage(selectedPlatform)
+                                    stateHolder.loadNextPage(selectedSourceCode)
                                 }
                             }
 
@@ -338,23 +350,34 @@ fun MusicSearchScreen(
                                     .fillMaxSize()
                                     .testTag("music_search_result_list"),
                             ) {
-                                items(currentPlatformState.tracks, key = { it.key.serialized }) { track ->
+                                items(currentSourceState.tracks, key = { it.key.serialized }) { track ->
                                     MusicTrackListItem(
                                         track = track,
                                         isFavorite = track.key.serialized in favoriteKeys,
                                         onPlay = {
                                             scope.launch {
+                                                val sourceDisplay = selectedSource?.displayName
+                                                    ?: track.platform?.displayName
+                                                    ?: track.key.sourceCode
                                                 val canPlay = when {
-                                                    installedScripts.isEmpty() -> {
-                                                        playHint = "尚未配置音源脚本"
-                                                        false
-                                                    }
                                                     resolutionPipeline != null -> {
                                                         val allowed = resolutionPipeline.canPlayTrack(track)
                                                         if (!allowed) {
-                                                            playHint = "当前可用音源不支持${selectedPlatform.displayName}"
+                                                            playHint = when {
+                                                                track.key.providerId != SourceProviderId.LX_SCRIPT -> "当前音源不可用"
+                                                                installedScripts.isEmpty() -> "尚未配置音源脚本"
+                                                                else -> "当前可用音源不支持$sourceDisplay"
+                                                            }
                                                         }
                                                         allowed
+                                                    }
+                                                    track.key.providerId != SourceProviderId.LX_SCRIPT -> {
+                                                        playHint = "当前音源不可用"
+                                                        false
+                                                    }
+                                                    installedScripts.isEmpty() -> {
+                                                        playHint = "尚未配置音源脚本"
+                                                        false
                                                     }
                                                     else -> {
                                                         val script = activeScript
@@ -364,7 +387,7 @@ fun MusicSearchScreen(
                                                                 false
                                                             }
                                                             !script.supportsPlatform(track.key.sourceCode) -> {
-                                                                playHint = "当前脚本不支持${selectedPlatform.displayName}"
+                                                                playHint = "当前脚本不支持$sourceDisplay"
                                                                 false
                                                             }
                                                             else -> true
@@ -391,11 +414,11 @@ fun MusicSearchScreen(
                                     )
                                 }
 
-                                if (currentPlatformState.isLoadingMore ||
-                                    currentPlatformState.loadMoreError != null ||
-                                    !currentPlatformState.hasMore
+                                if (currentSourceState.isLoadingMore ||
+                                    currentSourceState.loadMoreError != null ||
+                                    !currentSourceState.hasMore
                                 ) {
-                                    item(key = "search_footer_${selectedPlatform.code}") {
+                                    item(key = "search_footer_$selectedSourceCode") {
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -403,7 +426,7 @@ fun MusicSearchScreen(
                                             contentAlignment = Alignment.Center,
                                         ) {
                                             when {
-                                                currentPlatformState.isLoadingMore -> {
+                                                currentSourceState.isLoadingMore -> {
                                                     Row(
                                                         verticalAlignment = Alignment.CenterVertically,
                                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -417,13 +440,13 @@ fun MusicSearchScreen(
                                                         )
                                                     }
                                                 }
-                                                currentPlatformState.loadMoreError != null -> {
+                                                currentSourceState.loadMoreError != null -> {
                                                     Text(
                                                         text = "加载更多失败 · 点击重试",
                                                         style = MaterialTheme.typography.bodySmall,
                                                         color = MaterialTheme.colorScheme.primary,
                                                         modifier = Modifier
-                                                            .clickable { stateHolder.retryLoadMore(selectedPlatform) }
+                                                            .clickable { stateHolder.retryLoadMore(selectedSourceCode) }
                                                             .padding(horizontal = 12.dp, vertical = 6.dp)
                                                             .testTag("music_search_load_more_retry"),
                                                     )

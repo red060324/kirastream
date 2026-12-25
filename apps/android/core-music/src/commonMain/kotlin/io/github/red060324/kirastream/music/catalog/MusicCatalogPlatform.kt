@@ -8,6 +8,9 @@ import io.github.red060324.kirastream.music.domain.MusicDomainException
 import io.github.red060324.kirastream.music.domain.MusicError
 import io.github.red060324.kirastream.music.domain.MusicPlatform
 import io.github.red060324.kirastream.music.domain.MusicSearchResult
+import io.github.red060324.kirastream.music.domain.MusicSourceSearchResult
+import io.github.red060324.kirastream.music.domain.SourceProviderId
+import io.github.red060324.kirastream.music.port.MusicSearchSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -99,11 +102,104 @@ object ExternalPlaylistLinkParser {
 
 class MusicCatalogService(
     platforms: List<MusicCatalogPlatform>,
+    private val extraSearchSources: List<MusicSearchSource> = emptyList(),
 ) {
     private val platformMap: Map<MusicPlatform, MusicCatalogPlatform> =
         platforms.associateBy { it.platform }
 
+    private val searchSources: List<MusicSearchSource>
+
+    init {
+        val seenExtra = hashSetOf<String>()
+        for (source in extraSearchSources) {
+            val normalized = source.sourceCode.trim().lowercase()
+            require(normalized.isNotEmpty()) { "extraSearchSources sourceCode must not be blank" }
+            require(normalized !in MusicPlatform.ALL_CODES) {
+                "extraSearchSources sourceCode '$normalized' conflicts with MusicPlatform"
+            }
+            require(seenExtra.add(normalized)) {
+                "Duplicate extraSearchSources sourceCode '$normalized'"
+            }
+        }
+        val platformSearchSources = platformMap.values.map { adapter ->
+            object : MusicSearchSource {
+                override val providerId: SourceProviderId = SourceProviderId.LX_SCRIPT
+                override val sourceCode: String = adapter.platform.code
+                override val displayName: String = adapter.platform.displayName
+                override suspend fun searchTracks(query: String, limit: Int): List<AudioTrack> =
+                    adapter.searchTracks(query, limit)
+                override suspend fun searchTracks(query: String, limit: Int, page: Int): List<AudioTrack> =
+                    adapter.searchTracks(query, limit, page)
+            }
+        }
+        searchSources = platformSearchSources + extraSearchSources
+    }
+
     fun availablePlatforms(): List<MusicPlatform> = platformMap.keys.toList()
+
+    fun availableSearchSources(): List<MusicSearchSource> = searchSources
+
+    suspend fun searchAllSources(
+        query: String,
+        limitPerSource: Int = 20,
+    ): List<MusicSourceSearchResult> = coroutineScope {
+        val clean = query.trim()
+        if (clean.isEmpty()) return@coroutineScope emptyList()
+        searchSources.map { source ->
+            async {
+                searchSourcePage(source.sourceCode, clean, page = 1, limit = limitPerSource)
+            }
+        }.awaitAll()
+    }
+
+    suspend fun searchSourcePage(
+        sourceCode: String,
+        query: String,
+        page: Int = 1,
+        limit: Int = 20,
+    ): MusicSourceSearchResult {
+        val clean = query.trim()
+        val normalized = sourceCode.trim().lowercase()
+        val source = searchSources.firstOrNull { it.sourceCode.equals(normalized, ignoreCase = true) }
+            ?: return MusicSourceSearchResult(
+                providerId = SourceProviderId.LX_SCRIPT,
+                sourceCode = normalized,
+                displayName = normalized,
+                error = MusicError.UnsupportedPlatform(normalized),
+            )
+        if (clean.isEmpty()) {
+            return MusicSourceSearchResult(
+                providerId = source.providerId,
+                sourceCode = source.sourceCode,
+                displayName = source.displayName,
+            )
+        }
+        val safePage = page.coerceAtLeast(1)
+        return try {
+            MusicSourceSearchResult(
+                providerId = source.providerId,
+                sourceCode = source.sourceCode,
+                displayName = source.displayName,
+                tracks = source.searchTracks(clean, limit, safePage).distinctBy { it.key.serialized },
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: MusicDomainException) {
+            MusicSourceSearchResult(
+                providerId = source.providerId,
+                sourceCode = source.sourceCode,
+                displayName = source.displayName,
+                error = e.error,
+            )
+        } catch (_: Throwable) {
+            MusicSourceSearchResult(
+                providerId = source.providerId,
+                sourceCode = source.sourceCode,
+                displayName = source.displayName,
+                error = MusicError.NetworkFailure(userMessage = "${source.displayName}加载失败"),
+            )
+        }
+    }
 
     suspend fun searchAcrossPlatforms(
         query: String,
