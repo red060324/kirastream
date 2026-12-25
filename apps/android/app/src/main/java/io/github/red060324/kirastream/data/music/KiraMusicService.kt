@@ -35,23 +35,6 @@ import io.github.red060324.kirastream.ui.player.KiraMediaCache
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
 
-interface MusicPlayerBackend {
-    fun playMedia(
-        track: AudioTrack,
-        uri: String,
-        headers: Map<String, String>,
-        customCacheKey: String?,
-        isOfflineLocalFile: Boolean,
-        startPositionMs: Long = 0L,
-    )
-
-    fun setPlayWhenReady(play: Boolean)
-    fun seekTo(positionMs: Long)
-    fun stopAndClear()
-    fun currentPositionMs(): Long
-    fun currentDurationMs(): Long
-}
-
 @OptIn(UnstableApi::class)
 class KiraMusicService : MediaSessionService() {
 

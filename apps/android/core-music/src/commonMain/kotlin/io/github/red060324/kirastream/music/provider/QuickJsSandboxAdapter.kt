@@ -22,6 +22,7 @@ import io.github.red060324.kirastream.music.port.MusicCryptoPort
 import io.github.red060324.kirastream.music.port.SingleThreadJsDispatcher
 import io.github.red060324.kirastream.music.port.createPlatformMusicCrypto
 import io.github.red060324.kirastream.music.port.createSingleThreadJsDispatcher
+import io.github.red060324.kirastream.music.port.needsJniReanchorWorkaround
 import io.ktor.client.HttpClient
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -98,11 +99,9 @@ internal object QuickJsRuntimeFactory : JsRuntimeFactory {
                     closed = true
                     runCatching { qjs.close() }
                     liveInstances = (liveInstances - 1).coerceAtLeast(0)
-                    // Workaround for quickjs-kt 1.0.0-alpha13 native releaseGlobals unconditionally calling
-                    // _clear_java_vm_cache(): if another live QuickJs runtime remains (e.g., activeSlot
-                    // while a validate/probe slot closes), re-populate the cached JavaVM* via a tiny
-                    // empty anchor runtime, and release the anchor as soon as liveInstances reaches 0.
-                    if (liveInstances > 0) {
+                    // Workaround for quickjs-kt 1.0.0-alpha13 JVM/Android JNI releaseGlobals unconditionally calling
+                    // _clear_java_vm_cache(): only needed on JVM targets; iOS uses pure CInterop (no JavaVM*).
+                    if (needsJniReanchorWorkaround && liveInstances > 0) {
                         jniReanchorRuntime?.let { old ->
                             jniReanchorRuntime = null
                             runCatching { old.close() }
@@ -112,7 +111,7 @@ internal object QuickJsRuntimeFactory : JsRuntimeFactory {
                                 memoryLimit = 64L * 1024L
                             }
                         }.getOrNull()
-                    } else {
+                    } else if (jniReanchorRuntime != null) {
                         jniReanchorRuntime?.let { anchor ->
                             jniReanchorRuntime = null
                             runCatching { anchor.close() }
