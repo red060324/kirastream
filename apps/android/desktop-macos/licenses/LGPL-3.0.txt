@@ -1,0 +1,18 @@
+GNU LESSER GENERAL PUBLIC LICENSE
+Version 3, 29 June 2007
+
+Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>
+
+This macOS distribution of KiraStream dynamically links against loose, user-replaceable
+FFmpeg 6.0 shared libraries (libavutil, libavcodec, libavformat, libavfilter, libswscale,
+libswresample) compiled with --enable-mbedtls --enable-version3 (and without --enable-gpl
+or --enable-nonfree), licensed under the GNU Lesser General Public License, Version 3 or
+later (LGPL-3.0-or-later).
+
+Full license text: https://www.gnu.org/licenses/lgpl-3.0.txt
+
+Under Section 4 of LGPL-3.0, you may replace the dynamically linked FFmpeg .dylib files
+located inside KiraStream.app/Contents/app/resources/libmpv/ with ABI-compatible builds.
+Corresponding source and build recipes for the bundled macOS arm64 binaries are available at:
+  https://github.com/media-kit/libmpv-darwin-build/releases/tag/v0.7.3
+  https://ffmpeg.org/download.html

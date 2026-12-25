@@ -1,0 +1,31 @@
+# Isolated Probe: org.xerial:sqlite-jdbc 3.49.1.0, kotlin-stdlib Alignment & JDK 17 NIO Selector Disconnect
+Date: 2026-12-25
+Environment: macOS 26.6.2 arm64, OpenJDK 17.0.21.1, Kotlin 2.1.0, Gradle 9.9.4
+
+## 1. Kotlin Stdlib Compatibility Verification (sqlite-bundled vs sqlite-jdbc)
+- Inspected cached Maven metadata for `androidx.sqlite:sqlite-bundled-jvm:2.5.0`:
+  - `sqlite-bundled-jvm-2.5.0.pom` (L54-L55) and `.module` (L122-L124) declare `org.jetbrains.kotlin:kotlin-stdlib:2.1.10`, whereas repo `libs.versions.toml` pins `kotlin = "2.1.0"`.
+- Inspected Gradle `runtimeClasspath` and JAR contents for `org.xerial:sqlite-jdbc:3.49.1.0` + `net.java.dev.jna:jna:5.15.0`:
+  - Pure Java dependency (no Kotlin dependency); `kotlin-stdlib` remained strictly at `2.1.0` (zero stdlib bump).
+  - JAR bundles native libraries for `Mac/{aarch64,x86_64}`, `Windows/{x86_64,aarch64,x86,armv7}`, and `Linux/*`.
+
+## 2. SQLite JDBC Runtime Verification on macOS ARM64
+- Configured `org.sqlite.tmpdir` to isolated temp native directory.
+- Verified on single connection to `kira_local.db`:
+  - `SQLITE_JDBC_VERSION=3.49.1`
+  - `PRAGMA foreign_keys=ON` (`FK=1`), `PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`, `PRAGMA user_version=1` (`USER_VERSION=1`)
+  - Foreign key `ON DELETE CASCADE` deleted child rows cleanly (`COUNT(*) == 0`)
+  - Clean exit `PRAGMA wal_checkpoint(TRUNCATE)` truncated/removed `-wal` cleanly (`!wal.exists() || wal.length() == 0L`).
+
+## 3. JDK 17 NIO ServerSocketChannel + Selector Client Disconnect Verification
+- Bound `ServerSocketChannel` strictly to `InetAddress.getLoopbackAddress()` (`127.0.0.1:0`), registered accepted client channel for `SelectionKey.OP_READ`.
+- Measured elapsed time from client `Socket.close()` to server `Selector` observing `read() == -1` (TCP FIN):
+  - `NIO_DISCONNECT_DETECT_MS=1` (1 ms latency, enabling immediate upstream OkHttp `Call.cancel()` without waiting on stalled response writes).
+- Verified `JNA_SETLOCALE_LC_NUMERIC=C` via `Native.load("c", LibC)` (`LC_NUMERIC = 4` on macOS).
+
+## 4. Scope Boundary
+- Verified: macOS ARM64 `sqlite-jdbc:3.49.1.0` single-connection WAL/FK/TRUNCATE behavior with `kotlin-stdlib:2.1.0` unchanged, and idle loopback `Socket.close()` detection in 1 ms via NIO `Selector`.
+- NOT yet verified here (must be enforced in implementation & `V-6.b`/`V-10.a`):
+  1. `PRAGMA foreign_keys=ON` in SQLite is connection-scoped (defaults to `OFF` on every new connection), so production code MUST either keep a single `ReentrantLock`-guarded connection or pass `SQLiteConfig().apply { enforceForeignKeys(true); setBusyTimeout(5000) }` on every connection open;
+  2. Desktop initial schema uses `PRAGMA user_version = 1` (fresh unified 5-table desktop schema aligning Android `KiraLocalDatabase` v2's 4 tables + `kazumi_rule_snapshot` without migrating legacy Android v1);
+  3. NIO `Selector` proxy MUST distinguish HTTP request half-close (`shutdownOutput()` after request headers, which also triggers `read() == -1`) from full peer disconnect/RST (by checking `OP_WRITE`/write error or only cancelling after response streaming begins on `IOException` / peer RST, never mis-cancelling valid half-closed HTTP/1.1 requests) and properly schedule `OP_WRITE` backpressure when `libmpv` pauses or reads slowly.

@@ -1,0 +1,36 @@
+# Baseline Audit: KMP Desktop Core, Electron Seed & macOS ARM64 Toolchain
+Date: 2026-12-24
+Branch: feat/macos-client-shell
+Base Commit: 21b78dc3946e8d4e405777a009589570274d5f92
+
+## 1. Host Environment (Local Alternative Verification Environment)
+- OS: macOS 26.6.2 (Build 25G83), arm64 (Apple Silicon)
+- JDK: OpenJDK 17.0.21.1 (Homebrew, aarch64), jpackage 17.0.21.1
+- Node.js: v26.0.0
+- Swift / CommandLineTools: Apple Swift 6.3.3 (arm64-apple-macosx26.0), /usr/bin/clang, /usr/bin/hdiutil, /usr/bin/codesign, /usr/bin/lipo
+- Full Xcode: NOT installed (`xcodebuild -version` exits non-zero: active developer directory is `/Library/Developer/CommandLineTools`)
+- External native media tools on PATH: `mpv`, `ffmpeg`, `vlc` NOT installed
+- Gradle on PATH: Gradle 9.9.4 (note: `apps/android` has no `gradlew`; CI uses Gradle 8.10.2 on ubuntu-latest)
+- Parallel Git Worktrees sharing `21b78dc`: `feat/macos-client-shell`, `feat/windows-client-shell`, `feat/ios-client-shell`
+
+## 2. Exact Codebase LOC Inventory (Base 21b78dc)
+- KMP shared core (`apps/android/{core-common,core-anime,core-music}/src/*Main/**/*.kt`): 12,898 LOC
+- Android platform shell (`apps/android/app/src/main/**/*.kt`): 22,535 LOC (Android UI/Media3/Room/controllers not directly reusable on desktop)
+- Existing Electron seed (`apps/desktop/{electron,src}/**/*`): 13 source files, 1,015 LOC total (606 LOC TS/TSX + 409 LOC CSS; 17 files including config)
+
+## 3. KMP Shared Core Desktop JVM Test Verification (`apps/android`)
+Command:
+  cd apps/android && gradle :core-common:desktopTest :core-anime:desktopTest :core-music:desktopTest --no-daemon
+Result: BUILD SUCCESSFUL in 33s (12 actionable tasks)
+JUnit XML Summary:
+- :core-common  suites=1  tests=6  failures=0 errors=0 skipped=0
+- :core-anime   suites=20 tests=78 failures=0 errors=0 skipped=0
+- :core-music   suites=4  tests=25 failures=0 errors=0 skipped=0 (includes native QuickJsSandboxNativeTest & QuickJsCompatibilityAndProbeTest on macOS ARM64)
+Total KMP desktopTest baseline: 25 suites, 109 tests, 0 failures, 0 errors, 0 skipped.
+
+## 4. KMP Boundary Check & Electron Seed Verification
+- `bash .agents/skills/kirastream-kmp-architecture/scripts/check_kmp_boundaries.sh`: PASS (exit 0)
+- `npm run typecheck --workspace=apps/desktop`: exit 0 (`tsc --noEmit`)
+- `npm run test --workspace=apps/desktop`: 2 test files, 4 tests passed (`electron/security.test.ts`, `src/utils/calendar.test.ts`)
+- `npm run build --workspace=apps/desktop`: Vite 6.4.6 (`dist/assets/index-*.js` 276.67 kB) + esbuild (`dist-electron/main.cjs` 3.3 KB, `preload.cjs` 660 B)
+- Functional audit of `apps/desktop`: Phase 1 calendar/search/detail/HTML5 `<video>` demo only; does NOT contain HTTP 206 Range proxy, danmaku engine, WebGL Anime4K, Kazumi rules, music/LX QuickJS sandbox, offline downloads, or symmetric domain storage.
