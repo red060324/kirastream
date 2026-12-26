@@ -28,7 +28,6 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 BRAND_DIR = ROOT / "packages" / "brand"
 EXPORTS_DIR = BRAND_DIR / "exports"
 ANDROID_RES = ROOT / "apps" / "android" / "app" / "src" / "main" / "res"
-DESKTOP_DIR = ROOT / "apps" / "desktop"
 ADMIN_DIR = ROOT / "apps" / "admin"
 
 # =============================================================================
@@ -640,19 +639,18 @@ def main() -> int:
             resize_png(rounded_1024_png, ANDROID_RES / f"mipmap-{density}" / "ic_launcher.png", px)
             resize_png(round_1024_png, ANDROID_RES / f"mipmap-{density}" / "ic_launcher_round.png", px)
 
-        # 3b. Desktop (Electron): favicon.svg + resources/{icon.png, icon.icns, icon.ico}
-        write_text(DESKTOP_DIR / "public" / "favicon.svg", favicon_svg)
-        desktop_resources = DESKTOP_DIR / "resources"
-        desktop_resources.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(macos_1024_png, desktop_resources / "icon.png")
-        build_icns(macos_1024_png, desktop_resources / "icon.icns")
+        # 3b. Desktop (KMP/CMP macOS & Windows) exports: {icon.png, icon.icns, icon.ico}
+        desktop_exports = EXPORTS_DIR / "desktop"
+        desktop_exports.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(macos_1024_png, desktop_exports / "icon.png")
+        build_icns(macos_1024_png, desktop_exports / "icon.icns")
 
         ico_pngs: dict[int, Path] = {}
         for sz in (16, 24, 32, 48, 64, 128, 256):
             p = tmp_dir / f"win-{sz}.png"
             resize_png(rounded_1024_png, p, sz)
             ico_pngs[sz] = p
-        build_ico(ico_pngs, desktop_resources / "icon.ico")
+        build_ico(ico_pngs, desktop_exports / "icon.ico")
 
         # 3c. Admin (Web): favicon.svg
         write_text(ADMIN_DIR / "public" / "favicon.svg", favicon_svg)

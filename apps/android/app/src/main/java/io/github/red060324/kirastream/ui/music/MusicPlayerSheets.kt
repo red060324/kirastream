@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -33,14 +35,18 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,7 +67,8 @@ fun QualityPickerSheet(
     onSelect: (AudioQuality) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -98,7 +105,8 @@ fun SleepTimerSheet(
     onSelect: (SleepTimerPreset) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -140,7 +148,8 @@ fun AddToPlaylistSheet(
     var showCreateDialog by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -236,6 +245,22 @@ fun AddToPlaylistSheet(
     }
 }
 
+internal fun resolveInitialSwitchPlatform(
+    originPlatform: MusicPlatform?,
+    fallbackPlatform: MusicPlatform?,
+    supportedPlatforms: Set<MusicPlatform>,
+    hasPlaybackError: Boolean,
+): MusicPlatform {
+    if (fallbackPlatform != null && fallbackPlatform in supportedPlatforms) {
+        return fallbackPlatform
+    }
+    if (hasPlaybackError || originPlatform == null || originPlatform !in supportedPlatforms) {
+        val otherSupported = MusicPlatform.entries.firstOrNull { it != originPlatform && it in supportedPlatforms }
+        if (otherSupported != null) return otherSupported
+    }
+    return originPlatform ?: MusicPlatform.WY
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ManualSourceSwitchSheet(
@@ -245,30 +270,74 @@ fun ManualSourceSwitchSheet(
     onPickScript: (String) -> Unit,
     onPickCandidate: (AudioTrack) -> Unit,
     onDismiss: () -> Unit,
+    activeScriptId: String? = null,
+    manualOverrideScriptId: String? = null,
+    fallbackPlaybackTrack: AudioTrack? = null,
+    hasPlaybackError: Boolean = false,
 ) {
     val compatibleScripts = remember(installedScripts, currentTrack.key.sourceCode) {
         installedScripts.filter { it.supportsPlatform(currentTrack.key.sourceCode) }
     }
-    var candidates by remember { mutableStateOf<List<AudioTrack>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-
-    LaunchedEffect(currentTrack.key) {
-        loading = true
-        val query = listOf(currentTrack.title, currentTrack.artist)
-            .filter { it.isNotBlank() }
-            .joinToString(" ")
-        val results = catalogService.searchAcrossPlatforms(
-            query = query,
-            targetPlatforms = MusicPlatform.entries,
-            limitPerPlatform = 4,
+    val supportedPlatforms = remember(installedScripts) {
+        MusicPlatform.entries.filterTo(linkedSetOf()) { platform ->
+            installedScripts.any { it.supportsPlatform(platform.code) }
+        }
+    }
+    val initialPlatform = remember(
+        currentTrack.key,
+        fallbackPlaybackTrack?.key,
+        supportedPlatforms,
+        hasPlaybackError,
+    ) {
+        resolveInitialSwitchPlatform(
+            originPlatform = currentTrack.platform,
+            fallbackPlatform = fallbackPlaybackTrack?.platform,
+            supportedPlatforms = supportedPlatforms,
+            hasPlaybackError = hasPlaybackError,
         )
-        candidates = results
-            .flatMap { it.tracks }
-            .filter { it.key != currentTrack.key }
-        loading = false
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    var selectedPlatform by remember(currentTrack.key) { mutableStateOf(initialPlatform) }
+    val platformCache = remember(currentTrack.key) { mutableStateMapOf<MusicPlatform, List<AudioTrack>>() }
+    val platformErrors = remember(currentTrack.key) { mutableStateMapOf<MusicPlatform, String>() }
+    var loadingPlatform by remember(currentTrack.key) { mutableStateOf<MusicPlatform?>(null) }
+    var retryNonce by remember(currentTrack.key) { mutableIntStateOf(0) }
+
+    val searchQuery = remember(currentTrack.key, currentTrack.title, currentTrack.artist) {
+        listOf(currentTrack.title, currentTrack.artist)
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+    }
+
+    LaunchedEffect(currentTrack.key, selectedPlatform, retryNonce) {
+        val target = selectedPlatform
+        if (target in platformCache) {
+            loadingPlatform = null
+            return@LaunchedEffect
+        }
+        platformErrors.remove(target)
+        loadingPlatform = target
+        try {
+            val result = catalogService.searchPlatformPage(
+                platform = target,
+                query = searchQuery,
+                page = 1,
+                limit = 10,
+            )
+            if (result.error != null) {
+                platformErrors[target] = result.error!!.userMessage
+            } else {
+                platformCache[target] = result.tracks.distinctBy { it.key.serialized }
+            }
+        } finally {
+            if (loadingPlatform == target) {
+                loadingPlatform = null
+            }
+        }
+    }
+
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -286,6 +355,12 @@ fun ManualSourceSwitchSheet(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 compatibleScripts.forEach { script ->
+                    val statusLabel = when {
+                        script.id == manualOverrideScriptId -> "手动锁定"
+                        fallbackPlaybackTrack == null && script.id == activeScriptId -> "当前生效"
+                        script.isActive -> "当前默认"
+                        else -> null
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -296,8 +371,12 @@ fun ManualSourceSwitchSheet(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(script.metadata.name, style = MaterialTheme.typography.bodyMedium)
-                        if (script.isActive) {
-                            Text("当前默认", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                        if (statusLabel != null) {
+                            Text(
+                                text = statusLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
                         }
                     }
                 }
@@ -305,54 +384,157 @@ fun ManualSourceSwitchSheet(
             }
 
             Text(
-                text = "其他平台候选",
+                text = "按平台挑选版本",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(modifier = Modifier.height(6.dp))
-            if (loading) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 20.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CircularProgressIndicator(modifier = Modifier.size(24.dp))
-                }
-            } else if (candidates.isEmpty()) {
-                Text(
-                    text = "未找到其他平台候选",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 12.dp),
-                )
-            } else {
-                LazyColumn(modifier = Modifier.heightIn(max = 280.dp)) {
-                    items(candidates, key = { it.key.serialized }) { track ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onPickCandidate(track) }
-                                .padding(vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            MusicCoverImage(
-                                url = track.coverUrl,
-                                contentDescription = track.title,
-                                shape = RoundedCornerShape(8.dp),
-                                iconSize = 16.dp,
-                                modifier = Modifier.size(40.dp),
+
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("switch_platform_tabs"),
+            ) {
+                items(MusicPlatform.entries, key = { it.code }) { platform ->
+                    val hasScript = platform in supportedPlatforms
+                    val label = if (hasScript) platform.displayName else "${platform.displayName}·无源"
+                    FilterChip(
+                        selected = selectedPlatform == platform,
+                        onClick = { selectedPlatform = platform },
+                        label = {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
                             )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(track.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(
-                                    text = "${track.platform?.displayName ?: track.key.sourceCode} · ${track.artist}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                        },
+                        modifier = Modifier.testTag("switch_platform_tab_${platform.code}"),
+                    )
+                }
+            }
+
+            if (selectedPlatform !in supportedPlatforms) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "本机暂未安装支持${selectedPlatform.displayName}的音源脚本",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("switch_platform_unsupported_hint"),
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            val activeError = platformErrors[selectedPlatform]
+            val activeCandidates = platformCache[selectedPlatform]
+            val isLoading = loadingPlatform == selectedPlatform && activeCandidates == null
+
+            when {
+                isLoading -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                    }
+                }
+                activeError != null -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 14.dp)
+                            .testTag("switch_platform_error_${selectedPlatform.code}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "检索失败：$activeError",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = { retryNonce++ },
+                            modifier = Modifier.testTag("switch_platform_retry_${selectedPlatform.code}"),
+                        ) {
+                            Text("重试")
+                        }
+                    }
+                }
+                activeCandidates.isNullOrEmpty() -> {
+                    Text(
+                        text = "未找到${selectedPlatform.displayName}候选",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 14.dp),
+                    )
+                }
+                else -> {
+                    LazyColumn(modifier = Modifier.heightIn(max = 280.dp)) {
+                        items(activeCandidates, key = { it.key.serialized }) { track ->
+                            val isCurrentOrigin = track.key == currentTrack.key
+                            val subtitle = buildString {
+                                append(track.artist.ifBlank { "未知歌手" })
+                                if (track.album.isNotBlank()) {
+                                    append(" · ")
+                                    append(track.album)
+                                }
+                            }
+                            val durationLabel = if (track.durationMs > 0L) {
+                                formatTrackDuration(track.durationMs)
+                            } else {
+                                "--:--"
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .alpha(if (isCurrentOrigin) 0.45f else 1f)
+                                    .clickable(enabled = !isCurrentOrigin) { onPickCandidate(track) }
+                                    .padding(vertical = 8.dp)
+                                    .testTag("switch_candidate_${track.key.serialized}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                MusicCoverImage(
+                                    url = track.coverUrl,
+                                    contentDescription = track.title,
+                                    shape = RoundedCornerShape(8.dp),
+                                    iconSize = 16.dp,
+                                    modifier = Modifier.size(40.dp),
                                 )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = track.title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = subtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Text(
+                                        text = durationLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    if (isCurrentOrigin) {
+                                        Text(
+                                            text = "当前曲目",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -372,7 +554,8 @@ fun PlaybackQueueSheet(
     onRemoveIndex: (Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
