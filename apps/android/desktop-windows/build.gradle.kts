@@ -287,6 +287,12 @@ tasks.withType<Test>().configureEach {
     System.getProperty("kira.webview2.sniffer.path")?.takeIf { it.isNotBlank() }?.let { snifferPath ->
         systemProperty("kira.webview2.sniffer.path", snifferPath)
     }
+    testLogging {
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        showCauses = true
+        showExceptions = true
+        showStackTraces = true
+    }
 }
 
 fun downloadToFile(url: String, dest: File) {

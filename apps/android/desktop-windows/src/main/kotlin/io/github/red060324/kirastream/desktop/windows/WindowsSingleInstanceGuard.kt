@@ -46,31 +46,55 @@ class WindowsSingleInstanceGuard(
         val normWake = wakeFile.toAbsolutePath().normalize()
         normLock.parent?.let { Files.createDirectories(it) }
 
-        val ch = FileChannel.open(
-            normLock,
-            StandardOpenOption.CREATE,
-            StandardOpenOption.WRITE,
-            StandardOpenOption.READ,
-        )
-        val acquiredLock = try {
-            ch.tryLock()
-        } catch (_: OverlappingFileLockException) {
-            null
-        } catch (_: Throwable) {
-            null
-        }
+        // On Windows, TerminateProcess (hard crash / Task Manager kill) signals process exit before
+        // NTFS finishes releasing byte-range locks asynchronously. If the lock is busy AND no live
+        // primary instance answers our authenticated wake probe, retry briefly to self-heal cleanly.
+        val maxAttempts = 25
+        for (attempt in 0 until maxAttempts) {
+            val ch = try {
+                FileChannel.open(
+                    normLock,
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.WRITE,
+                    StandardOpenOption.READ,
+                )
+            } catch (_: Throwable) {
+                if (sendWakeSignalToExistingInstance(normWake)) {
+                    return false
+                }
+                if (attempt + 1 < maxAttempts) {
+                    Thread.sleep(80L)
+                }
+                continue
+            }
 
-        if (acquiredLock == null) {
+            val acquiredLock = try {
+                ch.tryLock()
+            } catch (_: OverlappingFileLockException) {
+                null
+            } catch (_: Throwable) {
+                null
+            }
+
+            if (acquiredLock != null) {
+                lockChannel = ch
+                fileLock = acquiredLock
+                released.set(false)
+                startWakeListener(normWake, onWakeUp)
+                return true
+            }
+
             runCatching { ch.close() }
-            sendWakeSignalToExistingInstance(normWake)
-            return false
-        }
 
-        lockChannel = ch
-        fileLock = acquiredLock
-        released.set(false)
-        startWakeListener(normWake, onWakeUp)
-        return true
+            if (sendWakeSignalToExistingInstance(normWake)) {
+                return false
+            }
+
+            if (attempt + 1 < maxAttempts) {
+                Thread.sleep(80L)
+            }
+        }
+        return false
     }
 
     fun isHoldingLock(): Boolean = fileLock?.isValid == true && !released.get()
