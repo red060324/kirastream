@@ -86,7 +86,7 @@ private final class LocalMockHttpServer: @unchecked Sendable {
         self.listenFD = fd
         self.port = UInt16(bigEndian: bound.sin_port)
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let acceptThread = Thread { [weak self] in
             while let self {
                 var caddr = sockaddr_in()
                 var clen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -96,11 +96,15 @@ private final class LocalMockHttpServer: @unchecked Sendable {
                 if cfd < 0 { break }
                 var one2: Int32 = 1
                 setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one2, socklen_t(MemoryLayout<Int32>.size))
-                DispatchQueue.global(qos: .userInitiated).async {
+                let serveThread = Thread {
                     self.serve(cfd: cfd)
                 }
+                serveThread.name = "kira.test.mock.serve"
+                serveThread.start()
             }
         }
+        acceptThread.name = "kira.test.mock.accept"
+        acceptThread.start()
     }
 
     deinit { stop() }
@@ -287,7 +291,23 @@ private func rawHttpExchange(
     return (status, respHdrs, body)
 }
 
-@Suite("KiraIOSCore Stage 2 Verification Suite")
+/// Runs a synchronous blocking closure on a dedicated OS thread so Swift's cooperative
+/// thread pool is never starved on low-core-count CI runners (e.g., 3-core `macos-15`).
+private func runBlockingOnThread<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { cont in
+        let t = Thread {
+            do {
+                cont.resume(returning: try work())
+            } catch {
+                cont.resume(throwing: error)
+            }
+        }
+        t.name = "kira.test.blocking"
+        t.start()
+    }
+}
+
+@Suite("KiraIOSCore Stage 2 Verification Suite", .serialized)
 struct Stage2CoreTests {
     private func withTempDir(_ prefix: String, _ body: (URL) async throws -> Void) async throws {
         let dir = FileManager.default.temporaryDirectory
@@ -354,7 +374,11 @@ struct Stage2CoreTests {
 
     @Test("V-4.a / V-5.a / V-5.b: LocalMediaProxyServer Range, 200 passthrough, bytes=0-1 no-poison, HLS rewrite, pure offline, half-close, 500ms cancel, LRU & rebind")
     func localMediaProxyServer_fullProtocolAndLifecycle() async throws {
-        try await withTempDir("kira_proxy") { root in
+        try await runBlockingOnThread {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("kira_proxy_\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
             let layout = DomainStorageLayout(
                 appSupportRoot: root.appendingPathComponent("Support"),
                 cachesRoot: root.appendingPathComponent("Caches")
@@ -520,7 +544,7 @@ struct Stage2CoreTests {
                     cancelledInTime = true
                     break
                 }
-                try await Task.sleep(nanoseconds: 20_000_000)
+                usleep(20_000)
             }
             #expect(cancelledInTime)
             #expect(proxy.activeUpstreamCount == 0)
@@ -627,7 +651,11 @@ struct Stage2CoreTests {
 
     @Test("V-6.a / V-6.b / V-6.c: Security guards against SSRF, NAT64, dual-record DNS, CRLF, path traversal, 416, chunked, >5 redirects & cross-origin headers")
     func proxyAndPinnedHttp_securityGuards() async throws {
-        try await withTempDir("kira_sec") { root in
+        try await runBlockingOnThread {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("kira_sec_\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
             // 1. UpstreamAddressValidator blocks private, loopback, ULA, v4-mapped, NAT64 & dual-record [public, 127.0.0.1]
             let validator = DefaultUpstreamAddressValidator(
                 proxyPortProvider: { 54321 },
@@ -686,7 +714,7 @@ struct Stage2CoreTests {
 
             // 3b. Local TLS server: default OS trust anchor rejects self-signed cert; test anchor accepts matching SNI and rejects mismatched hostname!
             #if os(macOS)
-            try await verifyLocalTlsSniAndTrustAnchors(tempDir: root)
+            try Self.verifyLocalTlsSniAndTrustAnchors(tempDir: root)
             #endif
 
             // 3c. Double-resolution DNS rebinding on redirect hop (hop 1 safe, hop 2 switches to 127.0.0.1) -> blocked!
@@ -1134,7 +1162,7 @@ struct Stage2CoreTests {
     }
 
     #if os(macOS)
-    private func verifyLocalTlsSniAndTrustAnchors(tempDir: URL) async throws {
+    private static func verifyLocalTlsSniAndTrustAnchors(tempDir: URL) throws {
         let certPem = tempDir.appendingPathComponent("cert.pem")
         let keyPem = tempDir.appendingPathComponent("key.pem")
         let certDer = tempDir.appendingPathComponent("cert.der")
@@ -1224,7 +1252,7 @@ struct Stage2CoreTests {
                 tlsPort = p
                 break
             }
-            try await Task.sleep(nanoseconds: 40_000_000)
+            usleep(40_000)
         }
         try #require(tlsPort > 0)
 

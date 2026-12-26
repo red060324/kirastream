@@ -86,7 +86,7 @@ private final class SimMockHttpServer: @unchecked Sendable {
         self.listenFD = fd
         self.port = UInt16(bigEndian: bound.sin_port)
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let acceptThread = Thread { [weak self] in
             while let self {
                 var caddr = sockaddr_in()
                 var clen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -98,11 +98,15 @@ private final class SimMockHttpServer: @unchecked Sendable {
                 if cfd < 0 { break }
                 var one2: Int32 = 1
                 setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one2, socklen_t(MemoryLayout<Int32>.size))
-                DispatchQueue.global(qos: .userInitiated).async {
+                let serveThread = Thread {
                     self.serve(cfd: cfd)
                 }
+                serveThread.name = "kira.sim.mock.serve"
+                serveThread.start()
             }
         }
+        acceptThread.name = "kira.sim.mock.accept"
+        acceptThread.start()
     }
 
     deinit { stop() }

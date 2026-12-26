@@ -345,8 +345,7 @@ public final class LocalMediaProxyServer: @unchecked Sendable {
     }
 
     private func startAcceptLoop(fd: Int32, generation: UInt64) {
-        let acceptQueue = DispatchQueue(label: "kira.local.proxy.accept.\(generation)")
-        acceptQueue.async { [weak self] in
+        let acceptThread = Thread { [weak self] in
             while let self {
                 var clientAddr = sockaddr_in()
                 var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -364,11 +363,17 @@ public final class LocalMediaProxyServer: @unchecked Sendable {
                 }
                 var one: Int32 = 1
                 setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-                self.workerQueue.async { [weak self] in
+                let connThread = Thread { [weak self] in
                     self?.handleClientConnection(clientFD: clientFD)
                 }
+                connThread.name = "kira.local.proxy.conn"
+                connThread.qualityOfService = .userInitiated
+                connThread.start()
             }
         }
+        acceptThread.name = "kira.local.proxy.accept.\(generation)"
+        acceptThread.qualityOfService = .userInitiated
+        acceptThread.start()
     }
 
     private func isCurrentListener(generation: UInt64) -> Bool {
