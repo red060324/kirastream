@@ -232,13 +232,13 @@ jobs:
           }
           Write-Host "Verified single per-user MSI entry: DisplayName=$($msiUserInstallProps[0].DisplayName), DisplayVersion=$($msiUserInstallProps[0].DisplayVersion), InstallLocation=$($msiUserInstallProps[0].InstallLocation)"
 
-          # 5. Run upgraded KiraStream.exe --smoke-check --print-version (installed under %LOCALAPPDATA%\Programs\KiraStream\, disjoint from data\)
-          $installedExe = Join-Path $env:LOCALAPPDATA "Programs\KiraStream\KiraStream.exe"
+          # 5. Run upgraded KiraStream.exe --smoke-check --print-version (installed under %LOCALAPPDATA%\KiraStreamApp\, disjoint from data\)
+          $installedExe = Join-Path $env:LOCALAPPDATA "KiraStreamApp\KiraStream.exe"
           if (-not (Test-Path $installedExe)) {
             $installLoc = $msiUserInstallProps[0].InstallLocation
             if ($installLoc) { $installedExe = Join-Path $installLoc "KiraStream.exe" }
           }
-          if (-not (Test-Path $installedExe)) { throw "Installed KiraStream.exe not found under $env:LOCALAPPDATA\Programs\KiraStream or InstallLocation" }
+          if (-not (Test-Path $installedExe)) { throw "Installed KiraStream.exe not found under $env:LOCALAPPDATA\KiraStreamApp or InstallLocation" }
           if (Test-Path "C:\Program Files\KiraStream\KiraStream.exe") {
             throw "Unexpected per-machine install under C:\Program Files\KiraStream"
           }

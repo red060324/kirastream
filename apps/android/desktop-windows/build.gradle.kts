@@ -257,9 +257,9 @@ compose.desktop {
                 // Fixed stable upgradeUuid so future MSI upgrades replace in-place without duplicate Uninstall entries
                 upgradeUuid = "8B36F41A-9F2C-4E81-A72D-3D5C1B09A4E2"
                 perUserInstall = true
-                // Keep MSI program binaries under %LOCALAPPDATA%\Programs\KiraStream\ so upgrades/uninstalls
-                // NEVER overlap or wipe user data under %LOCALAPPDATA%\KiraStream\{data,cache}\.
-                installationPath = "Programs\\KiraStream"
+                // Keep MSI program binaries under %LOCALAPPDATA%\KiraStreamApp\ (single clean folder name, avoiding
+                // jpackage backslash stripping) so upgrades/uninstalls NEVER overlap user data in %LOCALAPPDATA%\KiraStream\{data,cache}\.
+                installationPath = "KiraStreamApp"
                 menu = true
                 menuGroup = "KiraStream"
                 shortcut = true
