@@ -152,13 +152,13 @@ class MusicTrialClipGuardTest {
         var playing = false
         var posMs = 0L
         var durMs = 0L
-        var lastUri: String? = null
-        var lastCacheKey: String? = null
-        var lastStartPosMs: Long = -1L
-        var lastExpectedDurationMs: Long = -1L
-        var playCalls = 0
-        var playWhenReadyTrueCalls = 0
-        val playHistory = mutableListOf<Triple<String, Long, Long>>() // uri, startPos, expectedDur
+        @Volatile var lastUri: String? = null
+        @Volatile var lastCacheKey: String? = null
+        @Volatile var lastStartPosMs: Long = -1L
+        @Volatile var lastExpectedDurationMs: Long = -1L
+        @Volatile var playCalls = 0
+        @Volatile var playWhenReadyTrueCalls = 0
+        val playHistory = java.util.Collections.synchronizedList(mutableListOf<Triple<String, Long, Long>>()) // uri, startPos, expectedDur
 
         override fun playMedia(
             track: AudioTrack,
@@ -180,7 +180,6 @@ class MusicTrialClipGuardTest {
             startPositionMs: Long,
             expectedDurationMs: Long,
         ) {
-            playCalls++
             lastUri = uri
             lastCacheKey = customCacheKey
             lastStartPosMs = startPositionMs
@@ -189,6 +188,7 @@ class MusicTrialClipGuardTest {
             durMs = 0L
             playing = false
             playHistory += Triple(uri, startPositionMs, expectedDurationMs)
+            playCalls++
         }
 
         override fun setPlayWhenReady(play: Boolean) {
@@ -793,13 +793,12 @@ class MusicTrialClipGuardTest {
 
             val song = track("wy", "1001", "落叶归根", "王力宏", 313_000L)
             controller.playTrack(song, listOf(song))
-            var steps = 0
-            while (controller.state.value.error == null && steps < 10) {
-                val prevCalls = backend.playCalls
-                awaitUntil { backend.playCalls > prevCalls || controller.state.value.error != null }
+            var handledCalls = 0
+            while (controller.state.value.error == null && handledCalls < 10) {
+                awaitUntil { backend.playCalls > handledCalls || controller.state.value.error != null }
                 if (controller.state.value.error != null) break
+                handledCalls = backend.playCalls
                 controller.onBackendPlaybackStateChanged(isBuffering = false, ended = false, durationMs = 60_000L)
-                steps++
             }
             // 2 same-platform (s1, s2) + at most 3 cross-platform (c1, c2, c3) = 5 bounded attempts
             assertEquals(5, backend.playCalls)
