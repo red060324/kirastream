@@ -161,14 +161,6 @@ private final class SimMockHttpServer: @unchecked Sendable {
     }
 
     private func writeResponse(cfd: Int32, method: String, resp: Response) {
-        if resp.slowStream {
-            // Hold before sending response headers so the client's URLSessionDataTask stays strictly in-flight until cancelled.
-            for _ in 0..<150 {
-                if lock.withLock({ stopped }) { return }
-                usleep(20_000)
-            }
-            return
-        }
         var raw = "HTTP/1.1 \(resp.status) \(resp.reason)\r\n"
         for (k, v) in resp.headers { raw += "\(k): \(v)\r\n" }
         if resp.headers.keys.allSatisfy({ $0.lowercased() != "content-length" }) {
@@ -177,7 +169,16 @@ private final class SimMockHttpServer: @unchecked Sendable {
         raw += "Connection: close\r\n\r\n"
         _ = sendAll(cfd, Data(raw.utf8))
         if method == "HEAD" { return }
-        _ = sendAll(cfd, resp.body)
+        if !resp.body.isEmpty {
+            _ = sendAll(cfd, resp.body)
+        }
+        if resp.slowStream {
+            // Keep TCP socket open after initial payload so the client's URLSessionDataTask stays strictly in-flight until cancelled.
+            for _ in 0..<150 {
+                if lock.withLock({ stopped }) { return }
+                usleep(20_000)
+            }
+        }
     }
 
     private func sendAll(_ fd: Int32, _ data: Data) -> Bool {
@@ -287,13 +288,13 @@ private func makeDecodableMp4Fixture(in dir: URL, filename: String = "fixture_5s
     return try Data(contentsOf: url)
 }
 
-/// Generates a spec-compliant ~1.04s silent MPEG-1 Layer III MP3 stream (`audio/mpeg`) for sequential `200 OK` tests.
-private func makeSilentMp3Fixture() -> Data {
+/// Generates a spec-compliant silent MPEG-1 Layer III MP3 stream (`audio/mpeg`) for sequential `200 OK` and progressive seek-cancel tests.
+private func makeSilentMp3Fixture(frames: Int = 40) -> Data {
     // 128 kbps, 44.1 kHz, Stereo MPEG-1 Layer III frame = 417 bytes (0xFF 0xFB 0x90 0x00 + 413 bytes)
     var frame = Data([0xFF, 0xFB, 0x90, 0x00])
     frame.append(Data(repeating: 0x00, count: 413))
-    var out = Data(capacity: 417 * 40)
-    for _ in 0..<40 {
+    var out = Data(capacity: 417 * frames)
+    for _ in 0..<frames {
         out.append(frame)
     }
     return out
@@ -1164,6 +1165,8 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         // 3. V-13.a / V-14.a / V-15.a: ProgressiveAssetResourceLoader custom header, cache write, 403 sanitized error & <=500ms cancel
         let audioFixture = try await makeDecodableMp4Fixture(in: tempRoot, filename: "audio_5s.m4a")
         let mp3Fixture = makeSilentMp3Fixture()
+        let slowMp3Head = makeSilentMp3Fixture(frames: 200)
+        let slowMp3TotalSize = 10_000_000
         let audioServer = try SimMockHttpServer { req in
             switch req.path {
             case "/track_ok.m4a":
@@ -1186,8 +1189,46 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
                 return .init(status: 200, headers: ["Content-Type": "audio/mpeg"], body: mp3Fixture)
             case "/track_403.m4a":
                 return .init(status: 403, reason: "Forbidden")
-            case "/track_slow.m4a":
-                return .init(status: 200, headers: ["Content-Type": "audio/mp4"], slowStream: true)
+            case "/track_slow.mp3":
+                let range = req.headers["range"]?.lowercased() ?? ""
+                if range == "bytes=0-1" {
+                    return .init(
+                        status: 206,
+                        reason: "Partial Content",
+                        headers: [
+                            "Content-Type": "audio/mpeg",
+                            "Accept-Ranges": "bytes",
+                            "Content-Range": "bytes 0-1/\(slowMp3TotalSize)",
+                            "Content-Length": "2",
+                        ],
+                        body: slowMp3Head.prefix(2)
+                    )
+                }
+                if range.isEmpty || range == "bytes=0-" || range.hasPrefix("bytes=0-") {
+                    return .init(
+                        status: 206,
+                        reason: "Partial Content",
+                        headers: [
+                            "Content-Type": "audio/mpeg",
+                            "Accept-Ranges": "bytes",
+                            "Content-Range": "bytes 0-\(slowMp3TotalSize - 1)/\(slowMp3TotalSize)",
+                            "Content-Length": "\(slowMp3TotalSize)",
+                        ],
+                        body: slowMp3Head,
+                        slowStream: true
+                    )
+                }
+                return .init(
+                    status: 206,
+                    reason: "Partial Content",
+                    headers: [
+                        "Content-Type": "audio/mpeg",
+                        "Accept-Ranges": "bytes",
+                        "Content-Range": "bytes 0-\(slowMp3Head.count - 1)/\(slowMp3TotalSize)",
+                        "Content-Length": "\(slowMp3Head.count)",
+                    ],
+                    body: slowMp3Head
+                )
             default:
                 return .init(status: 404)
             }
@@ -1236,9 +1277,9 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         }
         errLoader.invalidateAndCancelAll()
 
-        // Slow stream cancel -> releasing AVPlayerItem/AVURLAsset fires resourceLoader(_:didCancel:) -> onUpstreamTaskCancelled <= 500ms (`V-14.a`)
-        let slowUrl = try XCTUnwrap(ProgressiveAudioPolicy.rewriteToCustomScheme("http://127.0.0.1:\(audioServer.port)/track_slow.m4a"))
-        let slowLoader = ProgressiveAssetResourceLoader(headers: [:], cacheKey: nil, streamCache: nil, uti: "public.mpeg-4-audio")
+        // Slow stream cancel -> seeking away on an active progressive MP3 triggers real AVAssetResourceLoader didCancel <= 500ms (`V-14.a`)
+        let slowUrl = try XCTUnwrap(ProgressiveAudioPolicy.rewriteToCustomScheme("http://127.0.0.1:\(audioServer.port)/track_slow.mp3"))
+        let slowLoader = ProgressiveAssetResourceLoader(headers: [:], cacheKey: nil, streamCache: nil, uti: "public.mp3")
         let cancelExp = expectation(description: "didCancel triggers onUpstreamTaskCancelled <= 500ms")
         var fulfilledCancel = false
         slowLoader.onUpstreamTaskCancelled = {
@@ -1247,21 +1288,18 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
                 cancelExp.fulfill()
             }
         }
-        var slowAsset: AVURLAsset? = AVURLAsset(url: slowUrl)
-        slowAsset?.resourceLoader.setDelegate(slowLoader, queue: slowLoader.loaderQueue)
-        var slowItem: AVPlayerItem? = AVPlayerItem(asset: slowAsset!)
-        var slowPlayer: AVPlayer? = AVPlayer(playerItem: slowItem)
-        slowPlayer?.play()
-        let requestArrived = await waitUntil(timeout: 3.0) {
-            audioServer.requestCount(pathPrefix: "/track_slow.m4a") >= 1
+        let slowAsset = AVURLAsset(url: slowUrl)
+        slowAsset.resourceLoader.setDelegate(slowLoader, queue: slowLoader.loaderQueue)
+        let slowItem = AVPlayerItem(asset: slowAsset)
+        let slowPlayer = AVPlayer(playerItem: slowItem)
+        slowPlayer.play()
+        let itemReady = await waitUntil(timeout: 3.0) {
+            slowItem.status == .readyToPlay
         }
-        XCTAssertTrue(requestArrived, "Expected ProgressiveAssetResourceLoader to initiate upstream request before cancel")
-        slowPlayer?.replaceCurrentItem(with: nil)
-        slowAsset?.cancelLoading()
-        slowPlayer = nil
-        slowItem = nil
-        slowAsset = nil
+        XCTAssertTrue(itemReady, "Expected slow progressive MP3 item to reach .readyToPlay before seek cancel")
+        slowPlayer.seek(to: CMTime(seconds: 300, preferredTimescale: 1000))
         await fulfillment(of: [cancelExp], timeout: 0.5)
+        slowPlayer.replaceCurrentItem(with: nil)
         slowLoader.invalidateAndCancelAll()
     }
 
