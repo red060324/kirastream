@@ -4,6 +4,22 @@ import KiraStreamKit
 import Observation
 import UIKit
 
+/// Root mutually-exclusive full-screen media presentation hosted by `KiraRootTabView`.
+/// Prevents double-`.fullScreenCover` SwiftUI conflicts and allows PiP restore from any tab.
+public enum PresentedFullScreenMedia: Identifiable, Equatable {
+    case music
+    case anime(AnimePlaybackLaunchPayload)
+
+    public var id: String {
+        switch self {
+        case .music:
+            return "music_player"
+        case .anime(let payload):
+            return "anime_player_\(payload.bgmId)_\(payload.episodeId)"
+        }
+    }
+}
+
 /// Root `@Observable` process-level application container for KiraStream iOS 17.0+.
 /// Wires `KiraIOSCore` + `KiraIOSBridge` to `:shared-ios` `IosAppFacade` and maintains
 /// live reactive snapshots observed on the iOS main queue.
@@ -13,7 +29,15 @@ public final class KiraIOSContainer {
     public let storageLayout: DomainStorageLayout
     public let sqliteStore: SQLiteLocalStore
     public let imageCache: SharedMemoryImageCache
+    public let cookieJar: ThreadSafeCookieJar
+    public let cookieMirror: WebKitCookieMirror
+    public let remoteCommandRouter: MediaRemoteCommandRouter
     public let audioBackend: AVMusicPlayerBackend
+    public let proxyServer: LocalMediaProxyServer
+    public let sniffCoordinator: SniffPriorityCoordinator
+    public let streamSniffer: WKWebViewStreamSniffer
+    public let animeOfflineManager: AnimeOfflineManager
+    public let animePlayerController: AnimePlayerController
     public let facade: IosAppFacade
 
     // Live reactive state synced from KMP StateFlows on the main queue
@@ -26,15 +50,29 @@ public final class KiraIOSContainer {
     public var favoriteTrackKeys: Set<String>
     public var lxScripts: [LxScriptRecord]
     public var musicOfflineDownloads: [OfflineDownloadItem]
+    public var animeOfflineDownloads: [OfflineDownloadItem]
     public var isExclusiveForegroundActive: Bool = false
 
-    // Shared UI navigation & toast feedback
+    // Shared UI navigation, mutually-exclusive full-screen media & toast feedback
     public var activeTab: KiraRootTab = .anime
     public var lastMediaDomain: KiraMediaDomain = .anime
     public var currentRoute: KiraRoute = .animeHub
     public var pendingAnimeSearchQuery: String?
-    public var isFullMusicPlayerPresented: Bool = false
+    public var pendingOfflineScrollDomain: KiraMediaDomain?
+    public var presentedFullScreenMedia: PresentedFullScreenMedia?
     public var toastMessage: String?
+
+    /// Backwards-compatible accessor mapped onto `presentedFullScreenMedia`.
+    public var isFullMusicPlayerPresented: Bool {
+        get { presentedFullScreenMedia == .music }
+        set {
+            if newValue {
+                presentedFullScreenMedia = .music
+            } else if presentedFullScreenMedia == .music {
+                presentedFullScreenMedia = nil
+            }
+        }
+    }
 
     private final class HandleBag {
         var handles: [CancellableHandle] = []
@@ -53,7 +91,8 @@ public final class KiraIOSContainer {
         appSupportRoot: URL? = nil,
         cachesRoot: URL? = nil,
         userDefaultsSuiteName: String? = nil,
-        defaultApiBaseUrl: String = "https://api.kirastream.example/"
+        defaultApiBaseUrl: String = "https://api.kirastream.example/",
+        proxyAddressValidator: UpstreamAddressValidating? = nil
     ) {
         let fm = FileManager.default
         let supportDir = appSupportRoot ?? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -90,10 +129,20 @@ public final class KiraIOSContainer {
         let imgCache = SharedMemoryImageCache(layout: layout)
         self.imageCache = imgCache
 
+        // Shared single process-level CookieJar across Ktor, WebKit mirror, and WKWebView sniffer.
+        let sharedJar = ThreadSafeCookieJar()
+        self.cookieJar = sharedJar
+        let mirror = WebKitCookieMirror(cookieJar: sharedJar)
+        self.cookieMirror = mirror
+
         var focusLookup: () -> Bool = { false }
+        let router = MediaRemoteCommandRouter(isExclusiveForegroundActive: { focusLookup() })
+        self.remoteCommandRouter = router
+
         let backend = AVMusicPlayerBackend(
             streamCache: layout.streamCache(domainId: "music"),
             imageCache: imgCache,
+            remoteCommandRouter: router,
             isExclusiveForegroundActive: { focusLookup() }
         )
         self.audioBackend = backend
@@ -108,7 +157,7 @@ public final class KiraIOSContainer {
         let ruleStorage = IosAtomicRuleSnapshotStorage(filePath: layout.ruleSnapshotJsonPath)
         let lyricsCache = IosLyricsDiskCache(cacheDirPath: layout.lyricsCacheDir().path)
         let htmlBackend = Libxml2HtmlBackendBridge()
-        let cookieStore = ThreadSafeCookieStoreBridge()
+        let cookieStore = ThreadSafeCookieStoreBridge(jar: sharedJar)
 
         let facade = IosAppFacade(
             keyValueStore: kvStore,
@@ -131,9 +180,72 @@ public final class KiraIOSContainer {
         self.facade = facade
 
         focusLookup = {
-            facade.mediaFocusCoordinator.isExclusiveForegroundActive.value as? Bool ?? false
+            facade.isExclusiveForegroundActiveNow()
         }
         backend.attach(controller: facade.musicPlaybackController)
+
+        // Ensure allowed local roots exist BEFORE LocalMediaProxyServer canonicalizes them via realpath.
+        let animeOfflineDir = layout.offlineDir(domainId: "anime")
+        let sniffManifestDir = cacheDir.appendingPathComponent("sniff_manifests", isDirectory: true)
+        try? fm.createDirectory(at: animeOfflineDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: sniffManifestDir, withIntermediateDirectories: true)
+
+        let proxy = try! LocalMediaProxyServer(
+            streamCacheProvider: { layout.streamingStreamCache(domainId: $0) },
+            allowedLocalRoots: [animeOfflineDir, sniffManifestDir],
+            addressValidator: proxyAddressValidator
+        )
+        self.proxyServer = proxy
+
+        let coordinator = SniffPriorityCoordinator()
+        self.sniffCoordinator = coordinator
+
+        let sniffer = WKWebViewStreamSniffer(
+            cookieMirror: mirror,
+            tempManifestDirectory: sniffManifestDir
+        )
+        self.streamSniffer = sniffer
+
+        let animeStoreBridge = AnimeOfflineStoreBridge(facade: facade)
+        let offlineManager = AnimeOfflineManager(
+            store: animeStoreBridge,
+            layout: layout,
+            httpClient: proxy.httpClient,
+            sniffCoordinator: coordinator,
+            ruleExists: { ruleName in
+                ruleName.isEmpty || facade.findRuleByName(ruleName: ruleName) != nil
+            },
+            sniffResolver: { ruleName, episodePageUrl in
+                let resolvedUA: String = {
+                    if !ruleName.isEmpty, let rule = facade.findRuleByName(ruleName: ruleName) {
+                        return facade.resolveUserAgentFor(rule: rule, url: episodePageUrl)
+                    }
+                    return ""
+                }()
+                let sniffed = try await sniffer.sniff(
+                    episodePageUrl: episodePageUrl,
+                    referer: episodePageUrl,
+                    userAgent: resolvedUA
+                )
+                return AnimeOfflineSniffedSource(
+                    streamUrl: sniffed.streamUrl,
+                    isHls: sniffed.isHls,
+                    headers: sniffed.headers,
+                    mimeType: sniffed.mimeType
+                )
+            }
+        )
+        self.animeOfflineManager = offlineManager
+
+        let animePlayer = AnimePlayerController(
+            facade: facade,
+            proxyServer: proxy,
+            streamSniffer: sniffer,
+            sniffCoordinator: coordinator,
+            animeOfflineManager: offlineManager,
+            remoteCommandRouter: router
+        )
+        self.animePlayerController = animePlayer
 
         // Initial snapshots
         self.playbackState = facade.musicPlaybackController.state.value as! MusicPlaybackUiState
@@ -145,10 +257,34 @@ public final class KiraIOSContainer {
         self.favoriteTrackKeys = []
         self.lxScripts = []
         self.musicOfflineDownloads = []
+        self.animeOfflineDownloads = []
 
-        handleBag.onDeinit = { facade.close() }
+        animePlayer.isFullScreenUIPresented = { [weak self] in
+            guard let self else { return false }
+            if case .anime = self.presentedFullScreenMedia { return true }
+            return false
+        }
+        animePlayer.onDismissFullScreenUI = { [weak self] in
+            guard let self else { return }
+            if case .anime = self.presentedFullScreenMedia {
+                self.presentedFullScreenMedia = nil
+            }
+        }
+        animePlayer.onRestoreFullScreenUI = { [weak self] payload in
+            self?.presentedFullScreenMedia = .anime(payload)
+        }
+
+        handleBag.onDeinit = {
+            proxy.stop()
+            router.teardown()
+            facade.close()
+        }
+
         subscribeWatchers()
         facade.bootstrapAsync()
+        Task.detached(priority: .utility) {
+            offlineManager.ensureReconciled()
+        }
     }
 
     public func reloadNetworkContainer(apiBaseUrl: String) {
@@ -173,13 +309,55 @@ public final class KiraIOSContainer {
         }
     }
 
+    /// Unified dual-domain navigation entry from Storage Settings ("管理离线") to Library Hub.
+    public func openOfflineDownloads(domain: KiraMediaDomain) {
+        lastMediaDomain = domain
+        pendingOfflineScrollDomain = domain
+        activeTab = .library
+        currentRoute = .library
+    }
+
     public func openAnimeTagSearch(_ tag: String) {
         pendingAnimeSearchQuery = facade.formatTagQuery(tag: tag)
         selectTab(.anime)
     }
 
+    /// Launches native full-screen anime video playback via root mutually-exclusive `.fullScreenCover`.
+    public func presentAnimePlayer(_ payload: AnimePlaybackLaunchPayload) {
+        presentedFullScreenMedia = .anime(payload)
+        animePlayerController.launch(payload: payload)
+    }
+
+    /// Requests music playback from UI; shows lightweight guidance toast during active video PiP
+    /// without altering `MusicPlaybackController`'s exclusive-focus rejection contract.
+    public func requestMusicPlayback(track: AudioTrack, queue: [AudioTrack]) {
+        if isExclusiveForegroundActive && animePlayerController.isPiPActive {
+            showToast("画中画播放中，请先关闭画中画")
+            return
+        }
+        facade.musicPlaybackController.playTrack(track: track, queue: queue)
+    }
+
+    /// Foreground recovery: verifies local media proxy loopback socket liveness & rebinds if OS reclaimed it.
+    public func handleAppDidBecomeActive() {
+        _ = try? proxyServer.ensureAliveOrRebind()
+    }
+
+    /// Background suspension: pauses in-flight anime offline downloads cleanly preserving checkpoints.
+    public func handleAppDidEnterBackground() {
+        animeOfflineManager.pauseActiveDownloadsForBackgroundSuspension()
+    }
+
     public var miniPlayerMode: IosMiniPlayerMode {
-        let routeKey = isFullMusicPlayerPresented ? "music_player" : currentRoute.policyRouteKey
+        let routeKey: String
+        switch presentedFullScreenMedia {
+        case .music:
+            routeKey = KiraRoute.musicPlayer.policyRouteKey
+        case .anime(let payload):
+            routeKey = KiraRoute.animePlayer(payload.bgmId).policyRouteKey
+        case nil:
+            routeKey = currentRoute.policyRouteKey
+        }
         return facade.evaluateMiniPlayerMode(
             route: routeKey,
             hasActiveTrack: playbackState.hasActiveTrack,
@@ -227,6 +405,9 @@ public final class KiraIOSContainer {
         handleBag.handles.append(facade.watchMusicOfflineDownloads { [weak self] downloads in
             self?.musicOfflineDownloads = downloads
         })
+        handleBag.handles.append(facade.watchAnimeOfflineDownloads { [weak self] downloads in
+            self?.animeOfflineDownloads = downloads
+        })
         handleBag.handles.append(facade.watchExclusiveForeground { [weak self] exclusive in
             self?.isExclusiveForegroundActive = exclusive.boolValue
         })
@@ -250,6 +431,7 @@ public enum KiraRoute: Equatable, Hashable {
     case animeHub
     case animeSearch
     case animeDetail(Int64)
+    case animePlayer(Int64)
     case musicHub
     case musicSearch
     case musicSources
@@ -267,6 +449,7 @@ public enum KiraRoute: Equatable, Hashable {
         case .animeHub: return "anime"
         case .animeSearch: return "anime_search"
         case .animeDetail(let id): return "anime_detail/\(id)"
+        case .animePlayer(let id): return "player/\(id)"
         case .musicHub: return "music"
         case .musicSearch: return "music_search"
         case .musicSources: return "music_sources"
