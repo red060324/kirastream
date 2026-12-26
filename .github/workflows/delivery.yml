@@ -1,16 +1,13 @@
 name: Reconcile delivery
 on:
   workflow_run:
-    workflows: [Delivery signal, KiraStream CI, Deploy Backend to ECS]
+    workflows: [Delivery signal, KiraStream CI, KiraStream iOS CI, Deploy Backend to ECS]
     types: [completed]
   schedule:
     - cron: '13,43 * * * *'
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: trusted-delivery
-  cancel-in-progress: false
 jobs:
   coordinate:
     if: >-
@@ -18,7 +15,13 @@ jobs:
       (vars.DELIVERY_MODE == 'observe' || vars.DELIVERY_MODE == 'merge') &&
       (github.event_name != 'workflow_run' ||
         (github.event.workflow_run.head_repository.full_name == github.repository &&
-         (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'pull_request')))
+         (github.event.workflow_run.event == 'pull_request' ||
+          (github.event.workflow_run.event == 'push' &&
+           (github.event.workflow_run.name != 'KiraStream iOS CI' ||
+            github.event.workflow_run.conclusion != 'success')))))
+    concurrency:
+      group: trusted-delivery
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     environment: delivery-control
     timeout-minutes: 12

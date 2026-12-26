@@ -34,7 +34,7 @@ make pre-merge
 
 ### Android 与开发工具
 
-`make pre-merge` 不包含 Android。涉及 Android 时对齐 [.github/workflows/ci.yml](../../.github/workflows/ci.yml)，另执行
+`make pre-merge` 不包含 Android 与 iOS 原生构建。涉及 Android / KMP 时对齐 [.github/workflows/ci.yml](../../.github/workflows/ci.yml) 的 `android-gate`（该作业由 `.agents/scripts/ci_changes.py` 按变更路径决定是否执行重型 Gradle 步骤，并常驻运行 `check_kmp_boundaries.sh`），涉及 iOS 时对齐独立工作流 [.github/workflows/ci-ios.yml](../../.github/workflows/ci-ios.yml)，本地 Android 验证另执行
 
 ```bash
 cd apps/android
