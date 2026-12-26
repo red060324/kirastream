@@ -1115,7 +1115,10 @@ int runSniffMode() {
         return 1;
     }
 
-    // Create a REAL hidden top-level window (WS_POPUP without WS_VISIBLE; NEVER HWND_MESSAGE!)
+    // Create a REAL off-screen 0%-opacity top-level host window (NEVER HWND_MESSAGE!)
+    // Mapping it via SW_SHOWNOACTIVATE with WS_EX_LAYERED (alpha=0) + WS_EX_TOOLWINDOW ensures
+    // WebView2's CreateCoreWebView2Controller always sees a realized Win32 HWND without
+    // flashing visibly on screen, stealing focus, or appearing in the taskbar/Alt-Tab.
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = hostWndProc;
@@ -1124,11 +1127,11 @@ int runSniffMode() {
     RegisterClassExW(&wc);
 
     g_hostHwnd = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
         wc.lpszClassName,
         L"KiraStreamSniffer",
-        WS_POPUP, // NOT WS_VISIBLE
-        0, 0, 1280, 720,
+        WS_OVERLAPPEDWINDOW,
+        -32000, -32000, 1280, 720,
         nullptr,  // Top-level, NOT HWND_MESSAGE
         nullptr,
         wc.hInstance,
@@ -1138,6 +1141,9 @@ int runSniffMode() {
         emitFinalAndQuit(session.get(), "error", "", "GET", "", false, "", "", "CreateWindowExW failed");
         return 1;
     }
+    SetLayeredWindowAttributes(g_hostHwnd, 0, 0, LWA_ALPHA);
+    ShowWindow(g_hostHwnd, SW_SHOWNOACTIVATE);
+    UpdateWindow(g_hostHwnd);
     SetWindowLongPtrW(g_hostHwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(session.get()));
     SetTimer(g_hostHwnd, kTimeoutTimerId, static_cast<UINT>(session->req.timeoutMs), nullptr);
 
@@ -1196,13 +1202,31 @@ int runSniffMode() {
 
         auto* ctrlHandler = new ControllerCompletedHandler([rawSession, formatHr](HRESULT cHr, ICoreWebView2Controller* controller) -> HRESULT {
             if (FAILED(cHr) || !controller) {
-                emitFinalAndQuit(rawSession, "error", "", "GET", "", false, "", "", formatHr("CreateCoreWebView2Controller failed", cHr));
+                DWORD sessId = 0;
+                ProcessIdToSessionId(GetCurrentProcessId(), &sessId);
+                wchar_t winstaBuf[128] = {};
+                DWORD needed = 0;
+                HWINSTA hwinsta = GetProcessWindowStation();
+                if (hwinsta) {
+                    GetUserObjectInformationW(hwinsta, UOI_NAME, winstaBuf, sizeof(winstaBuf) - sizeof(wchar_t), &needed);
+                }
+                char diag[256];
+                std::snprintf(
+                    diag,
+                    sizeof(diag),
+                    "CreateCoreWebView2Controller failed (hr=0x%08lx, isWin=%d, sess=%lu, winsta=%s)",
+                    static_cast<unsigned long>(cHr),
+                    IsWindow(g_hostHwnd) ? 1 : 0,
+                    static_cast<unsigned long>(sessId),
+                    wideToUtf8(winstaBuf).c_str());
+                emitFinalAndQuit(rawSession, "error", "", "GET", "", false, "", "", diag);
                 return S_OK;
             }
             rawSession->controller = controller;
             controller->AddRef();
 
             controller->put_IsVisible(FALSE);
+            ShowWindow(g_hostHwnd, SW_HIDE);
             RECT bounds{0, 0, 1280, 720};
             controller->put_Bounds(bounds);
 
