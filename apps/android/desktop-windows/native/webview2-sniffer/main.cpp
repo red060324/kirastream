@@ -1101,14 +1101,6 @@ int runSniffMode() {
             "Microsoft Edge WebView2 Evergreen Runtime is not installed");
         return 0;
     }
-    // Strip any trailing channel tag (e.g., " beta") for TargetCompatibleBrowserVersion
-    size_t verSpace = installedVerW.find(L' ');
-    std::wstring targetVersionW = (verSpace == std::wstring::npos)
-        ? installedVerW
-        : installedVerW.substr(0, verSpace);
-    if (targetVersionW.empty()) {
-        targetVersionW = L"131.0.2903.40";
-    }
 
     HRESULT comHr = OleInitialize(nullptr);
     if (FAILED(comHr)) {
@@ -1173,14 +1165,16 @@ int runSniffMode() {
     hardTimeoutGuard.detach();
 
     std::wstring userDataW = utf8ToWide(session->req.userDataDir);
-    auto* envOptions = new EnvironmentOptionsImpl(
+    // Use WebView2's official environment variable + nullptr options so WebView2LoaderStatic.lib
+    // constructs its native full ICoreWebView2EnvironmentOptions1..8 implementation.
+    SetEnvironmentVariableW(
+        L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
         L"--autoplay-policy=document-user-gesture-required "
         L"--mute-audio "
         L"--disable-background-timer-throttling "
         L"--disable-renderer-backgrounding "
         L"--disable-backgrounding-occluded-windows "
-        L"--disable-gpu",
-        targetVersionW);
+        L"--disable-gpu");
 
     auto formatHr = [](const char* label, HRESULT hr) -> std::string {
         char buf[128];
@@ -1197,49 +1191,19 @@ int runSniffMode() {
         rawSession->env = env;
         env->AddRef();
 
-        auto* ctrlHandler = new ControllerCompletedHandler([rawSession, formatHr](HRESULT cHr, ICoreWebView2Controller* controller) -> HRESULT {
-            if (FAILED(cHr) || !controller) {
-                DWORD sessId = 0;
-                ProcessIdToSessionId(GetCurrentProcessId(), &sessId);
-                wchar_t winstaBuf[128] = {};
-                wchar_t deskBuf[128] = {};
-                DWORD needed = 0;
-                HWINSTA hwinsta = GetProcessWindowStation();
-                if (hwinsta) {
-                    GetUserObjectInformationW(hwinsta, UOI_NAME, winstaBuf, sizeof(winstaBuf) - sizeof(wchar_t), &needed);
-                }
-                HDESK hdesk = GetThreadDesktop(GetCurrentThreadId());
-                if (hdesk) {
-                    GetUserObjectInformationW(hdesk, UOI_NAME, deskBuf, sizeof(deskBuf) - sizeof(wchar_t), &needed);
-                }
-                DWORD winPid = 0;
-                DWORD winTid = GetWindowThreadProcessId(g_hostHwnd, &winPid);
-                int tidMatch = (winTid == GetCurrentThreadId()) ? 1 : 0;
-                char diag[384];
-                std::snprintf(
-                    diag,
-                    sizeof(diag),
-                    "CreateCoreWebView2Controller failed (hr=0x%08lx, isWin=%d, tidMatch=%d, sess=%lu, winsta=%s, desk=%s)",
-                    static_cast<unsigned long>(cHr),
-                    IsWindow(g_hostHwnd) ? 1 : 0,
-                    tidMatch,
-                    static_cast<unsigned long>(sessId),
-                    wideToUtf8(winstaBuf).c_str(),
-                    wideToUtf8(deskBuf).c_str());
-                emitFinalAndQuit(rawSession, "error", "", "GET", "", false, "", "", diag);
-                return S_OK;
-            }
+        auto wireController = [rawSession](ICoreWebView2Controller* controller) {
             rawSession->controller = controller;
             controller->AddRef();
 
             controller->put_IsVisible(FALSE);
+            ShowWindow(g_hostHwnd, SW_HIDE);
             RECT bounds{0, 0, 1280, 720};
             controller->put_Bounds(bounds);
 
             ICoreWebView2* wv = nullptr;
             if (FAILED(controller->get_CoreWebView2(&wv)) || !wv) {
                 emitFinalAndQuit(rawSession, "error", "", "GET", "", false, "", "", "get_CoreWebView2 failed");
-                return S_OK;
+                return;
             }
             rawSession->webview = wv;
 
@@ -1406,6 +1370,68 @@ int runSniffMode() {
             if (!navigatedWithHeaders) {
                 wv->Navigate(targetUrlW.c_str());
             }
+        };
+
+        auto emitCtrlFailure = [rawSession](HRESULT cHr, const char* phase) {
+            DWORD sessId = 0;
+            ProcessIdToSessionId(GetCurrentProcessId(), &sessId);
+            DWORD activeConsole = WTSGetActiveConsoleSessionId();
+            wchar_t winstaBuf[128] = {};
+            wchar_t deskBuf[128] = {};
+            DWORD needed = 0;
+            HWINSTA hwinsta = GetProcessWindowStation();
+            if (hwinsta) {
+                GetUserObjectInformationW(hwinsta, UOI_NAME, winstaBuf, sizeof(winstaBuf) - sizeof(wchar_t), &needed);
+            }
+            HDESK hdesk = GetThreadDesktop(GetCurrentThreadId());
+            if (hdesk) {
+                GetUserObjectInformationW(hdesk, UOI_NAME, deskBuf, sizeof(deskBuf) - sizeof(wchar_t), &needed);
+            }
+            DWORD winPid = 0;
+            DWORD winTid = GetWindowThreadProcessId(g_hostHwnd, &winPid);
+            int tidMatch = (winTid == GetCurrentThreadId()) ? 1 : 0;
+            char diag[448];
+            std::snprintf(
+                diag,
+                sizeof(diag),
+                "CreateCoreWebView2Controller[%s] failed (hr=0x%08lx, isWin=%d, tidMatch=%d, sess=%lu, console=%lu, winsta=%s, desk=%s, job=%d)",
+                phase,
+                static_cast<unsigned long>(cHr),
+                IsWindow(g_hostHwnd) ? 1 : 0,
+                tidMatch,
+                static_cast<unsigned long>(sessId),
+                static_cast<unsigned long>(activeConsole),
+                wideToUtf8(winstaBuf).c_str(),
+                wideToUtf8(deskBuf).c_str(),
+                g_jobHandle ? 1 : 0);
+            emitFinalAndQuit(rawSession, "error", "", "GET", "", false, "", "", diag);
+        };
+
+        auto* ctrlHandler = new ControllerCompletedHandler([rawSession, wireController, emitCtrlFailure](HRESULT cHr, ICoreWebView2Controller* controller) -> HRESULT {
+            if (SUCCEEDED(cHr) && controller) {
+                wireController(controller);
+                return S_OK;
+            }
+            if (cHr == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) && rawSession->env) {
+                // Retry once after mapping the host window via SW_SHOWNOACTIVATE (hidden immediately upon creation)
+                ShowWindow(g_hostHwnd, SW_SHOWNOACTIVATE);
+                UpdateWindow(g_hostHwnd);
+                auto* retryHandler = new ControllerCompletedHandler([wireController, emitCtrlFailure](HRESULT rHr, ICoreWebView2Controller* rCtrl) -> HRESULT {
+                    if (SUCCEEDED(rHr) && rCtrl) {
+                        wireController(rCtrl);
+                    } else {
+                        emitCtrlFailure(rHr, "shown-retry");
+                    }
+                    return S_OK;
+                });
+                HRESULT hrRetry = rawSession->env->CreateCoreWebView2Controller(g_hostHwnd, retryHandler);
+                retryHandler->Release();
+                if (FAILED(hrRetry)) {
+                    emitCtrlFailure(hrRetry, "shown-retry-call");
+                }
+                return S_OK;
+            }
+            emitCtrlFailure(cHr, "initial");
             return S_OK;
         });
 
@@ -1420,9 +1446,8 @@ int runSniffMode() {
     HRESULT hrEnv = CreateCoreWebView2EnvironmentWithOptions(
         nullptr,
         userDataW.empty() ? nullptr : userDataW.c_str(),
-        envOptions,
+        nullptr,
         envHandler);
-    envOptions->Release();
     envHandler->Release();
 
     if (FAILED(hrEnv)) {
