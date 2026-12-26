@@ -309,6 +309,7 @@ public struct PinnedHttpResponse: @unchecked Sendable {
     public let reasonPhrase: String
     public let headers: [String: String]
     public let finalURL: URL
+    let requestHeaders: [String: String]
     public let contentLength: Int64?
     public let isChunked: Bool
     public let bodyReader: PinnedHttpBodyReader
@@ -328,22 +329,31 @@ public final class PinnedIpHttpClient: @unchecked Sendable {
     private let validator: UpstreamAddressValidating
     private let connectTimeoutSeconds: TimeInterval
     private let readTimeoutSeconds: TimeInterval
-    private let trustAnchorsForTest: [SecCertificate]?
+    private let trustAnchors: [SecCertificate]?
     private let nwQueue = DispatchQueue(label: "kira.pinned.http.nw", attributes: .concurrent)
     private let verifyQueue = DispatchQueue(label: "kira.pinned.http.tls.verify", attributes: .concurrent)
     private let activeLock = NSLock()
     private var _activeConnections: Int = 0
 
-    public init(
+    public convenience init(
         validator: UpstreamAddressValidating = DefaultUpstreamAddressValidator(),
         connectTimeoutSeconds: TimeInterval = 10.0,
-        readTimeoutSeconds: TimeInterval = 15.0,
-        trustAnchorsForTest: [SecCertificate]? = nil
+        readTimeoutSeconds: TimeInterval = 15.0
+    ) {
+        self.init(validator: validator, connectTimeoutSeconds: connectTimeoutSeconds,
+                  readTimeoutSeconds: readTimeoutSeconds, trustAnchors: nil)
+    }
+
+    init(
+        validator: UpstreamAddressValidating,
+        connectTimeoutSeconds: TimeInterval,
+        readTimeoutSeconds: TimeInterval,
+        trustAnchors: [SecCertificate]?
     ) {
         self.validator = validator
         self.connectTimeoutSeconds = connectTimeoutSeconds
         self.readTimeoutSeconds = readTimeoutSeconds
-        self.trustAnchorsForTest = trustAnchorsForTest
+        self.trustAnchors = trustAnchors
     }
 
     public var activeConnectionCount: Int {
@@ -380,7 +390,7 @@ public final class PinnedIpHttpClient: @unchecked Sendable {
                 throw UpstreamSecurityError.dnsResolutionFailed(host)
             }
 
-            let effectiveHeaders = filterHeaders(headers, stripSensitive: crossOrigin)
+            let effectiveHeaders = crossOrigin ? Self.removingCredentials(headers) : headers
             let response = try performSingleHop(
                 method: cleanMethod,
                 url: currentURL,
@@ -432,12 +442,12 @@ public final class PinnedIpHttpClient: @unchecked Sendable {
             let secOpts = tls.securityProtocolOptions
             sec_protocol_options_set_tls_server_name(secOpts, originalHost)
             sec_protocol_options_add_tls_application_protocol(secOpts, "http/1.1")
-            let testAnchors = self.trustAnchorsForTest
+            let additionalAnchors = self.trustAnchors
             sec_protocol_options_set_verify_block(secOpts, { _, secTrust, complete in
                 let trust = sec_trust_copy_ref(secTrust).takeRetainedValue()
                 let policy = SecPolicyCreateSSL(true, originalHost as CFString)
                 SecTrustSetPolicies(trust, policy)
-                if let anchors = testAnchors, !anchors.isEmpty {
+                if let anchors = additionalAnchors, !anchors.isEmpty {
                     SecTrustSetAnchorCertificates(trust, anchors as CFArray)
                     SecTrustSetAnchorCertificatesOnly(trust, true)
                 }
@@ -504,6 +514,7 @@ public final class PinnedIpHttpClient: @unchecked Sendable {
                 reasonPhrase: parsed.reasonPhrase,
                 headers: parsed.headers,
                 finalURL: url,
+                requestHeaders: headers,
                 contentLength: parsed.contentLength,
                 isChunked: parsed.isChunked,
                 bodyReader: reader
@@ -740,8 +751,7 @@ public final class PinnedIpHttpClient: @unchecked Sendable {
         return data
     }
 
-    private func filterHeaders(_ headers: [String: String], stripSensitive: Bool) -> [String: String] {
-        guard stripSensitive else { return headers }
+    static func removingCredentials(_ headers: [String: String]) -> [String: String] {
         var out: [String: String] = [:]
         for (k, v) in headers {
             let lk = k.lowercased()

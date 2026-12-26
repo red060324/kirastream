@@ -130,7 +130,7 @@ public final class KiraIOSContainer {
         self.imageCache = imgCache
 
         // Shared single process-level CookieJar across Ktor, WebKit mirror, and WKWebView sniffer.
-        let sharedJar = ThreadSafeCookieJar()
+        let sharedJar = ThreadSafeCookieJar(userAgentDefaults: swiftDefaults)
         self.cookieJar = sharedJar
         let mirror = WebKitCookieMirror(cookieJar: sharedJar)
         self.cookieMirror = mirror

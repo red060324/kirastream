@@ -76,9 +76,32 @@ public final class LocalMediaProxyServer: @unchecked Sendable {
     private let workerQueue = DispatchQueue(label: "kira.local.proxy.worker", attributes: .concurrent)
 
     private var allowedCanonicalRoots: [String] = []
-    private var listeningFD: Int32 = -1
-    private var currentPort: UInt16 = 0
-    private var listenerGeneration: UInt64 = 0
+    final class Listener: @unchecked Sendable {
+        let fd: Int32
+        let port: UInt16
+        private let lock = NSLock()
+        private var closed = false
+
+        init(fd: Int32, port: UInt16) {
+            self.fd = fd
+            self.port = port
+        }
+
+        var isClosed: Bool { lock.withLock { closed } }
+
+        func close() {
+            lock.withLock {
+                guard !closed else { return }
+                closed = true
+                Darwin.shutdown(fd, SHUT_RDWR)
+                Darwin.close(fd)
+            }
+        }
+
+        deinit { close() }
+    }
+
+    private var currentListener: Listener
     private var stopped: Bool = false
     private var activeCancelTokens: [UUID: (token: HttpCancelToken, fd: Int32)] = [:]
 
@@ -97,10 +120,10 @@ public final class LocalMediaProxyServer: @unchecked Sendable {
         streamCacheProvider: @escaping @Sendable (String) -> StreamingStreamCache? = { _ in nil },
         allowedLocalRoots: [URL] = [],
         addressValidator: UpstreamAddressValidating? = nil,
-        trustAnchorsForTest: [SecCertificate]? = nil,
         readTimeoutSeconds: TimeInterval = 15.0,
         maxEntries: Int = LocalMediaProxyServer.defaultMaxEntries
     ) throws {
+        self.currentListener = try Self.openLoopbackListener()
         self.streamCacheProvider = streamCacheProvider
         self.maxEntries = max(maxEntries, 1)
 
@@ -118,8 +141,6 @@ public final class LocalMediaProxyServer: @unchecked Sendable {
             }
         }
 
-        try bindNewListeningSocketLocked()
-
         let portProvider: @Sendable () -> UInt16 = { [weak self] in
             self?.port ?? 0
         }
@@ -128,21 +149,18 @@ public final class LocalMediaProxyServer: @unchecked Sendable {
         self.httpClient = PinnedIpHttpClient(
             validator: resolvedValidator,
             connectTimeoutSeconds: 10.0,
-            readTimeoutSeconds: readTimeoutSeconds,
-            trustAnchorsForTest: trustAnchorsForTest
+            readTimeoutSeconds: readTimeoutSeconds
         )
-        startAcceptLoop(fd: listeningFD, generation: listenerGeneration)
+        startAcceptLoop(currentListener)
     }
 
     deinit {
         stop()
     }
 
-    public var port: UInt16 {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return currentPort
-    }
+    var listener: Listener { stateLock.withLock { currentListener } }
+
+    public var port: UInt16 { listener.port }
 
     public var activeUpstreamCount: Int {
         httpClient.activeConnectionCount
@@ -219,55 +237,28 @@ public final class LocalMediaProxyServer: @unchecked Sendable {
         )
     }
 
-    /// Probes real TCP connectivity to `127.0.0.1:<currentPort>` on foreground resume.
-    /// If the OS reclaimed the listening socket during suspension, atomically rebinds a fresh
-    /// `127.0.0.1:0` port while preserving `sessionToken` and `targetRegistry`.
+    /// Probe without holding the state lock. Install a replacement only if this is still
+    /// the listener we probed. A failed bind must leave the server retryable.
     @discardableResult
     public func ensureAliveOrRebind() throws -> ProxyRebindResult {
-        stateLock.lock()
-        if stopped {
-            stateLock.unlock()
-            throw ProxySecurityError.bindFailed("代理服务已关闭")
-        }
-        let oldPort = currentPort
-        let oldFD = listeningFD
-        stateLock.unlock()
-
-        if oldFD >= 0 && Self.probeLoopbackConnect(port: oldPort) {
-            return .alive(port: oldPort)
-        }
-
-        stateLock.lock()
-        if stopped {
-            stateLock.unlock()
-            throw ProxySecurityError.bindFailed("代理服务已关闭")
-        }
-        if listeningFD >= 0 {
-            Darwin.shutdown(listeningFD, SHUT_RDWR)
-            Darwin.close(listeningFD)
-            listeningFD = -1
-        }
-        try bindNewListeningSocketLocked()
-        let newPort = currentPort
-        let newFD = listeningFD
-        let gen = listenerGeneration
-        let reboundCallback = onPortRebound
-        stateLock.unlock()
-
-        startAcceptLoop(fd: newFD, generation: gen)
-        reboundCallback?(newPort)
-        return .rebound(oldPort: oldPort, newPort: newPort)
+        try ensureAliveOrRebind(openListener: Self.openLoopbackListener)
     }
 
-    /// Test hook simulating iOS background suspension reclaiming the POSIX listening socket.
-    public func simulateInvalidateListeningSocketForTesting() {
-        stateLock.lock()
-        if listeningFD >= 0 {
-            Darwin.shutdown(listeningFD, SHUT_RDWR)
-            Darwin.close(listeningFD)
-            listeningFD = -1
+    func ensureAliveOrRebind(openListener: () throws -> Listener) throws -> ProxyRebindResult {
+        let old = listener
+        let reachable = Self.probeLoopbackConnect(port: old.port)
+        let replacement = try stateLock.withLock { () throws -> Listener? in
+            guard !stopped else { throw ProxySecurityError.bindFailed("代理服务已关闭") }
+            guard currentListener === old, !reachable || old.isClosed else { return nil }
+            let next = try openListener()
+            old.close()
+            currentListener = next
+            return next
         }
-        stateLock.unlock()
+        guard let replacement else { return .alive(port: port) }
+        startAcceptLoop(replacement)
+        onPortRebound?(replacement.port)
+        return .rebound(oldPort: old.port, newPort: replacement.port)
     }
 
     public func stop() {
@@ -277,12 +268,7 @@ public final class LocalMediaProxyServer: @unchecked Sendable {
             return
         }
         stopped = true
-        listenerGeneration &+= 1
-        if listeningFD >= 0 {
-            Darwin.shutdown(listeningFD, SHUT_RDWR)
-            Darwin.close(listeningFD)
-            listeningFD = -1
-        }
+        currentListener.close()
         let actives = activeCancelTokens
         activeCancelTokens.removeAll()
         stateLock.unlock()
@@ -295,7 +281,7 @@ public final class LocalMediaProxyServer: @unchecked Sendable {
 
     // MARK: - Socket Lifecycle
 
-    private func bindNewListeningSocketLocked() throws {
+    private static func openLoopbackListener() throws -> Listener {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw ProxySecurityError.bindFailed("socket() failed: errno=\(errno)")
@@ -339,47 +325,42 @@ public final class LocalMediaProxyServer: @unchecked Sendable {
             throw ProxySecurityError.bindFailed("getsockname() failed: errno=\(err)")
         }
 
-        self.listeningFD = fd
-        self.currentPort = UInt16(bigEndian: bound.sin_port)
-        self.listenerGeneration &+= 1
+        return Listener(fd: fd, port: UInt16(bigEndian: bound.sin_port))
     }
 
-    private func startAcceptLoop(fd: Int32, generation: UInt64) {
+    private func startAcceptLoop(_ listener: Listener) {
         let acceptThread = Thread { [weak self] in
-            while let self {
+            while !listener.isClosed {
                 var clientAddr = sockaddr_in()
                 var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
                 let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
                     ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                        Darwin.accept(fd, sa, &clientLen)
+                        Darwin.accept(listener.fd, sa, &clientLen)
                     }
                 }
                 if clientFD < 0 {
                     let err = errno
                     if err == EINTR { continue }
-                    if !self.isCurrentListener(generation: generation) { break }
                     if err == EBADF || err == EINVAL { break }
                     continue
                 }
                 var one: Int32 = 1
                 setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
                 let connThread = Thread { [weak self] in
-                    self?.handleClientConnection(clientFD: clientFD)
+                    guard let self, !listener.isClosed else {
+                        Darwin.close(clientFD)
+                        return
+                    }
+                    self.handleClientConnection(clientFD: clientFD)
                 }
                 connThread.name = "kira.local.proxy.conn"
                 connThread.qualityOfService = .userInitiated
                 connThread.start()
             }
         }
-        acceptThread.name = "kira.local.proxy.accept.\(generation)"
+        acceptThread.name = "kira.local.proxy.accept.\(listener.port)"
         acceptThread.qualityOfService = .userInitiated
         acceptThread.start()
-    }
-
-    private func isCurrentListener(generation: UInt64) -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return !stopped && listenerGeneration == generation
     }
 
     private static func probeLoopbackConnect(port: UInt16) -> Bool {
@@ -662,7 +643,7 @@ public final class LocalMediaProxyServer: @unchecked Sendable {
                     content: rawText,
                     playlistURL: response.finalURL,
                     domainId: domainId,
-                    originHeaders: headers
+                    originHeaders: response.requestHeaders.filter { $0.key.lowercased() != "range" }
                 )
                 let body = Data(rewritten.utf8)
                 var header = "HTTP/1.1 200 OK\r\n"
@@ -865,7 +846,7 @@ public final class LocalMediaProxyServer: @unchecked Sendable {
                 let registered = try self.registerRemote(
                     domainId: domainId,
                     url: childURL,
-                    headers: headers,
+                    headers: PinnedIpHttpClient.removingCredentials(headers),
                     cacheKey: nil,
                     preferredExtension: ext,
                     contentType: mime
@@ -933,10 +914,7 @@ public final class LocalMediaProxyServer: @unchecked Sendable {
         }
         let validated = try DefaultUpstreamAddressValidator.validateUrlSyntax(targetURL.absoluteString)
         let sameOrigin = PinnedIpHttpClient.isSameOrigin(baseURL, validated)
-        let childHeaders: [String: String] = sameOrigin ? originHeaders : originHeaders.filter { k, _ in
-            let lk = k.lowercased()
-            return lk != "cookie" && lk != "authorization" && lk != "proxy-authorization"
-        }
+        let childHeaders = sameOrigin ? originHeaders : PinnedIpHttpClient.removingCredentials(originHeaders)
         let (ext, mime) = Self.classifyHlsChild(url: validated, isMediaSegment: isMediaSegment, hasExtXMap: hasExtXMap, tagLine: tagLine)
         let cacheKey: String? = (ext == "m3u8" || tagLine?.hasPrefix("#EXT-X-KEY") == true) ? nil : "hls:\(validated.absoluteString)"
         let registered = try registerRemote(

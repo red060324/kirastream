@@ -74,6 +74,7 @@ public final class WKWebViewStreamSniffer: NSObject {
     private var activeWebView: WKWebView?
     private var activeTimeoutTask: Task<Void, Never>?
     private var activeSession: SniffSessionState?
+    private var requestGeneration: UInt64 = 0
 
     /// Weak reference exposed for verifying clean `WKWebView` deallocation (`V-9.a`).
     public private(set) weak var lastCreatedWebView: WKWebView?
@@ -120,6 +121,7 @@ public final class WKWebViewStreamSniffer: NSObject {
 
     /// Cancels and tears down any in-flight hidden sniffer immediately.
     public func cancelCurrentSession() {
+        requestGeneration &+= 1
         finishActiveSession(with: .failure(StreamSniffError.cancelled))
     }
 
@@ -137,7 +139,11 @@ public final class WKWebViewStreamSniffer: NSObject {
             throw StreamSniffError.invalidEpisodeUrl(episodePageUrl)
         }
 
-        // Fast-path: if the episode URL is already a direct media stream or unwrappable iframe link.
+        guard !Task.isCancelled else { throw StreamSniffError.cancelled }
+        cancelCurrentSession()
+        let generation = requestGeneration
+
+        // Direct media also supersedes an older page or an in-flight cookie sync.
         if VideoSourceUrlDecoder.isDirectMediaStreamURL(trimmed) {
             return makeStreamResult(urlString: trimmed, pageUrl: trimmed, referer: referer, userAgent: userAgent)
         }
@@ -145,12 +151,9 @@ public final class WKWebViewStreamSniffer: NSObject {
             return makeStreamResult(urlString: decoded, pageUrl: trimmed, referer: referer, userAgent: userAgent)
         }
 
-        // Supersede any existing session cleanly before starting a new one.
-        cancelCurrentSession()
-
         // Sync cookies from ThreadSafeCookieJar -> WKHTTPCookieStore BEFORE loading.
         await cookieMirror.syncToWebKit()
-        if Task.isCancelled { throw StreamSniffError.cancelled }
+        guard !Task.isCancelled, generation == requestGeneration else { throw StreamSniffError.cancelled }
 
         let nonce = Self.generateSessionNonce()
 
@@ -168,7 +171,7 @@ public final class WKWebViewStreamSniffer: NSObject {
             }
         } onCancel: { [weak self] in
             Task { @MainActor [weak self] in
-                self?.cancelCurrentSession()
+                self?.finishActiveSession(expectedNonce: nonce, with: .failure(StreamSniffError.cancelled))
             }
         }
     }
@@ -299,7 +302,7 @@ public final class WKWebViewStreamSniffer: NSObject {
         if kind == "m3u8_text", let manifestText = body["content"] as? String, manifestText.contains("#EXTM3U") {
             let baseUrl = URL(string: rawUrl) ?? URL(string: session.pageUrl)
             if let localFile = persistLocalSniffedManifest(manifestText: manifestText, baseURL: baseUrl) {
-                let headers = buildStreamHeaders(pageUrl: session.pageUrl, referer: session.referer, userAgent: session.userAgent)
+                let headers = buildStreamHeaders(mediaURL: nil, referer: session.referer, userAgent: session.userAgent)
                 let stream = SniffedVideoStream(
                     streamUrl: localFile.absoluteString,
                     isHls: true,
@@ -344,7 +347,7 @@ public final class WKWebViewStreamSniffer: NSObject {
     ) -> SniffedVideoStream {
         let lower = urlString.lowercased()
         let isHls = lower.contains(".m3u8")
-        let headers = buildStreamHeaders(pageUrl: pageUrl, referer: referer, userAgent: userAgent)
+        let headers = buildStreamHeaders(mediaURL: urlString, referer: referer.isEmpty ? pageUrl : referer, userAgent: userAgent)
         return SniffedVideoStream(
             streamUrl: urlString,
             isHls: isHls,
@@ -354,16 +357,16 @@ public final class WKWebViewStreamSniffer: NSObject {
         )
     }
 
-    private func buildStreamHeaders(pageUrl: String, referer: String, userAgent: String) -> [String: String] {
+    private func buildStreamHeaders(mediaURL: String?, referer: String, userAgent: String) -> [String: String] {
         var headers: [String: String] = [:]
-        let effectiveRef = referer.isEmpty ? pageUrl : referer
-        if !effectiveRef.isEmpty {
-            headers["Referer"] = effectiveRef
+        if !referer.isEmpty {
+            headers["Referer"] = referer
         }
         if !userAgent.isEmpty {
             headers["User-Agent"] = userAgent
         }
-        let cookieHeader = cookieMirror.cookieJar.loadCookieHeader(for: pageUrl)
+        // The embedding page and the media file can have different hosts, paths or schemes.
+        let cookieHeader = mediaURL.map { cookieMirror.cookieJar.loadCookieHeader(for: $0) } ?? ""
         if !cookieHeader.isEmpty {
             headers["Cookie"] = cookieHeader
         }
@@ -560,6 +563,10 @@ extension WKWebViewStreamSniffer: WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
+        guard webView === activeWebView else {
+            decisionHandler(.cancel)
+            return
+        }
         if let targetUrl = navigationAction.request.url?.absoluteString {
             if VideoSourceUrlDecoder.isAdOrIgnoredURL(targetUrl) {
                 decisionHandler(.cancel)
@@ -583,6 +590,7 @@ extension WKWebViewStreamSniffer: WKNavigationDelegate {
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === activeWebView else { return }
         webView.evaluateJavaScript("window.__kiraScanDom && window.__kiraScanDom();", completionHandler: nil)
     }
 
@@ -596,6 +604,7 @@ extension WKWebViewStreamSniffer: WKNavigationDelegate {
     }
 
     public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard webView === activeWebView else { return }
         let nsErr = error as NSError
         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
             return

@@ -13,10 +13,11 @@ public final class WebKitCookieMirror {
     public let cookieJar: ThreadSafeCookieJar
     private let cookieStore: WKHTTPCookieStore
 
-    public init(
-        cookieJar: ThreadSafeCookieJar,
-        cookieStore: WKHTTPCookieStore = WKWebsiteDataStore.default().httpCookieStore
-    ) {
+    public convenience init(cookieJar: ThreadSafeCookieJar) {
+        self.init(cookieJar: cookieJar, cookieStore: WKWebsiteDataStore.default().httpCookieStore)
+    }
+
+    public init(cookieJar: ThreadSafeCookieJar, cookieStore: WKHTTPCookieStore) {
         self.cookieJar = cookieJar
         self.cookieStore = cookieStore
     }
@@ -41,7 +42,13 @@ public final class WebKitCookieMirror {
     /// Pulls all cookies from `WKHTTPCookieStore` into `ThreadSafeCookieJar`, preserving
     /// `hostOnly` (absence of leading dot in `HTTPCookie.domain`), `isSecure`, and `isHTTPOnly`.
     public func syncFromWebKit() async {
+        await syncFromWebKit(ifCurrent: { true })
+    }
+
+    /// Cancellation can invalidate the verification page while WebKit fetches the cookies.
+    func syncFromWebKit(ifCurrent: () -> Bool) async {
         let webCookies = await getAllWebKitCookies()
+        guard ifCurrent() else { return }
         let mapped: [StoredCookie] = webCookies.compactMap { cookie in
             let rawDomain = cookie.domain.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rawDomain.isEmpty, !cookie.name.isEmpty else { return nil }

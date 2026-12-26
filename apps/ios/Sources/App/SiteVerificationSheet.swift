@@ -47,6 +47,7 @@ public final class SiteVerificationSessionController {
     private var pollTask: Task<Void, Never>?
     private var timeoutTask: Task<Void, Never>?
     private var resolvedUserAgent: String = ""
+    private var navigationGeneration: UInt64 = 0
     private let navDelegateProxy = VerificationNavigationDelegateProxy()
 
     public init(
@@ -71,11 +72,14 @@ public final class SiteVerificationSessionController {
     /// Creates a clean visible `WKWebView` (zero injected scripts, zero message handlers),
     /// syncs cookies, and navigates to `targetUrl`.
     public func start() {
-        sessionGeneration &+= 1
+        guard !hasCommitted, onOutcome != nil else { return }
+        invalidatePage()
         let gen = sessionGeneration
-        hasCommitted = false
         loadErrorMessage = nil
-        isLoading = true
+        guard let url = URL(string: targetUrl) else {
+            loadErrorMessage = "验证页面地址无效"
+            return
+        }
 
         // Clean WKWebViewConfiguration with ZERO WKUserScript and ZERO sniffer handlers!
         let config = WKWebViewConfiguration()
@@ -92,20 +96,16 @@ public final class SiteVerificationSessionController {
         self.webView = wv
         self.lastCreatedWebView = wv
 
-        guard let url = URL(string: targetUrl) else {
-            isLoading = false
-            loadErrorMessage = "验证页面地址无效：\(targetUrl)"
-            return
-        }
+        isLoading = true
+        startLoadTimeout(generation: gen)
 
         Task { @MainActor [weak self] in
-            guard let self, self.sessionGeneration == gen else { return }
+            guard let self, self.sessionGeneration == gen, !self.hasCommitted else { return }
             await self.cookieMirror.syncToWebKit()
-            guard self.sessionGeneration == gen else { return }
+            guard self.sessionGeneration == gen, !self.hasCommitted else { return }
             var req = URLRequest(url: url)
             req.cachePolicy = .reloadIgnoringLocalCacheData
             self.webView?.load(req)
-            self.startLoadTimeout(generation: gen)
             if self.canAutoHarvest {
                 self.startAutoHarvestLoop(generation: gen)
             }
@@ -113,18 +113,13 @@ public final class SiteVerificationSessionController {
     }
 
     public func reloadPage() {
-        guard let url = URL(string: targetUrl) else { return }
-        loadErrorMessage = nil
-        isLoading = true
-        let gen = sessionGeneration
-        startLoadTimeout(generation: gen)
-        webView?.load(URLRequest(url: url))
+        start()
     }
 
     /// Triggered by user tapping 「我已完成，重新检索」 (POST/API rules or GET fallback).
     public func submitManualCompletion() {
         let gen = sessionGeneration
-        guard !hasCommitted else { return }
+        guard !hasCommitted, webView != nil, loadErrorMessage == nil else { return }
         hasCommitted = true
         Task { @MainActor [weak self] in
             await self?.commitAndFinish(generation: gen, outcome: .manualReSearch)
@@ -134,9 +129,8 @@ public final class SiteVerificationSessionController {
     /// Triggered by user tapping 「取消」, swipe-down dismiss (`onDisappear`), or anime switch.
     public func cancelAndTeardown() {
         let shouldNotify = !hasCommitted && onOutcome != nil
-        sessionGeneration &+= 1
         hasCommitted = true
-        teardownWebViewAndTasks()
+        invalidatePage()
         let callback = onOutcome
         onOutcome = nil
         if shouldNotify {
@@ -144,10 +138,12 @@ public final class SiteVerificationSessionController {
         }
     }
 
-    /// Runs a single GET DOM harvest pass (also callable deterministically in Simulator XCTests `V-7.a`).
+    /// A navigation can replace the document while WebKit reads its DOM.
     public func attemptHarvestOnce() async {
         let gen = sessionGeneration
-        guard canAutoHarvest, !hasCommitted, let wv = webView else { return }
+        let navigation = navigationGeneration
+        guard canAutoHarvest, !hasCommitted, !isLoading, loadErrorMessage == nil,
+              let wv = webView, !wv.isLoading else { return }
         let currentUrl = wv.url?.absoluteString ?? ""
         guard !currentUrl.isEmpty,
               facade.isSameQueryPage(expected: targetUrl, actual: currentUrl) else {
@@ -158,7 +154,10 @@ public final class SiteVerificationSessionController {
                 cont.resume(returning: result as? String)
             }
         }
-        guard self.sessionGeneration == gen, !self.hasCommitted, let html, !html.isEmpty else {
+        guard sessionGeneration == gen, navigationGeneration == navigation,
+              !hasCommitted, !isLoading, loadErrorMessage == nil, webView === wv, !wv.isLoading,
+              facade.isSameQueryPage(expected: targetUrl, actual: wv.url?.absoluteString ?? ""),
+              let html, !html.isEmpty else {
             return
         }
         if let hits = facade.tryParseHarvestedSearch(rule: rule, html: html), !hits.isEmpty {
@@ -170,22 +169,23 @@ public final class SiteVerificationSessionController {
 
     private func startLoadTimeout(generation: UInt64) {
         timeoutTask?.cancel()
+        let timeout = loadTimeoutSeconds
         timeoutTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            try? await Task.sleep(nanoseconds: UInt64(self.loadTimeoutSeconds * 1_000_000_000))
-            guard !Task.isCancelled, self.sessionGeneration == generation, self.isLoading else { return }
-            self.webView?.stopLoading()
-            self.isLoading = false
-            self.loadErrorMessage = "验证页面加载超时（15 秒），请点击重试或取消"
+            try? await Task.sleep(for: .seconds(timeout))
+            guard let self, !Task.isCancelled, self.sessionGeneration == generation,
+                  self.isLoading, !self.hasCommitted else { return }
+            // Keep the sheet's callback for retry, but never reuse the timed-out page.
+            self.invalidatePage()
+            self.loadErrorMessage = "验证页面加载超时，请重新加载或取消"
         }
     }
 
     private func startAutoHarvestLoop(generation: UInt64) {
         pollTask?.cancel()
         pollTask = Task { @MainActor [weak self] in
-            while let self, !Task.isCancelled, self.sessionGeneration == generation, !self.hasCommitted {
+            while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
-                guard !Task.isCancelled, self.sessionGeneration == generation, !self.hasCommitted else { break }
+                guard let self, !Task.isCancelled, self.sessionGeneration == generation, !self.hasCommitted else { break }
                 await self.attemptHarvestOnce()
             }
         }
@@ -193,8 +193,10 @@ public final class SiteVerificationSessionController {
 
     private func commitAndFinish(generation: UInt64, outcome: SiteVerificationOutcome) async {
         // Strict commit barrier: sync WebKit cookies & dual-write verified UA BEFORE invoking callback!
+        guard sessionGeneration == generation else { return }
         let liveUA = await resolveEffectiveUserAgent()
-        await cookieMirror.syncFromWebKit()
+        guard sessionGeneration == generation else { return }
+        await cookieMirror.syncFromWebKit(ifCurrent: { self.sessionGeneration == generation })
         guard sessionGeneration == generation else { return }
 
         if !liveUA.isEmpty {
@@ -203,7 +205,7 @@ public final class SiteVerificationSessionController {
         }
 
         guard sessionGeneration == generation else { return }
-        teardownWebViewAndTasks()
+        invalidatePage()
         let callback = onOutcome
         onOutcome = nil
         callback?(outcome)
@@ -226,34 +228,43 @@ public final class SiteVerificationSessionController {
         return resolvedUserAgent
     }
 
-    private func teardownWebViewAndTasks() {
+    private func invalidatePage() {
+        sessionGeneration &+= 1
+        isLoading = false
         pollTask?.cancel()
         pollTask = nil
         timeoutTask?.cancel()
         timeoutTask = nil
         if let wv = webView {
-            wv.stopLoading()
             wv.navigationDelegate = nil
+            wv.stopLoading()
             wv.removeFromSuperview()
             webView = nil
         }
     }
     internal func handleNavigationStarted() {
+        guard !hasCommitted else { return }
+        navigationGeneration &+= 1
+        if !isLoading { startLoadTimeout(generation: sessionGeneration) }
         isLoading = true
         loadErrorMessage = nil
     }
 
     internal func handleNavigationFinished() {
+        guard !hasCommitted else { return }
         isLoading = false
         timeoutTask?.cancel()
-        if canAutoHarvest && !hasCommitted {
+        if canAutoHarvest {
+            let gen = sessionGeneration
             Task { @MainActor [weak self] in
-                await self?.attemptHarvestOnce()
+                guard let self, self.sessionGeneration == gen else { return }
+                await self.attemptHarvestOnce()
             }
         }
     }
 
     internal func handleNavigationFailed(_ error: Error) {
+        guard !hasCommitted else { return }
         let nsErr = error as NSError
         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
         isLoading = false
@@ -262,23 +273,28 @@ public final class SiteVerificationSessionController {
     }
 }
 
+@MainActor
 private final class VerificationNavigationDelegateProxy: NSObject, WKNavigationDelegate {
     weak var owner: SiteVerificationSessionController?
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        Task { @MainActor [weak self] in self?.owner?.handleNavigationStarted() }
+        guard owner?.webView === webView else { return }
+        owner?.handleNavigationStarted()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        Task { @MainActor [weak self] in self?.owner?.handleNavigationFinished() }
+        guard owner?.webView === webView else { return }
+        owner?.handleNavigationFinished()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        Task { @MainActor [weak self] in self?.owner?.handleNavigationFailed(error) }
+        guard owner?.webView === webView else { return }
+        owner?.handleNavigationFailed(error)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        Task { @MainActor [weak self] in self?.owner?.handleNavigationFailed(error) }
+        guard owner?.webView === webView else { return }
+        owner?.handleNavigationFailed(error)
     }
 
     func webView(
@@ -321,7 +337,7 @@ struct SiteVerificationSheet: View {
                 ZStack {
                     if let wv = controller?.webView {
                         VerificationWebViewContainer(webView: wv)
-                    } else {
+                    } else if controller?.loadErrorMessage == nil {
                         ProgressView("准备验证页面…")
                     }
 
@@ -361,6 +377,7 @@ struct SiteVerificationSheet: View {
                     Button("我已完成，重新检索") {
                         controller?.submitManualCompletion()
                     }
+                    .disabled(controller?.webView == nil || controller?.hasCommitted == true || controller?.loadErrorMessage != nil)
                 }
             }
             .onAppear {

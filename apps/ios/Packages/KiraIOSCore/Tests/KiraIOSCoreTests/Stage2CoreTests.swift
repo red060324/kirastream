@@ -556,7 +556,12 @@ struct Stage2CoreTests {
             let reboundBox = Box<UInt16>(0)
             proxy.onPortRebound = { newPort in reboundBox.set(newPort) }
             let oldPort = proxy.port
-            proxy.simulateInvalidateListeningSocketForTesting()
+            #expect(try proxy.ensureAliveOrRebind() == .alive(port: oldPort))
+            proxy.listener.close()
+            #expect(throws: ProxySecurityError.self) {
+                _ = try proxy.ensureAliveOrRebind { throw ProxySecurityError.bindFailed("temporary failure") }
+            }
+            #expect(proxy.port == oldPort)
             let rebindResult = try proxy.ensureAliveOrRebind()
             if case .rebound(let old, let newPort) = rebindResult {
                 #expect(old == oldPort && newPort != 0)
@@ -828,9 +833,36 @@ struct Stage2CoreTests {
         #expect(await bgTask.value == "preempted")
         #expect(bgPreempted.get() == true)
 
-        // Subsequent background sniff proceeds cleanly once foreground exits
-        let bgAfter = try await coordinator.withBackgroundSniff { "bg_ok_after_fg" }
-        #expect(bgAfter == "bg_ok_after_fg")
+        // Two simultaneous background requests must wait for the foreground to
+        // release the slot, then execute one at a time across a suspension.
+        let fgStarted = AsyncSignal()
+        let fgRelease = AsyncSignal()
+        let foreground = Task {
+            try await coordinator.withForegroundPriority {
+                fgStarted.signal()
+                await fgRelease.wait()
+            }
+        }
+        await fgStarted.wait()
+        let attempts = [AsyncSignal(), AsyncSignal()]
+        let events = Box<[Int]>([])
+        let waiting = attempts.enumerated().map { index, signal in
+            Task {
+                signal.signal()
+                try await coordinator.withBackgroundSniff {
+                    events.modify { $0.append(index) }
+                    try await Task.sleep(nanoseconds: 25_000_000)
+                    events.modify { $0.append(index) }
+                }
+            }
+        }
+        for attempt in attempts { await attempt.wait() }
+        #expect(events.get().isEmpty)
+        fgRelease.signal()
+        try await foreground.value
+        for task in waiting { try await task.value }
+        let order = events.get()
+        #expect(order == [0, 0, 1, 1] || order == [1, 1, 0, 0])
 
         // 2. ThreadSafeCookieJar hostOnly / Secure / HttpOnly + RFC 6265 round-trip
         let jar = ThreadSafeCookieJar()
@@ -849,6 +881,19 @@ struct Stage2CoreTests {
         // Secure MUST NOT leak over plaintext http://!
         #expect(!jar.loadCookieHeader(for: "http://a.example.com/detail").contains("host_tok=H1"))
 
+        let suiteName = "kira.ua.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let saved = ThreadSafeCookieJar(userAgentDefaults: defaults)
+        saved.setVerifiedUserAgent("verified", for: "https://a.example.com/search")
+        saved.saveSetCookies(["session=private; Secure"], for: "https://a.example.com/")
+        let restored = ThreadSafeCookieJar(userAgentDefaults: defaults)
+        #expect(restored.getVerifiedUserAgent(for: "https://a.example.com/detail") == "verified")
+        #expect(restored.getVerifiedUserAgent(for: "https://sub.a.example.com") == nil)
+        #expect(restored.allStructuredCookies().isEmpty)
+        restored.clearAll()
+        #expect(ThreadSafeCookieJar(userAgentDefaults: defaults).getVerifiedUserAgent(for: "https://a.example.com") == nil)
+
         let structured = jar.allStructuredCookies()
         let hostCookie = try #require(structured.first { $0.name == "host_tok" })
         #expect(hostCookie.hostOnly == true && hostCookie.secure == true && hostCookie.httpOnly == true)
@@ -861,6 +906,110 @@ struct Stage2CoreTests {
     }
 
     // MARK: - V-10.a, V-11.a, V-12.a: AnimeOfflineManager MP4+HLS, Resume, Reconcile, Barrier & Errors
+
+    @Test("V-4.a / V-6.c: playlist children inherit only credentials still in scope")
+    func playlistCredentialScope() async throws {
+        try await withTempDir("kira_headers") { root in
+            let local = root.appendingPathComponent("local.m3u8")
+            let target = try LocalMockHttpServer { req in
+                if req.path == "/index.m3u8" {
+                    return .init(body: Data("#EXTM3U\n#EXTINF:1,\nnext.ts\n#EXT-X-ENDLIST\n".utf8))
+                }
+                return .init(body: Data("segment".utf8))
+            }
+            defer { target.stop() }
+            let targetURL = "http://127.0.0.1:\(target.port)/index.m3u8"
+            let redirect = try LocalMockHttpServer { _ in
+                .init(status: 302, reason: "Found", headers: ["Location": targetURL])
+            }
+            defer { redirect.stop() }
+            let proxy = try LocalMediaProxyServer(allowedLocalRoots: [root], addressValidator: LoopbackAllowValidator())
+            defer { proxy.stop() }
+            let headers = ["CoOkIe": "scope=origin", "Authorization": "example", "User-Agent": "scope-check"]
+            let localText = "#EXTM3U\n#EXTINF:1,\nhttp://127.0.0.1:\(target.port)/local.ts\n#EXT-X-ENDLIST\n"
+            try Data(localText.utf8).write(to: local)
+            let sources = [
+                try proxy.registerRemote(domainId: "anime", url: URL(string: targetURL)!, headers: headers),
+                try proxy.registerRemote(domainId: "anime", url: URL(string: "http://127.0.0.1:\(redirect.port)/start.m3u8")!, headers: headers),
+                try proxy.registerLocalFile(domainId: "anime", fileURL: local, headers: headers, allowRemoteChildUris: true),
+            ]
+            for (index, source) in sources.enumerated() {
+                let response = try rawHttpExchange(port: proxy.port, requestLine: "GET \(source.url.path)")
+                let lines = String(decoding: response.body, as: UTF8.self).components(separatedBy: .newlines)
+                let line = try #require(lines.first { $0.hasPrefix("http://") })
+                let child = try #require(URL(string: line))
+                let result = try rawHttpExchange(port: proxy.port, requestLine: "GET \(child.path)")
+                #expect(result.body == Data("segment".utf8))
+                let request = try #require(target.requests.last)
+                #expect(request.path == (index == 2 ? "/local.ts" : "/next.ts"))
+                #expect(request.headers["cookie"] == (index == 0 ? "scope=origin" : nil))
+                #expect(request.headers["authorization"] == (index == 0 ? "example" : nil))
+                #expect(request.headers["user-agent"] == "scope-check")
+            }
+        }
+    }
+
+    @Test("V-11.a: a cold snapshot must finish before enqueue or deletion can change its rows")
+    func coldStartBarrier() async throws {
+        try await withTempDir("kira_cold") { root in
+            let layout = DomainStorageLayout(appSupportRoot: root, cachesRoot: root.appendingPathComponent("cache"))
+            let db = try SQLiteLocalStore(path: layout.sqliteDatabasePath)
+            let store = PausedSnapshotStore(SQLiteAnimeOfflineStoreAdapter(store: db))
+            let old = StoredOfflineItem(id: "old", domainId: "anime", groupId: "1", groupTitle: "A", itemKey: "1",
+                                        title: "old", state: "DOWNLOADING")
+            try db.upsertOfflineItem(old)
+            let mock = try LocalMockHttpServer { _ in .init(body: Data(repeating: 0x61, count: 2048)) }
+            defer { mock.stop() }
+            let manager = AnimeOfflineManager(store: store, layout: layout,
+                                              httpClient: PinnedIpHttpClient(validator: LoopbackAllowValidator())) { _, _ in
+                AnimeOfflineSniffedSource(streamUrl: "http://127.0.0.1:\(mock.port)/new.mp4", isHls: false)
+            }
+            let request = AnimeOfflineEnqueueRequest(bgmId: 2, animeTitle: "New", coverUrl: "", episodeId: "next",
+                                                     episodeIndex: 2, episodeTitle: "next", ruleName: "r", detailUrl: "",
+                                                     episodePageUrl: "https://example.org/next")
+            let finished = DispatchGroup()
+            let attempted = DispatchSemaphore(value: 0)
+            let added = Box(false)
+            finished.enter()
+            Thread.detachNewThread {
+                manager.ensureReconciled()
+                finished.leave()
+            }
+            defer { store.release.signal() }
+            let captured = try await runBlockingOnThread { store.captured.wait(timeout: .now() + 5) == .success }
+            try #require(captured)
+            finished.enter()
+            Thread.detachNewThread {
+                attempted.signal()
+                added.set(manager.enqueue(request))
+                finished.leave()
+            }
+            let removed = Task.detached {
+                attempted.signal()
+                await manager.remove(id: old.id)
+            }
+            let blocked = try await runBlockingOnThread {
+                for _ in 0..<2 {
+                    guard attempted.wait(timeout: .now() + 5) == .success else { return false }
+                }
+                return store.mutated.wait(timeout: .now() + 0.2) == .timedOut
+            }
+            store.release.signal()
+            #expect(blocked, "A read-modify-write ran before cold reconciliation completed")
+            let completed = try await runBlockingOnThread { finished.wait(timeout: .now() + 5) == .success }
+            try #require(completed)
+            await removed.value
+            await manager.waitUntilIdle()
+            #expect(added.get())
+            #expect(store.findById(old.id) == nil)
+            let fresh = try #require(store.findById(AnimeOfflineManager.itemId(bgmId: 2, episodeId: "next")))
+            if case .ready(let url, _, _) = manager.resolvePlayableOfflineFile(item: fresh) {
+                #expect(try Data(contentsOf: url).count == 2048)
+            } else {
+                Issue.record("The new episode was misclassified as an orphan")
+            }
+        }
+    }
 
     @Test("V-10.a / V-11.a / V-12.a: AnimeOfflineManager HLS Master/AES-128/checkpoint, UUID-safe path, MP4 200/206/EOF, 403 cap, reconcile & delete barrier")
     func animeOfflineManager_endToEnd() async throws {
@@ -936,6 +1085,8 @@ struct Stage2CoreTests {
                     return .init(status: 200, body: Data("#EXTM3U\n#EXT-X-BYTERANGE:100@0\n#EXTINF:2.0,\ns.ts\n".utf8))
                 case "/sep_audio.m3u8":
                     return .init(status: 200, body: Data("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"JP\",URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nv.m3u8\n".utf8))
+                case "/streaming.mp4":
+                    return .init(status: 200, headers: ["Content-Type": "video/mp4"], slowInfiniteStream: true)
                 case "/always403.mp4":
                     return .init(status: 403, reason: "Forbidden")
                 case "/mp4_ep.mp4":
@@ -977,6 +1128,9 @@ struct Stage2CoreTests {
                 if pageUrl.contains("ep_sepaudio") {
                     return AnimeOfflineSniffedSource(streamUrl: "http://127.0.0.1:\(mock.port)/sep_audio.m3u8", isHls: true)
                 }
+                if pageUrl.contains("ep_bgsuspend") || pageUrl.contains("ep_barrier") {
+                    return AnimeOfflineSniffedSource(streamUrl: "http://127.0.0.1:\(mock.port)/streaming.mp4", isHls: false)
+                }
                 if pageUrl.contains("ep_403loop") {
                     reSniffCounter.set(reSniffCounter.get() + 1)
                     return AnimeOfflineSniffedSource(streamUrl: "http://127.0.0.1:\(mock.port)/always403.mp4", isHls: false)
@@ -1017,6 +1171,12 @@ struct Stage2CoreTests {
                 let mText = try String(contentsOf: manifestURL, encoding: .utf8)
                 #expect(!mText.contains("http://") && !mText.contains("https://"))
                 #expect(mText.contains("#EXT-X-MEDIA-SEQUENCE:42"))
+                let missingSegment = manifestURL.deletingLastPathComponent().appendingPathComponent("seg_000001.m4s")
+                try FileManager.default.removeItem(at: missingSegment)
+                if case .ready = manager.resolvePlayableOfflineFile(item: completedHls) {
+                    Issue.record("Missing media segment must prevent offline playback")
+                }
+                try seg1Data.write(to: missingSegment)
                 // Corrupt a single referenced key -> must report .corrupted!
                 try FileManager.default.removeItem(at: manifestURL.deletingLastPathComponent().appendingPathComponent("key_0.bin"))
                 if case .corrupted = manager.resolvePlayableOfflineFile(item: completedHls) {
@@ -1071,12 +1231,15 @@ struct Stage2CoreTests {
             """
             try Data(blobContent.utf8).write(to: tempBlobM3u8)
             let blobManager = AnimeOfflineManager(store: storeAdapter, layout: layout, httpClient: httpClient) { _, _ in
-                AnimeOfflineSniffedSource(streamUrl: tempBlobM3u8.absoluteString, isHls: true)
+                AnimeOfflineSniffedSource(streamUrl: tempBlobM3u8.absoluteString, isHls: true, headers: ["CoOkIe": "page=only", "Authorization": "example"])
             }
             _ = blobManager.enqueue(AnimeOfflineEnqueueRequest(bgmId: 1006, animeTitle: "Blob", coverUrl: "", episodeId: "ep_blob", episodeIndex: 1, episodeTitle: "BlobEP", ruleName: "r1", detailUrl: "", episodePageUrl: "https://s/blob"))
             await blobManager.waitUntilIdle()
             let blobItem = try #require(storeAdapter.findById(AnimeOfflineManager.itemId(bgmId: 1006, episodeId: "ep_blob")))
             #expect(blobItem.state == "COMPLETED")
+            #expect(mock.requests.last?.path == "/high/seg_0.m4s")
+            #expect(mock.requests.last?.headers["cookie"] == nil)
+            #expect(mock.requests.last?.headers["authorization"] == nil)
             if case .ready(_, let isHlsBlob, _) = blobManager.resolvePlayableOfflineFile(item: blobItem) {
                 #expect(isHlsBlob)
             } else {
@@ -1096,6 +1259,27 @@ struct Stage2CoreTests {
             #expect(storeAdapter.findById(AnimeOfflineManager.itemId(bgmId: 1003, episodeId: "ep_403"))?.state == "FAILED")
             #expect(reSniffCounter.get() == 2) // 1 initial + 1 bounded re-sniff!
 
+            // The expired response must not consume the checkpoint or force a full download.
+            let refreshDir = layout.offlineDir(domainId: "anime")
+                .appendingPathComponent(AnimeOfflineManager.episodeFolderName(bgmId: 1010, episodeId: "refresh"))
+            let attempts = Box(0)
+            let refresh = AnimeOfflineManager(store: storeAdapter, layout: layout, httpClient: httpClient) { _, _ in
+                attempts.set(attempts.get() + 1)
+                let path = attempts.get() == 1 ? "always403.mp4" : "mp4_ep.mp4"
+                return AnimeOfflineSniffedSource(streamUrl: "http://127.0.0.1:\(mock.port)/\(path)", isHls: false)
+            }
+            refresh.ensureReconciled()
+            try FileManager.default.createDirectory(at: refreshDir, withIntermediateDirectories: true)
+            try mp4Full.prefix(768).write(to: refreshDir.appendingPathComponent("media.mp4.part"))
+            refresh.enqueue(AnimeOfflineEnqueueRequest(bgmId: 1010, animeTitle: "Refresh", coverUrl: "", episodeId: "refresh",
+                                                      episodeIndex: 1, episodeTitle: "Refresh", ruleName: "r1", detailUrl: "",
+                                                      episodePageUrl: "https://s/refresh"))
+            await refresh.waitUntilIdle()
+            #expect(attempts.get() == 2)
+            #expect(mock.requests.last?.headers["range"] == "bytes=768-")
+            #expect(storeAdapter.findById(AnimeOfflineManager.itemId(bgmId: 1010, episodeId: "refresh"))?.state == "COMPLETED")
+            #expect(try Data(contentsOf: refreshDir.appendingPathComponent("media.mp4")) == mp4Full)
+
             // 6. MP4 resume: 200 OK truncates .part to exact 100% bytes; misaligned 206 & truncated EOF reject COMPLETED!
             let mp4ResId = AnimeOfflineManager.itemId(bgmId: 1004, episodeId: "ep_mp4_200")
             let mp4ResDir = layout.offlineDir(domainId: "anime").appendingPathComponent(AnimeOfflineManager.episodeFolderName(bgmId: 1004, episodeId: "ep_mp4_200"), isDirectory: true)
@@ -1106,6 +1290,7 @@ struct Stage2CoreTests {
             await manager.waitUntilIdle()
             let done200 = try #require(storeAdapter.findById(mp4ResId))
             #expect(done200.state == "COMPLETED" && done200.downloadedBytes == Int64(mp4Full.count))
+            #expect(try Data(contentsOf: mp4ResDir.appendingPathComponent("media.mp4")) == mp4Full)
             force200OnResume.set(false)
 
             forceBad206.set(true)
@@ -1124,40 +1309,32 @@ struct Stage2CoreTests {
             forceTruncEOF.set(false)
 
             // 7. Background suspension pauses active download and preserves partial checkpoint
-            let bgSuspendEntered = AsyncSignal()
-            let bgSuspendRelease = AsyncSignal()
+            func waitForCheckpoint(bgmId: Int64, episodeId: String) async throws -> URL {
+                let folder = AnimeOfflineManager.episodeFolderName(bgmId: bgmId, episodeId: episodeId)
+                let part = layout.offlineDir(domainId: "anime").appendingPathComponent(folder).appendingPathComponent("media.mp4.part")
+                let deadline = Date().addingTimeInterval(5)
+                while Date() < deadline {
+                    if let size = try? part.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 {
+                        return part
+                    }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                throw CocoaError(.fileReadUnknown)
+            }
             let bgSuspendId = AnimeOfflineManager.itemId(bgmId: 1008, episodeId: "ep_bgsuspend")
-            manager.onBeforeChunkWriteForTesting = { id in
-                if id == bgSuspendId {
-                    bgSuspendEntered.signal()
-                    await bgSuspendRelease.wait()
-                }
-            }
             _ = manager.enqueue(AnimeOfflineEnqueueRequest(bgmId: 1008, animeTitle: "BG", coverUrl: "", episodeId: "ep_bgsuspend", episodeIndex: 1, episodeTitle: "Suspend", ruleName: "r1", detailUrl: "", episodePageUrl: "https://s/ep_bgsuspend"))
-            await bgSuspendEntered.wait()
+            let partial = try await waitForCheckpoint(bgmId: 1008, episodeId: "ep_bgsuspend")
             manager.pauseActiveDownloadsForBackgroundSuspension()
-            bgSuspendRelease.signal()
             await manager.waitUntilIdle()
-            manager.onBeforeChunkWriteForTesting = nil
             #expect(storeAdapter.findById(bgSuspendId)?.state == "PAUSED")
+            #expect(try !Data(contentsOf: partial).isEmpty)
 
-            // 8. Cancellation barrier during active chunk write -> zero zombie resurrection & directory wiped!
-            let enteredWrite = AsyncSignal()
-            let releaseWrite = AsyncSignal()
+            // 8. Remove during a real, incomplete transfer. Wait for the writer to exit before deleting.
             let barrierId = AnimeOfflineManager.itemId(bgmId: 1005, episodeId: "ep_barrier")
-            manager.onBeforeChunkWriteForTesting = { id in
-                if id == barrierId {
-                    enteredWrite.signal()
-                    await releaseWrite.wait()
-                }
-            }
             _ = manager.enqueue(AnimeOfflineEnqueueRequest(bgmId: 1005, animeTitle: "E", coverUrl: "", episodeId: "ep_barrier", episodeIndex: 1, episodeTitle: "Barrier", ruleName: "r1", detailUrl: "", episodePageUrl: "https://s/ep_barrier"))
-            await enteredWrite.wait()
-            let removeTask = Task { await manager.remove(id: barrierId) }
-            try await Task.sleep(nanoseconds: 50_000_000)
-            releaseWrite.signal()
-            await removeTask.value
-            manager.onBeforeChunkWriteForTesting = nil
+            _ = try await waitForCheckpoint(bgmId: 1005, episodeId: "ep_barrier")
+            await manager.remove(id: barrierId)
+            await manager.waitUntilIdle()
             #expect(storeAdapter.findById(barrierId) == nil)
             let barrierFolder = layout.offlineDir(domainId: "anime").appendingPathComponent(AnimeOfflineManager.episodeFolderName(bgmId: 1005, episodeId: "ep_barrier"))
             #expect(!FileManager.default.fileExists(atPath: barrierFolder.path))
@@ -1260,13 +1437,13 @@ struct Stage2CoreTests {
         try #require(tlsPort > 0)
 
         // 1. Default OS trust anchor (nil) MUST reject self-signed certificate!
-        let prodClient = PinnedIpHttpClient(validator: LoopbackAllowValidator(), connectTimeoutSeconds: 4, readTimeoutSeconds: 4, trustAnchorsForTest: nil)
+        let prodClient = PinnedIpHttpClient(validator: LoopbackAllowValidator(), connectTimeoutSeconds: 4, readTimeoutSeconds: 4)
         #expect(throws: Error.self) {
             _ = try prodClient.execute(url: URL(string: "https://pinned.kirastream.local:\(tlsPort)/tls")!)
         }
 
         // 2. Test anchor with MATCHING hostname succeeds & sends accurate SNI!
-        let trustedClient = PinnedIpHttpClient(validator: LoopbackAllowValidator(), connectTimeoutSeconds: 4, readTimeoutSeconds: 4, trustAnchorsForTest: [secCert])
+        let trustedClient = PinnedIpHttpClient(validator: LoopbackAllowValidator(), connectTimeoutSeconds: 4, readTimeoutSeconds: 4, trustAnchors: [secCert])
         let okResp = try trustedClient.execute(url: URL(string: "https://pinned.kirastream.local:\(tlsPort)/tls")!)
         #expect(okResp.statusCode == 200)
         #expect(try okResp.bodyReader.readAll(maxBytes: 64) == Data("hello".utf8))
@@ -1281,12 +1458,45 @@ struct Stage2CoreTests {
     #endif
 }
 
+/// Freeze the first SQLite snapshot after its read transaction, without blocking later store calls.
+private final class PausedSnapshotStore: AnimeOfflineStorePort, @unchecked Sendable {
+    private let backing: AnimeOfflineStorePort
+    private let lock = NSLock()
+    private var first = true
+    let captured = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let mutated = DispatchSemaphore(value: 0)
+
+    init(_ backing: AnimeOfflineStorePort) { self.backing = backing }
+
+    func loadAll(domainId: String) -> [StoredOfflineItem] {
+        let rows = backing.loadAll(domainId: domainId)
+        let hold = lock.withLock { defer { first = false }; return first }
+        if hold {
+            captured.signal()
+            _ = release.wait(timeout: .now() + 15)
+        }
+        return rows
+    }
+
+    func findById(_ id: String) -> StoredOfflineItem? { backing.findById(id) }
+    func upsert(_ item: StoredOfflineItem) -> Bool {
+        mutated.signal()
+        return backing.upsert(item)
+    }
+    func deleteById(_ id: String) {
+        mutated.signal()
+        backing.deleteById(id)
+    }
+}
+
 private final class Box<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: T
     init(_ value: T) { self.value = value }
     func get() -> T { lock.withLock { value } }
     func set(_ v: T) { lock.withLock { value = v } }
+    func modify(_ update: (inout T) -> Void) { lock.withLock { update(&value) } }
 }
 
 private final class AsyncSignal: @unchecked Sendable {

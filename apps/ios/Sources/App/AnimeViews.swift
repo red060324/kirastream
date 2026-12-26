@@ -40,6 +40,31 @@ public struct MergedOfflineAnimeEpisode: Equatable, Identifiable {
                 return lhs.episodeTitle < rhs.episodeTitle
             }
     }
+    func launchFromDetail(bgmId: Int64, title: String, coverUrl: String,
+                          episodes: [MergedOfflineAnimeEpisode]) -> AnimePlaybackLaunchPayload {
+        let road = AnimeRoadOption(id: 0, name: "本地离线", episodes: episodes.map {
+            AnimeEpisodeOption(id: $0.episodeId, episodeIndex: $0.episodeIndex, title: $0.episodeTitle,
+                               pageUrl: $0.episodePageUrl, offlineItemId: $0.id)
+        })
+        return AnimePlaybackLaunchPayload(
+            bgmId: bgmId, animeTitle: title, coverUrl: coverUrl, episodeId: episodeId,
+            episodeIndex: episodeIndex, episodeTitle: episodeTitle, ruleName: ruleName,
+            detailUrl: detailUrl, roadIndex: 0, episodePageUrl: episodePageUrl,
+            offlineItemId: id, roads: [road]
+        )
+    }
+
+    static func launchFromLibrary(_ item: OfflineDownloadItem) -> AnimePlaybackLaunchPayload {
+        let payload = AnimeOfflinePayloadModel.fromJsonString(item.localRef)
+        return AnimePlaybackLaunchPayload(
+            bgmId: payload?.bgmId ?? Int64(item.groupId) ?? 0,
+            animeTitle: item.groupTitle.isEmpty ? item.title : item.groupTitle,
+            coverUrl: item.coverUrl, episodeId: payload?.episodeId ?? item.itemKey,
+            episodeIndex: payload?.episodeIndex ?? 0, episodeTitle: payload?.episodeTitle ?? item.title,
+            ruleName: payload?.ruleName ?? "", detailUrl: payload?.detailUrl ?? "", roadIndex: 0,
+            episodePageUrl: payload?.episodePageUrl ?? "", offlineItemId: item.id, roads: []
+        )
+    }
 }
 
 // MARK: - Anime Hub
@@ -319,6 +344,7 @@ struct AnimeDetailView: View {
     @State private var isLoadingRoads: Bool = false
     @State private var ruleStatusNotice: String?
     @State private var verificationRule: KazumiRule?
+    @State private var searchGeneration: UInt64 = 0
     @State private var selectedOstSubject: RelatedSubject?
 
     private var completedOfflineEpisodes: [MergedOfflineAnimeEpisode] {
@@ -382,6 +408,9 @@ struct AnimeDetailView: View {
         }
         .task(id: bgmId) {
             // Reset per-anime state when switching between related anime
+            searchGeneration &+= 1
+            isSearchingRules = false
+            isLoadingRoads = false
             selectedTab = .overview
             characters = []
             hasLoadedCharacters = false
@@ -406,19 +435,24 @@ struct AnimeDetailView: View {
             }
         }
         .sheet(item: $verificationRule) { rule in
+            let generation = searchGeneration
             SiteVerificationSheet(
                 container: container,
                 rule: rule,
                 keyword: detail?.anime.displayTitle ?? initialTitle
             ) { outcome in
+                guard generation == searchGeneration, verificationRule?.name == rule.name else { return }
                 verificationRule = nil
-                switch outcome {
-                case .harvested(let hits):
-                    Task { await applyRuleHits(hits, rule: rule) }
-                case .manualReSearch:
-                    Task { await searchActiveRule(keyword: detail?.anime.displayTitle ?? initialTitle) }
-                case .cancelled:
-                    break
+                Task {
+                    guard generation == searchGeneration, selectedRule?.name == rule.name else { return }
+                    switch outcome {
+                    case .harvested(let hits):
+                        await applyRuleHits(hits, rule: rule)
+                    case .manualReSearch:
+                        await searchActiveRule(keyword: detail?.anime.displayTitle ?? initialTitle)
+                    case .cancelled:
+                        break
+                    }
                 }
             }
         }
@@ -565,33 +599,8 @@ struct AnimeDetailView: View {
             }
             Spacer()
             Button("离线播放") {
-                let offlineRoad = AnimeRoadOption(
-                    id: 0,
-                    name: "本地离线",
-                    episodes: completedOfflineEpisodes.map {
-                        AnimeEpisodeOption(
-                            id: $0.episodeId,
-                            episodeIndex: $0.episodeIndex,
-                            title: $0.episodeTitle,
-                            pageUrl: $0.episodePageUrl,
-                            offlineItemId: $0.id
-                        )
-                    }
-                )
-                let payload = AnimePlaybackLaunchPayload(
-                    bgmId: bgmId,
-                    animeTitle: detail?.anime.displayTitle ?? initialTitle,
-                    coverUrl: coverUrl,
-                    episodeId: ep.episodeId,
-                    episodeIndex: ep.episodeIndex,
-                    episodeTitle: ep.episodeTitle,
-                    ruleName: ep.ruleName,
-                    detailUrl: ep.detailUrl,
-                    roadIndex: 0,
-                    episodePageUrl: ep.episodePageUrl,
-                    offlineItemId: ep.id,
-                    roads: [offlineRoad]
-                )
+                let payload = ep.launchFromDetail(bgmId: bgmId, title: detail?.anime.displayTitle ?? initialTitle,
+                                                  coverUrl: coverUrl, episodes: completedOfflineEpisodes)
                 container.presentAnimePlayer(payload)
             }
             .buttonStyle(.borderedProminent)
@@ -632,6 +641,7 @@ struct AnimeDetailView: View {
                         Picker("解析规则", selection: Binding(
                             get: { selectedRule?.name ?? "" },
                             set: { newName in
+                                searchGeneration &+= 1
                                 selectedRuleName = newName
                                 ruleHits = []
                                 selectedHit = nil
@@ -1082,12 +1092,15 @@ struct AnimeDetailView: View {
 
     private func searchActiveRule(keyword: String) async {
         guard let rule = selectedRule else { return }
+        searchGeneration &+= 1
+        let generation = searchGeneration
         isSearchingRules = true
+        isLoadingRoads = false
         ruleStatusNotice = nil
-        defer { isSearchingRules = false }
+        defer { if generation == searchGeneration { isSearchingRules = false } }
         do {
             let outcome = try await container.facade.searchRuleCandidatesResult(rule: rule, keyword: keyword)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, generation == searchGeneration else { return }
             switch outcome.status {
             case .success:
                 await applyRuleHits(outcome.hits, rule: rule)
@@ -1106,7 +1119,7 @@ struct AnimeDetailView: View {
                 break
             }
         } catch {
-            if !Task.isCancelled {
+            if !Task.isCancelled, generation == searchGeneration {
                 ruleStatusNotice = "检索失败：\(error.localizedDescription)"
             }
         }
@@ -1128,11 +1141,16 @@ struct AnimeDetailView: View {
     }
 
     private func loadRoads(rule: KazumiRule, hit: RuleSearchHit) async {
+        let generation = searchGeneration
+        func isCurrent() -> Bool {
+            generation == searchGeneration && selectedRule?.name == rule.name && selectedHit?.detailUrl == hit.detailUrl
+        }
+        guard isCurrent() else { return }
         isLoadingRoads = true
-        defer { isLoadingRoads = false }
+        defer { if isCurrent() { isLoadingRoads = false } }
         do {
             let loadedRoads = try await container.facade.loadRuleChapters(rule: rule, detailUrl: hit.detailUrl)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, isCurrent() else { return }
             roads = loadedRoads
             if let savedRoad = container.facade.libraryStore.getRecordForAnime(bgmId: bgmId)?.roadIndex,
                loadedRoads.indices.contains(Int(savedRoad)) {
@@ -1144,7 +1162,7 @@ struct AnimeDetailView: View {
                 ruleStatusNotice = "该候选页未解析到可用播放线路，请切换候选或规则。"
             }
         } catch {
-            if !Task.isCancelled {
+            if !Task.isCancelled, isCurrent() {
                 roads = []
                 ruleStatusNotice = "加载线路失败：\(error.localizedDescription)"
             }

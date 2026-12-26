@@ -67,9 +67,15 @@ public struct StoredCookie: Equatable, Hashable, Sendable {
 public final class ThreadSafeCookieJar: @unchecked Sendable {
     private let lock = NSLock()
     private var cookies: [StoredCookie] = []
-    private var verifiedUserAgents: [String: String] = [:]
+    private static let userAgentsKey = "kira.verifiedUserAgents"
+    private let userAgentDefaults: UserDefaults?
+    private var verifiedUserAgents: [String: String]
 
-    public init() {}
+    /// Persist only the verified browser identity. Cookies stay in the WebKit cookie store.
+    public init(userAgentDefaults: UserDefaults? = nil) {
+        self.userAgentDefaults = userAgentDefaults
+        self.verifiedUserAgents = userAgentDefaults?.dictionary(forKey: Self.userAgentsKey) as? [String: String] ?? [:]
+    }
 
     public func loadCookieHeader(for urlString: String, now: Date = Date()) -> String {
         guard let url = URL(string: urlString), let rawHost = url.host?.lowercased() else {
@@ -131,6 +137,7 @@ public final class ThreadSafeCookieJar: @unchecked Sendable {
         guard !trimmed.isEmpty else { return }
         lock.lock()
         verifiedUserAgents[host] = trimmed
+        userAgentDefaults?.set(verifiedUserAgents, forKey: Self.userAgentsKey)
         lock.unlock()
     }
 
@@ -145,6 +152,7 @@ public final class ThreadSafeCookieJar: @unchecked Sendable {
         lock.lock()
         cookies.removeAll()
         verifiedUserAgents.removeAll()
+        userAgentDefaults?.removeObject(forKey: Self.userAgentsKey)
         lock.unlock()
     }
 

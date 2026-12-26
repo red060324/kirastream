@@ -205,16 +205,16 @@ public final class AnimeOfflineManager: @unchecked Sendable {
     private let fm = FileManager.default
 
     private let stateLock = NSLock()
+    private let reconciliationLock = NSLock()
     private var reconciled = false
+    private let enqueueLock = NSLock()
+    private var queueRevision: UInt64 = 0
     private var cancelledIds: Set<String> = []
     private var pausedIds: Set<String> = []
     private var activeTaskId: String?
     private var activeHttpCancel: HttpCancelToken?
     private var workerTask: Task<Void, Never>?
     private var activeItemDoneWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
-
-    /// Optional test hook invoked right before writing bytes (for concurrency barrier testing).
-    public var onBeforeChunkWriteForTesting: (@Sendable (String) async -> Void)?
 
     public init(
         store: AnimeOfflineStorePort,
@@ -246,13 +246,11 @@ public final class AnimeOfflineManager: @unchecked Sendable {
     /// Converts stale `RESOLVING`/`DOWNLOADING` rows to `PAUSED` and cleans orphan anime directories,
     /// NEVER touching `music` rows or files.
     public func ensureReconciled() {
-        stateLock.lock()
-        if reconciled {
-            stateLock.unlock()
-            return
-        }
-        reconciled = true
-        stateLock.unlock()
+        // Publish completion only after the stale snapshot can no longer overwrite live rows
+        // or remove newly created folders. Never hold the worker lock across filesystem I/O.
+        reconciliationLock.lock()
+        defer { reconciliationLock.unlock() }
+        guard !reconciled else { return }
 
         let animeDir = layout.offlineDir(domainId: Self.domainId)
         let items = store.loadAll(domainId: Self.domainId)
@@ -281,11 +279,14 @@ public final class AnimeOfflineManager: @unchecked Sendable {
                 }
             }
         }
+        reconciled = true
     }
 
     @discardableResult
     public func enqueue(_ request: AnimeOfflineEnqueueRequest) -> Bool {
         ensureReconciled()
+        enqueueLock.lock()
+        defer { enqueueLock.unlock() }
         let id = Self.itemId(bgmId: request.bgmId, episodeId: request.episodeId)
         if let existing = store.findById(id),
            ["QUEUED", "RESOLVING", "DOWNLOADING", "COMPLETED"].contains(existing.state) {
@@ -322,7 +323,7 @@ public final class AnimeOfflineManager: @unchecked Sendable {
         pausedIds.remove(id)
         stateLock.unlock()
 
-        store.upsert(item)
+        guard store.upsert(item) else { return false }
         scheduleWorkerIfNeeded()
         return true
     }
@@ -495,6 +496,7 @@ public final class AnimeOfflineManager: @unchecked Sendable {
 
     private func scheduleWorkerIfNeeded() {
         stateLock.lock()
+        queueRevision &+= 1
         if workerTask != nil {
             stateLock.unlock()
             return
@@ -507,14 +509,21 @@ public final class AnimeOfflineManager: @unchecked Sendable {
 
     private func runWorkerLoop() async {
         while true {
+            let snapshotRevision = stateLock.withLock { queueRevision }
             let next = store.loadAll(domainId: Self.domainId)
                 .filter { $0.state == "QUEUED" && !isCancelledOrPaused($0.id) }
                 .sorted { $0.updatedAtEpochMs < $1.updatedAtEpochMs }
                 .first
 
             guard let item = next else {
-                stateLock.withLock { workerTask = nil }
-                return
+                // A concurrent enqueue may have observed this worker before its idle transition.
+                let finished = stateLock.withLock {
+                    guard snapshotRevision == queueRevision else { return false }
+                    workerTask = nil
+                    return true
+                }
+                if finished { return }
+                continue
             }
 
             await processSingleItem(item)
@@ -757,9 +766,6 @@ public final class AnimeOfflineManager: @unchecked Sendable {
         var lastPersistMs = Self.nowMs()
 
         while let chunk = try response.bodyReader.readChunk(maxBytes: 32_768) {
-            if let hook = onBeforeChunkWriteForTesting {
-                await hook(item.id)
-            }
             if isCancelled(item.id) || isPaused(item.id) || cancelToken.isCancelled {
                 throw AnimeOfflineError.cancelled
             }
@@ -807,7 +813,7 @@ public final class AnimeOfflineManager: @unchecked Sendable {
         let relPath = "\(epDir.lastPathComponent)/index.m3u8"
 
         // Support BOTH remote HTTP(S) `.m3u8` and POST/Blob local `file:///` `.m3u8` input
-        let (initialText, initialBaseURL) = try fetchOrReadManifest(
+        let (initialText, initialBaseURL, initialHeaders) = try fetchOrReadManifest(
             uri: payload.requestUri,
             headers: payload.headers,
             cancelToken: cancelToken
@@ -815,6 +821,7 @@ public final class AnimeOfflineManager: @unchecked Sendable {
 
         var mediaText = initialText
         var mediaBaseURL = initialBaseURL
+        var mediaHeaders = initialHeaders
 
         // 1. Handle Master Playlist: reject separate `#EXT-X-MEDIA:TYPE=AUDIO,...,URI="..."` and pick highest BANDWIDTH
         if mediaText.contains("#EXT-X-STREAM-INF") {
@@ -825,13 +832,14 @@ public final class AnimeOfflineManager: @unchecked Sendable {
                 throw AnimeOfflineError.invalidManifest("主清单未找到有效视频变体")
             }
             let variantURL = try resolveHlsURL(rawUri: bestVariant, relativeTo: initialBaseURL)
-            let (variantBody, variantFinalURL) = try fetchRemoteManifest(
+            let (variantBody, variantFinalURL, variantHeaders) = try fetchRemoteManifest(
                 url: variantURL,
-                headers: Self.scopedHeaders(payload.headers, origin: initialBaseURL, target: variantURL),
+                headers: Self.scopedHeaders(initialHeaders, origin: initialBaseURL, target: variantURL),
                 cancelToken: cancelToken
             )
             mediaText = variantBody
             mediaBaseURL = variantFinalURL
+            mediaHeaders = variantHeaders
         }
 
         // 2. Reject unsupported HLS features cleanly (`SAMPLE-AES`/DRM, `#EXT-X-BYTERANGE`, separate audio)
@@ -890,7 +898,7 @@ public final class AnimeOfflineManager: @unchecked Sendable {
                         let bytes = try downloadSingleAssetAtomically(
                             url: keyURL,
                             destURL: keyFile,
-                            headers: Self.scopedHeaders(payload.headers, origin: mediaBaseURL, target: keyURL),
+                            headers: Self.scopedHeaders(mediaHeaders, origin: mediaBaseURL, target: keyURL),
                             cancelToken: cancelToken
                         )
                         totalDownloadedBytes += bytes
@@ -910,7 +918,7 @@ public final class AnimeOfflineManager: @unchecked Sendable {
                         let bytes = try downloadSingleAssetAtomically(
                             url: mapURL,
                             destURL: mapFile,
-                            headers: Self.scopedHeaders(payload.headers, origin: mediaBaseURL, target: mapURL),
+                            headers: Self.scopedHeaders(mediaHeaders, origin: mediaBaseURL, target: mapURL),
                             cancelToken: cancelToken
                         )
                         totalDownloadedBytes += bytes
@@ -931,9 +939,6 @@ public final class AnimeOfflineManager: @unchecked Sendable {
             segCounter += 1
             let segFile = epDir.appendingPathComponent(localSegName, isDirectory: false)
 
-            if let hook = onBeforeChunkWriteForTesting {
-                await hook(item.id)
-            }
             if isCancelled(item.id) || isPaused(item.id) || cancelToken.isCancelled {
                 throw AnimeOfflineError.cancelled
             }
@@ -946,7 +951,7 @@ public final class AnimeOfflineManager: @unchecked Sendable {
                 segBytes = try downloadSingleAssetAtomically(
                     url: segURL,
                     destURL: segFile,
-                    headers: Self.scopedHeaders(payload.headers, origin: mediaBaseURL, target: segURL),
+                    headers: Self.scopedHeaders(mediaHeaders, origin: mediaBaseURL, target: segURL),
                     cancelToken: cancelToken
                 )
             }
@@ -983,14 +988,14 @@ public final class AnimeOfflineManager: @unchecked Sendable {
         uri: String,
         headers: [String: String],
         cancelToken: HttpCancelToken
-    ) throws -> (String, URL) {
+    ) throws -> (String, URL, [String: String]) {
         if uri.lowercased().hasPrefix("file://"), let fileURL = URL(string: uri) {
             let data = try Data(contentsOf: fileURL)
             guard data.count <= LocalMediaProxyServer.maxManifestBytes,
                   let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
                 throw AnimeOfflineError.invalidManifest("本地嗅探清单过大或编码错误")
             }
-            return (text, fileURL)
+            return (text, fileURL, PinnedIpHttpClient.removingCredentials(headers))
         }
         let remoteURL = try DefaultUpstreamAddressValidator.validateUrlSyntax(uri)
         return try fetchRemoteManifest(url: remoteURL, headers: headers, cancelToken: cancelToken)
@@ -1000,7 +1005,7 @@ public final class AnimeOfflineManager: @unchecked Sendable {
         url: URL,
         headers: [String: String],
         cancelToken: HttpCancelToken
-    ) throws -> (String, URL) {
+    ) throws -> (String, URL, [String: String]) {
         let resp = try httpClient.execute(method: "GET", url: url, headers: headers, cancelToken: cancelToken)
         defer { resp.bodyReader.close() }
         if resp.statusCode == 403 || resp.statusCode == 410 {
@@ -1013,7 +1018,7 @@ public final class AnimeOfflineManager: @unchecked Sendable {
         guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
             throw AnimeOfflineError.invalidManifest("远端清单编码异常")
         }
-        return (text, resp.finalURL)
+        return (text, resp.finalURL, resp.requestHeaders)
     }
 
     private func downloadSingleAssetAtomically(
@@ -1118,12 +1123,7 @@ public final class AnimeOfflineManager: @unchecked Sendable {
     }
 
     private static func scopedHeaders(_ originHeaders: [String: String], origin: URL, target: URL) -> [String: String] {
-        guard origin.scheme?.lowercased().hasPrefix("http") == true else { return originHeaders }
-        if PinnedIpHttpClient.isSameOrigin(origin, target) { return originHeaders }
-        return originHeaders.filter { k, _ in
-            let lk = k.lowercased()
-            return lk != "cookie" && lk != "authorization" && lk != "proxy-authorization"
-        }
+        PinnedIpHttpClient.isSameOrigin(origin, target) ? originHeaders : PinnedIpHttpClient.removingCredentials(originHeaders)
     }
 
     private static func hasSeparateAudioRendition(_ manifest: String) -> Bool {

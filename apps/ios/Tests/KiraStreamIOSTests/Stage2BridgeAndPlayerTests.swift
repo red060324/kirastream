@@ -3,7 +3,7 @@ import AVKit
 import CoreMedia
 import Darwin
 import Foundation
-import KiraIOSCore
+@testable import KiraIOSCore
 import KiraStreamKit
 import MediaPlayer
 import UIKit
@@ -19,11 +19,12 @@ private final class SimLoopbackValidator: UpstreamAddressValidating, @unchecked 
 }
 
 /// Minimal POSIX HTTP/1.1 mock server for deterministic iOS Simulator XCTest verification.
-private final class SimMockHttpServer: @unchecked Sendable {
+final class SimMockHttpServer: @unchecked Sendable {
     struct Request {
         let method: String
         let path: String
         let headers: [String: String]
+        let body: Data
     }
 
     struct Response {
@@ -53,6 +54,11 @@ private final class SimMockHttpServer: @unchecked Sendable {
     private var listenFD: Int32 = -1
     private var stopped = false
     private var _requests: [Request] = []
+    private var offline = false
+
+    func setOffline(_ value: Bool) {
+        lock.withLock { offline = value }
+    }
     public private(set) var port: UInt16 = 0
 
     init(handler: @escaping @Sendable (Request) -> Response) throws {
@@ -151,9 +157,19 @@ private final class SimMockHttpServer: @unchecked Sendable {
                             String(l[l.index(after: c)...]).trimmingCharacters(in: .whitespaces)
                     }
                 }
-                let req = Request(method: String(parts[0]), path: String(parts[1]), headers: hdrs)
+                // A form body can arrive separately from its headers. Read it before
+                // replying so closing the fixture socket does not reset a POST.
+                guard let length = Int(hdrs["content-length"] ?? "0"), (0...16_384).contains(length) else { return }
+                let end = r.upperBound + length
+                while acc.count < end {
+                    let n = Darwin.recv(cfd, &buf, min(buf.count, end - acc.count), 0)
+                    guard n > 0 else { return }
+                    acc.append(buf, count: n)
+                }
+                let req = Request(method: String(parts[0]), path: String(parts[1]), headers: hdrs,
+                                  body: acc.subdata(in: r.upperBound..<end))
                 lock.withLock { _requests.append(req) }
-                let resp = handler(req)
+                let resp = lock.withLock({ offline }) ? Response(status: 503, reason: "Offline") : handler(req)
                 writeResponse(cfd: cfd, method: req.method, resp: resp)
                 return
             }
@@ -195,8 +211,8 @@ private final class SimMockHttpServer: @unchecked Sendable {
     }
 }
 
-/// Generates a real Apple-decodable fast-start 5.0-second AAC MP4 fixture via `AVAssetWriter` for Simulator `AVPlayer` tests.
-private func makeDecodableMp4Fixture(in dir: URL, filename: String = "fixture_5s.mp4") async throws -> Data {
+/// Generates a real Apple-decodable fast-start AAC MP4 fixture via `AVAssetWriter` for Simulator `AVPlayer` tests.
+private func makeDecodableMp4Fixture(in dir: URL, filename: String = "fixture.mp4", seconds: Int = 5) async throws -> Data {
     let url = dir.appendingPathComponent(filename)
     try? FileManager.default.removeItem(at: url)
 
@@ -242,7 +258,7 @@ private func makeDecodableMp4Fixture(in dir: URL, filename: String = "fixture_5s
         throw NSError(domain: "Fixture", code: 2)
     }
 
-    let totalFrames: Int64 = 44_100 * 5 // 5.0 seconds (exceeds 3s minResumePositionMs)
+    let totalFrames = Int64(44_100 * seconds)
     let chunkFrames = 4_096
     var writtenFrames: Int64 = 0
     while writtenFrames < totalFrames {
@@ -301,8 +317,8 @@ private func makeSilentMp3Fixture(frames: Int = 40) -> Data {
 }
 
 @MainActor
-final class Stage2BridgeAndPlayerTests: XCTestCase {
-    private var tempRoot: URL!
+class Stage2TestCase: XCTestCase {
+    var tempRoot: URL!
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -319,7 +335,7 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         try super.tearDownWithError()
     }
 
-    private func makeContainer() -> KiraIOSContainer {
+    func makeContainer() -> KiraIOSContainer {
         KiraIOSContainer(
             appSupportRoot: tempRoot.appendingPathComponent("Support", isDirectory: true),
             cachesRoot: tempRoot.appendingPathComponent("Caches", isDirectory: true),
@@ -329,7 +345,7 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         )
     }
 
-    private func waitUntil(timeout: TimeInterval = 5.0, _ predicate: @escaping @MainActor () -> Bool) async -> Bool {
+    func waitUntil(timeout: TimeInterval = 5.0, _ predicate: @escaping @MainActor () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if predicate() { return true }
@@ -338,11 +354,30 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         return predicate()
     }
 
+}
+
+@MainActor
+final class Stage2BridgeAndPlayerTests: Stage2TestCase {
+    private func startLocalMusic(_ container: KiraIOSContainer, bytes: Data, cover: String = "") async throws {
+        let media = tempRoot.appendingPathComponent("background.m4a")
+        try bytes.write(to: media)
+        let track = AudioTrack(
+            key: AudioTrackKey(providerId: "lx_script", sourceCode: "wy", trackId: "background"),
+            title: "Background", artist: "Artist", album: "Album", coverUrl: cover, durationMs: 30_000, extra: [:]
+        )
+        container.audioBackend.playMedia(track: track, uri: media.path, headers: [:], customCacheKey: nil,
+                                         isOfflineLocalFile: true, startPositionMs: 0)
+        let started = await waitUntil(timeout: 10) {
+            container.audioBackend.isBackendPlaying && container.playbackState.isPlaying
+        }
+        XCTAssertTrue(started, "The focus test requires playing music before the handoff")
+    }
+
     // MARK: - V-1.a: Anime playback, player/ route hidden MiniPlayer, 5 speeds while paused, 420s history guard & switch road/ep
 
     func testV1_AnimePlayback_MiniPlayerRoute_PausedSpeeds_HistoryGuard_AndRoadSwitch() async throws {
         let container = makeContainer()
-        let mp4Bytes = try await makeDecodableMp4Fixture(in: tempRoot)
+        let mp4Bytes = try await makeDecodableMp4Fixture(in: tempRoot, seconds: 30)
         let server = try SimMockHttpServer { req in
             switch req.path {
             case "/ep3_road1.mp4", "/ep4_road2.mp4":
@@ -408,6 +443,9 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
             directStreamUrl: "http://127.0.0.1:\(server.port)/broken500.mp4"
         )
         container.presentAnimePlayer(failPayload)
+        container.animePlayerController.dismissFullScreenView()
+        XCTAssertEqual(container.facade.libraryStore.getRecordForAnime(bgmId: 1001)?.positionMs, 420_000)
+        container.presentAnimePlayer(failPayload)
         let failedReached = await waitUntil(timeout: 4.0) {
             if case .failed = container.animePlayerController.phase { return true }
             return false
@@ -449,7 +487,12 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
             directStreamUrl: "http://127.0.0.1:\(server.port)/ep3_road1.mp4",
             roads: [road1, road2]
         )
+        try await startLocalMusic(container, bytes: mp4Bytes)
         container.presentAnimePlayer(ep3Payload)
+        let pausedMusic = await waitUntil {
+            !container.audioBackend.isBackendPlaying && !container.playbackState.isPlaying
+        }
+        XCTAssertTrue(pausedMusic)
         let ready = await waitUntil(timeout: 5.0) {
             container.animePlayerController.player.currentItem?.status == .readyToPlay &&
                 container.animePlayerController.phase == .playing
@@ -470,21 +513,26 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         XCTAssertTrue(container.animePlayerController.isPlaying)
         XCTAssertEqual(container.animePlayerController.player.defaultRate, 2.0, accuracy: 0.001)
 
-        // 4b. Seek Ep 3 to 3_500ms, dismiss -> persists 3_500ms; re-enter Ep 3 -> resumes cleanly!
-        container.animePlayerController.seek(toMs: 3_500)
-        try await Task.sleep(for: .milliseconds(150))
-        container.animePlayerController.dismissFullScreenView()
-        let ep3Saved = container.facade.libraryStore.getRecordForAnime(bgmId: 1001)
-        XCTAssertEqual(ep3Saved?.episodeIndex, 3)
-        XCTAssertGreaterThanOrEqual(ep3Saved?.positionMs ?? 0, 3_000)
+        // A 20s seek in a 30s file is outside the completion tail. Starting from zero
+        // cannot reach 20s within the 7s assertion window, even at the maximum 2x rate.
+        let controller = container.animePlayerController
+        controller.pause()
+        controller.seek(toMs: 20_000)
+        let positioned = await waitUntil { abs(CMTimeGetSeconds(controller.player.currentTime()) - 20) < 0.5 }
+        XCTAssertTrue(positioned)
+        controller.dismissFullScreenView()
+        let ep3Saved = try XCTUnwrap(container.facade.libraryStore.getRecordForAnime(bgmId: 1001))
+        XCTAssertEqual(ep3Saved.episodeIndex, 3)
+        XCTAssertEqual(ep3Saved.episodeTitle, "第 3 话")
+        XCTAssertEqual(Double(ep3Saved.positionMs), 20_000, accuracy: 500)
 
         container.presentAnimePlayer(ep3Payload)
-        let ep3Resumed = await waitUntil(timeout: 5.0) {
-            container.animePlayerController.player.currentItem?.status == .readyToPlay &&
-                container.animePlayerController.phase == .playing &&
-                container.animePlayerController.positionMs >= 3_000
+        let ep3Resumed = await waitUntil(timeout: 7) {
+            controller.player.currentItem?.status == .readyToPlay &&
+                controller.phase == .playing && CMTimeGetSeconds(controller.player.currentTime()) >= 19.5
         }
-        XCTAssertTrue(ep3Resumed, "Re-entering Episode 3 must resume near saved 3_500 ms position")
+        XCTAssertTrue(ep3Resumed, "Re-entering Episode 3 must seek to saved progress before playback")
+        XCTAssertFalse(container.audioBackend.isBackendPlaying)
 
         // 5. Switch to Episode 4 on Road 2 -> fetches /ep4_road2.mp4 & updates single-anime latest record to Ep 4!
         container.animePlayerController.switchEpisode(road2.episodes[1], roadIndex: 1)
@@ -522,9 +570,10 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
             directStreamUrl: "http://127.0.0.1:\(server.port)/a.mp4"
         )
         container.presentAnimePlayer(payloadA)
-        _ = await waitUntil(timeout: 4.0) {
+        let pipReady = await waitUntil(timeout: 8) {
             container.animePlayerController.player.currentItem?.status == .readyToPlay
         }
+        XCTAssertTrue(pipReady)
 
         // 1. Start PiP -> dismisses full-screen UI, strongly retains AVPlayerLayer & exclusive focus!
         if let pip = container.animePlayerController.pipController {
@@ -648,7 +697,7 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
 
         let oldPort = container.proxyServer.port
         let tokenBefore = container.proxyServer.sessionToken
-        container.proxyServer.simulateInvalidateListeningSocketForTesting()
+        container.proxyServer.listener.close()
         container.handleAppDidBecomeActive()
         let reboundReceived = await waitUntil(timeout: 2.0) {
             container.animePlayerController.lastRebuiltProxyURL != nil
@@ -685,324 +734,6 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         let cleared = try XCTUnwrap(secondClear as? ClearCacheResultCleared)
         XCTAssertGreaterThan(cleared.freedBytes, 0)
         XCTAssertNil(cache.openReader(key: "pinned_a"))
-    }
-
-    // MARK: - V-7.a, V-8.a, V-8.b, V-9.a: WKWebView Sniffer, CookieMirror, VerificationSheet & Dealloc
-
-    func testV7_V8_V9_WKWebViewSniffer_CookieMirror_VerificationSheet_AndTeardown() async throws {
-        let container = makeContainer()
-
-        // 1. V-8.b: WebKitCookieMirror hostOnly / Secure / HttpOnly round-trip + 16 concurrent background reads!
-        await container.cookieMirror.clearWebKitCookies()
-        container.cookieJar.clearAll()
-        container.cookieJar.saveSetCookies(
-            [
-                "cf_host=H99; Path=/; Secure; HttpOnly",
-                "shared_dom=D77; Domain=example.com; Path=/",
-            ],
-            for: "https://a.example.com/search"
-        )
-        await container.cookieMirror.syncToWebKit()
-        container.cookieJar.clearAll()
-        await container.cookieMirror.syncFromWebKit()
-
-        XCTAssertTrue(container.cookieJar.loadCookieHeader(for: "https://a.example.com/q").contains("cf_host=H99"))
-        XCTAssertFalse(container.cookieJar.loadCookieHeader(for: "https://sub.a.example.com/q").contains("cf_host=H99"))
-        XCTAssertFalse(container.cookieJar.loadCookieHeader(for: "http://a.example.com/q").contains("cf_host=H99"))
-        XCTAssertTrue(container.cookieJar.loadCookieHeader(for: "https://sub.a.example.com/q").contains("shared_dom=D77"))
-        let restoredHost = try XCTUnwrap(container.cookieJar.allStructuredCookies().first { $0.name == "cf_host" })
-        XCTAssertTrue(restoredHost.hostOnly && restoredHost.secure && restoredHost.httpOnly)
-
-        // 16 concurrent background threads reading cookieStore MUST NOT deadlock main thread!
-        let cookieStore = container.facade.cookieStore
-        await withTaskGroup(of: Bool.self) { group in
-            for _ in 0..<16 {
-                group.addTask {
-                    for _ in 0..<25 {
-                        let hdr = cookieStore.loadCookieHeader(url: "https://a.example.com/q") ?? ""
-                        if !hdr.contains("cf_host=H99") { return false }
-                    }
-                    return true
-                }
-            }
-            for await ok in group {
-                XCTAssertTrue(ok)
-            }
-        }
-
-        // 2. V-7.a & V-8.a & V-9.a: Hidden WKWebViewStreamSniffer config, mounting, iframe/video/POST-m3u8 & nonce isolation
-        let mockServer = try SimMockHttpServer { req in
-            switch req.path {
-            case "/watch_iframe":
-                let html = """
-                <html><body>
-                <iframe src="https://embed.example.com/p?url=https%3A%2F%2Fcdn.example.com%2Fep1%2Findex.m3u8"></iframe>
-                </body></html>
-                """
-                return .init(status: 200, headers: ["Content-Type": "text/html; charset=utf-8"], body: Data(html.utf8))
-            case "/watch_video":
-                let html = """
-                <html><body><video src="https://cdn.example.com/direct_ep2.mp4"></video></body></html>
-                """
-                return .init(status: 200, headers: ["Content-Type": "text/html; charset=utf-8"], body: Data(html.utf8))
-            case "/watch_post_m3u8":
-                let html = """
-                <html><body><script>
-                fetch('/api/playlist', { method: 'POST' });
-                </script></body></html>
-                """
-                return .init(status: 200, headers: ["Content-Type": "text/html; charset=utf-8"], body: Data(html.utf8))
-            case "/api/playlist":
-                let m3u8 = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
-                return .init(status: 200, headers: ["Content-Type": "application/vnd.apple.mpegurl"], body: Data(m3u8.utf8))
-            case "/challenge?wd=Frieren":
-                let html = "<html><head><title>Just a moment...</title></head><body><button id=\"captcha\">Verify you are human</button></body></html>"
-                return .init(status: 403, headers: ["Content-Type": "text/html; charset=utf-8"], body: Data(html.utf8))
-            case "/search?wd=Frieren":
-                let html = """
-                <html><body>
-                <div class="card"><a class="title" href="/detail/frieren">葬送的芙莉莲</a></div>
-                </body></html>
-                """
-                return .init(status: 200, headers: ["Content-Type": "text/html; charset=utf-8"], body: Data(html.utf8))
-            default:
-                return .init(status: 200, headers: ["Content-Type": "text/html"], body: Data("<html><body>blank</body></html>".utf8))
-            }
-        }
-        defer { mockServer.stop() }
-
-        // Mount hostView into active UIWindow so WebKit executes JS without detached-view throttling!
-        let activeWindow = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
-            .first
-        let hostView = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
-        activeWindow?.addSubview(hostView)
-        defer { hostView.removeFromSuperview() }
-        container.streamSniffer.setHostContainerView(hostView)
-
-        let iframeStream = try await container.streamSniffer.sniff(
-            episodePageUrl: "http://127.0.0.1:\(mockServer.port)/watch_iframe",
-            timeoutSeconds: 15.0
-        )
-        XCTAssertEqual(iframeStream.streamUrl, "https://cdn.example.com/ep1/index.m3u8")
-        XCTAssertTrue(iframeStream.isHls)
-        let cfg = try XCTUnwrap(container.streamSniffer.lastConfigSnapshot)
-        XCTAssertEqual(cfg.mediaTypesRequiringUserActionForPlayback, .all)
-        XCTAssertFalse(cfg.allowsInlineMediaPlayback)
-        XCTAssertTrue(cfg.hadSuperviewDuringSniff)
-        XCTAssertEqual(cfg.frameDuringSniff, CGRect(x: 0, y: 0, width: 1, height: 1))
-        XCTAssertFalse(cfg.userInteractionEnabledDuringSniff)
-        XCTAssertTrue(hostView.subviews.isEmpty, "Sniffer WebView must be removed from superview after hit")
-
-        let videoStream = try await container.streamSniffer.sniff(
-            episodePageUrl: "http://127.0.0.1:\(mockServer.port)/watch_video",
-            timeoutSeconds: 10.0
-        )
-        XCTAssertEqual(videoStream.streamUrl, "https://cdn.example.com/direct_ep2.mp4")
-
-        let postM3u8Stream = try await container.streamSniffer.sniff(
-            episodePageUrl: "http://127.0.0.1:\(mockServer.port)/watch_post_m3u8",
-            timeoutSeconds: 10.0
-        )
-        XCTAssertTrue(postM3u8Stream.isHls)
-        XCTAssertTrue(postM3u8Stream.isLocalManifestFile)
-
-        // Stale-nonce callback dropped cleanly (`V-8.a`)
-        container.streamSniffer.handleScriptMessageBody([
-            "nonce": "stale_old_session_nonce",
-            "kind": "url",
-            "url": "https://stale.example.com/old.m3u8",
-        ])
-
-        // Hidden sniffer short timeout -> StreamSniffError.timeout + zero WebView leak (`V-9.a`)
-        do {
-            _ = try await container.streamSniffer.sniff(
-                episodePageUrl: "http://127.0.0.1:\(mockServer.port)/blank_no_video",
-                timeoutSeconds: 0.4
-            )
-            XCTFail("Expected StreamSniffError.timeout on blank page")
-        } catch let err as StreamSniffError {
-            XCTAssertEqual(err, .timeout)
-        }
-
-        // Verify strict OS TLS validation: sniffer navigationDelegate MUST return .performDefaultHandling, NEVER .useCredential (`V-9.a`)
-        let fakeChallenge = URLAuthenticationChallenge()
-        var snifferDisposition: URLSession.AuthChallengeDisposition?
-        var snifferCred: URLCredential?
-        let dummyWV = WKWebView(frame: .zero)
-        container.streamSniffer.webView(dummyWV, didReceive: fakeChallenge) { disp, cred in
-            snifferDisposition = disp
-            snifferCred = cred
-        }
-        XCTAssertEqual(snifferDisposition, .performDefaultHandling)
-        XCTAssertNil(snifferCred)
-
-        // Drain RunLoop & verify hidden sniffer WKWebView deallocated (`V-9.a`)
-        for _ in 0..<5 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        }
-        XCTAssertNil(container.streamSniffer.lastCreatedWebView, "Hidden sniffer WKWebView must deallocate cleanly")
-
-        // 3. V-7.a: Typed VerificationRequired detection via IosAppFacade.searchRuleCandidatesResult
-        let challengeRuleJson = """
-        {
-          "name": "ChallengeSite",
-          "version": "1.0",
-          "useWebview": true,
-          "usePost": false,
-          "userAgent": "KiraTestUA/1.0",
-          "baseURL": "http://127.0.0.1:\(mockServer.port)",
-          "searchURL": "http://127.0.0.1:\(mockServer.port)/challenge?wd=@keyword",
-          "searchList": "//div[@class='card']",
-          "searchName": ".//a[@class='title']",
-          "searchResult": ".//a[@class='title']/@href",
-          "chapterResult": "//a",
-          "antiCrawlerConfig": {
-            "enabled": true,
-            "captchaDetectType": "2",
-            "captchaDetectValue": "Verify you are human"
-          }
-        }
-        """
-        let challengeRule = try XCTUnwrap(KazumiRuleParser.shared.parseMany(rawInput: challengeRuleJson).first)
-        let challengeOutcome = try await container.facade.searchRuleCandidatesResult(rule: challengeRule, keyword: "Frieren")
-        XCTAssertEqual(challengeOutcome.status, .verificationRequired)
-
-        // 3b. Challenge page MUST produce 0 auto-harvest commits (`V-7.a`)
-        var challengeOutcomeCount = 0
-        let challengeSession = SiteVerificationSessionController(
-            facade: container.facade,
-            cookieMirror: container.cookieMirror,
-            rule: challengeRule,
-            keyword: "Frieren",
-            loadTimeoutSeconds: 3.0
-        ) { _ in challengeOutcomeCount += 1 }
-        challengeSession.start()
-        try await Task.sleep(for: .milliseconds(350))
-        await challengeSession.attemptHarvestOnce()
-        XCTAssertEqual(challengeSession.harvestCommitCount, 0, "Challenge page must produce 0 auto-harvest commits")
-        XCTAssertEqual(challengeOutcomeCount, 0)
-        // Strict OS TLS validation on SiteVerificationSheet navigationDelegate (`V-9.a`)
-        var verifyDisposition: URLSession.AuthChallengeDisposition?
-        var verifyCred: URLCredential?
-        if let navDel = challengeSession.webView?.navigationDelegate, let wv = challengeSession.webView {
-            navDel.webView?(wv, didReceive: fakeChallenge) { disp, cred in
-                verifyDisposition = disp
-                verifyCred = cred
-            }
-        }
-        XCTAssertEqual(verifyDisposition, .performDefaultHandling)
-        XCTAssertNil(verifyCred)
-        challengeSession.cancelAndTeardown()
-
-        // 4. V-7.a & V-9.a: SiteVerificationSessionController ZERO injected scripts, single-commit GET harvest, dual UA write & teardown!
-        let verifyRule = KazumiRule(
-            api: "1",
-            type: "anime",
-            name: "VerifySite",
-            version: "1.0",
-            useWebview: true,
-            usePost: false,
-            useLegacyParser: false,
-            userAgent: "KiraVerifyUA/2.0",
-            referer: "",
-            baseURL: "http://127.0.0.1:\(mockServer.port)",
-            searchURL: "http://127.0.0.1:\(mockServer.port)/search?wd=@keyword",
-            searchList: "//div[@class='card']",
-            searchName: ".//a[@class='title']",
-            searchResult: ".//a[@class='title']/@href",
-            chapterRoads: "",
-            chapterResult: "//a",
-            searchMode: "xpath",
-            chapterMode: "xpath",
-            searchApiConfig: nil,
-            chapterApiConfig: nil,
-            antiCrawlerConfig: nil
-        )
-        var harvestedHits: [RuleSearchHit] = []
-        var outcomeCallbacks = 0
-        var sessionController: SiteVerificationSessionController? = SiteVerificationSessionController(
-            facade: container.facade,
-            cookieMirror: container.cookieMirror,
-            rule: verifyRule,
-            keyword: "Frieren",
-            loadTimeoutSeconds: 5.0
-        ) { outcome in
-            outcomeCallbacks += 1
-            if case .harvested(let hits) = outcome {
-                harvestedHits = hits
-            }
-        }
-        sessionController?.start()
-        if let wv = sessionController?.webView {
-            wv.frame = hostView.bounds
-            hostView.addSubview(wv)
-        }
-        XCTAssertEqual(
-            sessionController?.webView?.configuration.userContentController.userScripts.count,
-            0,
-            "Visible SiteVerificationSheet MUST inject ZERO WKUserScripts"
-        )
-        let gotHarvest = await waitUntil(timeout: 6.0) { outcomeCallbacks > 0 }
-        XCTAssertTrue(gotHarvest)
-        XCTAssertEqual(outcomeCallbacks, 1, "Auto-harvest must commit strictly ONCE")
-        XCTAssertEqual(sessionController?.harvestCommitCount, 1)
-        XCTAssertEqual(harvestedHits.count, 1)
-        XCTAssertEqual(harvestedHits.first?.title, "葬送的芙莉莲")
-        // Verify dual recordVerifiedUserAgent on BOTH targetUrl and rule.baseURL
-        let targetUrl = container.facade.buildVerificationTargetUrl(rule: verifyRule, keyword: "Frieren")
-        XCTAssertNotNil(container.cookieJar.getVerifiedUserAgent(for: targetUrl))
-        XCTAssertNotNil(container.cookieJar.getVerifiedUserAgent(for: verifyRule.baseURL))
-
-        // 4b. POST rule manual completion triggers strict Cookie + dual UA barrier (`V-7.a`)
-        let postRule = KazumiRule(
-            api: "1",
-            type: "anime",
-            name: "PostVerifySite",
-            version: "1.0",
-            useWebview: true,
-            usePost: true,
-            useLegacyParser: false,
-            userAgent: "KiraPostUA/3.0",
-            referer: "",
-            baseURL: "http://127.0.0.1:\(mockServer.port)",
-            searchURL: "http://127.0.0.1:\(mockServer.port)/search?wd=@keyword",
-            searchList: "//div[@class='card']",
-            searchName: ".//a[@class='title']",
-            searchResult: ".//a[@class='title']/@href",
-            chapterRoads: "",
-            chapterResult: "//a",
-            searchMode: "xpath",
-            chapterMode: "xpath",
-            searchApiConfig: nil,
-            chapterApiConfig: nil,
-            antiCrawlerConfig: nil
-        )
-        var manualCompleted = false
-        let postSession = SiteVerificationSessionController(
-            facade: container.facade,
-            cookieMirror: container.cookieMirror,
-            rule: postRule,
-            keyword: "Frieren",
-            loadTimeoutSeconds: 3.0
-        ) { outcome in
-            if case .manualReSearch = outcome { manualCompleted = true }
-        }
-        XCTAssertFalse(postSession.canAutoHarvest, "POST rule must disable GET auto-harvest")
-        postSession.start()
-        postSession.submitManualCompletion()
-        let manualDone = await waitUntil(timeout: 3.0) { manualCompleted }
-        XCTAssertTrue(manualDone)
-        XCTAssertNotNil(container.cookieJar.getVerifiedUserAgent(for: postRule.baseURL))
-
-        weak var weakVerifyWV = sessionController?.lastCreatedWebView
-        sessionController?.cancelAndTeardown()
-        sessionController = nil
-        for _ in 0..<5 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        }
-        XCTAssertNil(weakVerifyWV, "SiteVerificationSheet WKWebView must deallocate after teardown")
     }
 
     // MARK: - V-10.a & V-12.a: watchAnimeOfflineDownloads isolation, rules=[] merge, pure offline play & corruption dialog
@@ -1059,43 +790,44 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         XCTAssertEqual(merged.count, 1)
         XCTAssertEqual(merged.first?.episodeIndex, 1)
 
-        // Stop mock server to prove hard offline playback with ZERO internet!
-        server.stop()
+        // The origin rejects requests while offline and records any accidental fallback.
+        server.setOffline(true)
+        let downloadRequests = server.requests.count
         let item = try XCTUnwrap(container.animeOfflineDownloads.first)
         let sniffBefore = container.animePlayerController.sniffCallCount
         let onlineBefore = container.animePlayerController.onlineStreamRequestCount
 
-        container.presentAnimePlayer(AnimePlaybackLaunchPayload(
-            bgmId: 10010,
-            animeTitle: "OfflineAnime",
-            episodeId: "ep_1",
-            episodeIndex: 1,
-            episodeTitle: "第 1 话",
-            offlineItemId: item.id
-        ))
-        let offlineReady = await waitUntil(timeout: 4.0) {
-            container.animePlayerController.player.currentItem?.status == .readyToPlay &&
-                container.animePlayerController.isPlayingOffline
+        let selected = try XCTUnwrap(merged.first)
+        let detail = selected.launchFromDetail(bgmId: 10010, title: "OfflineAnime", coverUrl: "", episodes: merged)
+        let library = MergedOfflineAnimeEpisode.launchFromLibrary(item)
+        XCTAssertEqual(detail.roads.first?.episodes.first?.offlineItemId, item.id)
+        for launch in [detail, library] {
+            XCTAssertEqual(launch.offlineItemId, item.id)
+            container.presentAnimePlayer(launch)
+            let controller = container.animePlayerController
+            let offlineReady = await waitUntil(timeout: 8) {
+                controller.player.currentItem?.status == .readyToPlay && controller.isPlayingOffline && controller.phase == .playing
+            }
+            XCTAssertTrue(offlineReady)
+            controller.pause()
+            controller.seek(toMs: 1_500)
+            let positioned = await waitUntil { abs(CMTimeGetSeconds(controller.player.currentTime()) - 1.5) < 0.4 }
+            XCTAssertTrue(positioned)
+            controller.dismissFullScreenView()
+            let saved = try XCTUnwrap(container.facade.libraryStore.getRecordForAnime(bgmId: 10010))
+            XCTAssertEqual(saved.episodeIndex, 1)
+            XCTAssertEqual(Double(saved.positionMs), 1_500, accuracy: 400)
+            XCTAssertEqual(controller.sniffCallCount, sniffBefore)
+            XCTAssertEqual(controller.onlineStreamRequestCount, onlineBefore)
+            XCTAssertEqual(container.storageLayout.streamingStreamCache(domainId: "anime").totalSizeBytes(), 0)
         }
-        XCTAssertTrue(offlineReady)
-        XCTAssertEqual(container.animePlayerController.sniffCallCount, sniffBefore)
-        XCTAssertEqual(container.animePlayerController.onlineStreamRequestCount, onlineBefore)
-        XCTAssertEqual(container.storageLayout.streamingStreamCache(domainId: "anime").totalSizeBytes(), 0)
-        container.animePlayerController.dismissFullScreenView()
 
         // Corrupt offline file -> triggers .offlineCorrupted with ZERO sniffing / ZERO online fallback!
         let payload = try XCTUnwrap(AnimeOfflinePayloadModel.fromJsonString(item.localRef))
         let fileURL = container.storageLayout.offlineDir(domainId: "anime").appendingPathComponent(payload.manifestPath)
         try FileManager.default.removeItem(at: fileURL)
 
-        container.presentAnimePlayer(AnimePlaybackLaunchPayload(
-            bgmId: 10010,
-            animeTitle: "OfflineAnime",
-            episodeId: "ep_1",
-            episodeIndex: 1,
-            episodeTitle: "第 1 话",
-            offlineItemId: item.id
-        ))
+        container.presentAnimePlayer(library)
         let corruptedReached = await waitUntil(timeout: 3.0) {
             if case .offlineCorrupted = container.animePlayerController.phase { return true }
             return false
@@ -1104,6 +836,15 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         XCTAssertEqual(container.animePlayerController.sniffCallCount, sniffBefore)
         XCTAssertEqual(container.animePlayerController.onlineStreamRequestCount, onlineBefore)
         container.animePlayerController.dismissFullScreenView()
+        XCTAssertEqual(server.requests.count, downloadRequests)
+        server.setOffline(false)
+        let retried = await container.animeOfflineManager.redownload(id: item.id)
+        XCTAssertTrue(retried)
+        await container.animeOfflineManager.waitUntilIdle()
+        XCTAssertGreaterThan(server.requests.count, downloadRequests)
+        XCTAssertEqual(try Data(contentsOf: fileURL), mp4Bytes)
+        await container.animeOfflineManager.remove(id: item.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
     }
 
     // MARK: - V-13.a, V-14.a, V-15.a: Music Remote Command Router, Async Artwork Guard, Interruption Matrix & Loader 403/Cancel
@@ -1112,8 +853,17 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         let container = makeContainer()
 
         // 1. V-14.a: Exclusive foreground active -> all 6 remote commands + async artwork + delayed pause MUST NOT touch music or anime lock screen!
+        let cover = tempRoot.appendingPathComponent("album-cover.png").absoluteString
+        let audio = try await makeDecodableMp4Fixture(in: tempRoot, seconds: 30)
+        try await startLocalMusic(container, bytes: audio, cover: cover)
         container.facade.requestExclusiveForeground(ownerId: "video_lock_test")
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [MPMediaItemPropertyTitle: "Anime Episode 1"]
+        let paused = await waitUntil { !container.audioBackend.isBackendPlaying && !container.playbackState.isPlaying }
+        XCTAssertTrue(paused)
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+            MPMediaItemPropertyTitle: "Anime Episode 1",
+            MPNowPlayingInfoPropertyPlaybackRate: 1.25,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: 37.5,
+        ]
 
         let countBefore = container.audioBackend.remoteCommandInvocationCount
         _ = container.remoteCommandRouter.dispatchPlay()
@@ -1129,7 +879,7 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
             UIColor.red.setFill()
             ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
         }
-        container.audioBackend.applyFetchedArtworkToNowPlaying(dummyImg, expectedCoverUrl: "https://music.example/c.png")
+        container.audioBackend.applyFetchedArtworkToNowPlaying(dummyImg, expectedCoverUrl: cover)
         container.audioBackend.setPlayWhenReady(play: false)
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(
@@ -1137,7 +887,14 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
             "Anime Episode 1",
             "Music artworkTask / delayed pause must NEVER overwrite anime NowPlayingInfo"
         )
+        let animeInfo = try XCTUnwrap(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        XCTAssertNil(animeInfo[MPMediaItemPropertyArtwork])
+        XCTAssertEqual(animeInfo[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1.25)
+        XCTAssertEqual(animeInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double, 37.5)
         _ = container.facade.releaseExclusiveForeground(ownerId: "video_lock_test")
+        XCTAssertFalse(container.audioBackend.isBackendPlaying)
+        container.audioBackend.applyFetchedArtworkToNowPlaying(dummyImg, expectedCoverUrl: cover)
+        XCTAssertNotNil(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork])
 
         // 2. V-14.a: Non-exclusive 3-state interruption matrix + headphone disconnect
         container.audioBackend.setPlayWhenReady(play: true)

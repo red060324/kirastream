@@ -161,7 +161,6 @@ struct LibraryHubView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(container.animeOfflineDownloads, id: \.id) { item in
-                        let payload = AnimeOfflinePayloadModel.fromJsonString(item.localRef)
                         HStack(spacing: 12) {
                             DomainCachedImage(urlString: item.coverUrl, domainId: "anime", cache: container.imageCache, cornerRadius: 8)
                                 .frame(width: 44, height: 60)
@@ -182,21 +181,7 @@ struct LibraryHubView: View {
 
                             if item.state == .completed {
                                 Button("播放") {
-                                    let bgmId = payload?.bgmId ?? Int64(item.groupId) ?? 0
-                                    let launch = AnimePlaybackLaunchPayload(
-                                        bgmId: bgmId,
-                                        animeTitle: item.groupTitle.isEmpty ? item.title : item.groupTitle,
-                                        coverUrl: item.coverUrl,
-                                        episodeId: payload?.episodeId ?? item.itemKey,
-                                        episodeIndex: payload?.episodeIndex ?? 0,
-                                        episodeTitle: payload?.episodeTitle ?? item.title,
-                                        ruleName: payload?.ruleName ?? "",
-                                        detailUrl: payload?.detailUrl ?? "",
-                                        roadIndex: 0,
-                                        episodePageUrl: payload?.episodePageUrl ?? "",
-                                        offlineItemId: item.id,
-                                        roads: []
-                                    )
+                                    let launch = MergedOfflineAnimeEpisode.launchFromLibrary(item)
                                     container.presentAnimePlayer(launch)
                                 }
                                 .buttonStyle(.borderedProminent)
