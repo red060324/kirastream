@@ -590,7 +590,8 @@ private:
 
 class EnvironmentOptionsImpl final : public ICoreWebView2EnvironmentOptions {
 public:
-    explicit EnvironmentOptionsImpl(std::wstring browserArgs) : browserArgs_(std::move(browserArgs)) {}
+    EnvironmentOptionsImpl(std::wstring browserArgs, std::wstring targetVersion)
+        : browserArgs_(std::move(browserArgs)), targetVersion_(std::move(targetVersion)) {}
 
     ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++ref_); }
     ULONG STDMETHODCALLTYPE Release() override {
@@ -609,30 +610,36 @@ public:
         return E_NOINTERFACE;
     }
 
-    HRESULT STDMETHODCALLTYPE get_AdditionalBrowserArguments(LPWSTR* value) override {
+    static HRESULT copyWideString(const std::wstring& src, LPWSTR* value) {
         if (!value) return E_POINTER;
-        size_t bytes = (browserArgs_.size() + 1) * sizeof(wchar_t);
+        size_t bytes = (src.size() + 1) * sizeof(wchar_t);
         *value = static_cast<LPWSTR>(CoTaskMemAlloc(bytes));
         if (!*value) return E_OUTOFMEMORY;
-        std::memcpy(*value, browserArgs_.c_str(), bytes);
+        std::memcpy(*value, src.c_str(), bytes);
         return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE get_AdditionalBrowserArguments(LPWSTR* value) override {
+        return copyWideString(browserArgs_, value);
     }
     HRESULT STDMETHODCALLTYPE put_AdditionalBrowserArguments(LPCWSTR value) override {
         browserArgs_ = value ? value : L"";
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE get_Language(LPWSTR* value) override {
-        if (!value) return E_POINTER;
-        *value = nullptr;
+        return copyWideString(language_, value);
+    }
+    HRESULT STDMETHODCALLTYPE put_Language(LPCWSTR value) override {
+        language_ = value ? value : L"";
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE put_Language(LPCWSTR) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE get_TargetCompatibleBrowserVersion(LPWSTR* value) override {
-        if (!value) return E_POINTER;
-        *value = nullptr;
+        return copyWideString(targetVersion_, value);
+    }
+    HRESULT STDMETHODCALLTYPE put_TargetCompatibleBrowserVersion(LPCWSTR value) override {
+        targetVersion_ = value ? value : L"131.0.2903.40";
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE put_TargetCompatibleBrowserVersion(LPCWSTR) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE get_AllowSingleSignOnUsingOSPrimaryAccount(BOOL* allow) override {
         if (!allow) return E_POINTER;
         *allow = FALSE;
@@ -643,6 +650,8 @@ public:
 private:
     std::atomic<long> ref_{1};
     std::wstring browserArgs_;
+    std::wstring language_;
+    std::wstring targetVersion_;
 };
 
 // -----------------------------------------------------------------------------
@@ -1073,9 +1082,12 @@ int runSniffMode() {
     // Check Evergreen WebView2 Runtime availability before COM / window init
     LPWSTR ver = nullptr;
     HRESULT verHr = GetAvailableCoreWebView2BrowserVersionString(nullptr, &ver);
-    bool hasRuntime = SUCCEEDED(verHr) && ver != nullptr && *ver != L'\0';
+    std::wstring installedVerW;
+    if (SUCCEEDED(verHr) && ver != nullptr && *ver != L'\0') {
+        installedVerW = ver;
+    }
     if (ver) CoTaskMemFree(ver);
-    if (!hasRuntime) {
+    if (installedVerW.empty()) {
         emitFinalAndQuit(
             session.get(),
             "runtime_missing",
@@ -1087,6 +1099,14 @@ int runSniffMode() {
             "",
             "Microsoft Edge WebView2 Evergreen Runtime is not installed");
         return 0;
+    }
+    // Strip any trailing channel tag (e.g., " beta") for TargetCompatibleBrowserVersion
+    size_t verSpace = installedVerW.find(L' ');
+    std::wstring targetVersionW = (verSpace == std::wstring::npos)
+        ? installedVerW
+        : installedVerW.substr(0, verSpace);
+    if (targetVersionW.empty()) {
+        targetVersionW = L"131.0.2903.40";
     }
 
     HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -1156,20 +1176,27 @@ int runSniffMode() {
         L"--disable-background-timer-throttling "
         L"--disable-renderer-backgrounding "
         L"--disable-backgrounding-occluded-windows "
-        L"--disable-gpu");
+        L"--disable-gpu",
+        targetVersionW);
+
+    auto formatHr = [](const char* label, HRESULT hr) -> std::string {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "%s (hr=0x%08lx)", label, static_cast<unsigned long>(hr));
+        return std::string(buf);
+    };
 
     SniffSession* rawSession = session.get();
-    auto* envHandler = new EnvCompletedHandler([rawSession](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
+    auto* envHandler = new EnvCompletedHandler([rawSession, formatHr](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
         if (FAILED(hr) || !env) {
-            emitFinalAndQuit(rawSession, "error", "", "GET", "", false, "", "", "CreateCoreWebView2Environment failed");
+            emitFinalAndQuit(rawSession, "error", "", "GET", "", false, "", "", formatHr("CreateCoreWebView2Environment failed", hr));
             return S_OK;
         }
         rawSession->env = env;
         env->AddRef();
 
-        auto* ctrlHandler = new ControllerCompletedHandler([rawSession](HRESULT cHr, ICoreWebView2Controller* controller) -> HRESULT {
+        auto* ctrlHandler = new ControllerCompletedHandler([rawSession, formatHr](HRESULT cHr, ICoreWebView2Controller* controller) -> HRESULT {
             if (FAILED(cHr) || !controller) {
-                emitFinalAndQuit(rawSession, "error", "", "GET", "", false, "", "", "CreateCoreWebView2Controller failed");
+                emitFinalAndQuit(rawSession, "error", "", "GET", "", false, "", "", formatHr("CreateCoreWebView2Controller failed", cHr));
                 return S_OK;
             }
             rawSession->controller = controller;
@@ -1371,7 +1398,7 @@ int runSniffMode() {
     if (FAILED(hrEnv)) {
         DestroyWindow(g_hostHwnd);
         CoUninitialize();
-        emitFinalAndQuit(session.get(), "error", "", "GET", "", false, "", "", "CreateCoreWebView2EnvironmentWithOptions failed");
+        emitFinalAndQuit(session.get(), "error", "", "GET", "", false, "", "", formatHr("CreateCoreWebView2EnvironmentWithOptions failed", hrEnv));
         return 1;
     }
 
