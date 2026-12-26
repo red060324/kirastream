@@ -1,5 +1,8 @@
 package io.github.red060324.kirastream.ui.detail
 
+import io.github.red060324.kirastream.core.metrics.OperationResult
+import io.github.red060324.kirastream.diagnostics.Measurement
+import io.github.red060324.kirastream.diagnostics.afterContentDraw
 import io.github.red060324.kirastream.ui.designsystem.*
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -154,6 +157,7 @@ fun DetailScreen(
     onNavigateToRuleManager: () -> Unit,
     onFindSimilarWithAi: (String) -> Unit,
     onSearchByTag: (String) -> Unit = { tag -> onFindSimilarWithAi("带有「$tag」元素的高分番剧推荐") },
+    measurement: Measurement? = null,
     onOpenRelatedAnime: (Long) -> Unit = {},
     onPreviewRelatedMusic: (io.github.red060324.kirastream.domain.model.RelatedSubject, String) -> Unit = { _, _ -> },
 ) {
@@ -891,6 +895,15 @@ fun DetailScreen(
     )
 
     Scaffold(
+        modifier = Modifier.afterContentDraw(
+            measurement,
+            when {
+                state.isLoading -> null
+                state.errorMessage != null -> OperationResult.FAILURE
+                detailData?.anime?.bgmId == state.bgmId -> OperationResult.SUCCESS
+                else -> null
+            },
+        ),
         topBar = {
             DetailTopBar(
                 title = detailData?.anime?.displayTitle ?: "番剧详情",

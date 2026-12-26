@@ -1,5 +1,12 @@
 package io.github.red060324.kirastream.ui.music
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import androidx.compose.foundation.layout.Box
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -15,8 +22,12 @@ import io.github.red060324.kirastream.core.domain.model.DomainId
 import io.github.red060324.kirastream.core.domain.model.OfflineDownloadItem
 import io.github.red060324.kirastream.core.domain.port.InMemoryMediaFocusCoordinator
 import io.github.red060324.kirastream.core.domain.port.OfflineDownloadStore
+import io.github.red060324.kirastream.core.metrics.OperationResult
+import io.github.red060324.kirastream.core.metrics.OperationSample
 import io.github.red060324.kirastream.data.music.MusicPlaybackController
 import io.github.red060324.kirastream.data.music.MusicPlayerBackend
+import io.github.red060324.kirastream.diagnostics.Feature
+import io.github.red060324.kirastream.diagnostics.FeatureTimings
 import io.github.red060324.kirastream.music.catalog.ExternalPlaylistDetail
 import io.github.red060324.kirastream.music.catalog.MusicCatalogPlatform
 import io.github.red060324.kirastream.music.catalog.MusicCatalogService
@@ -45,6 +56,7 @@ import io.github.red060324.kirastream.music.port.LxScriptStore
 import io.github.red060324.kirastream.music.port.LxScriptValidationResult
 import io.github.red060324.kirastream.music.port.MusicPlaylistStore
 import io.github.red060324.kirastream.music.port.MusicPreferences
+import io.github.red060324.kirastream.music.port.MusicSearchSource
 import io.github.red060324.kirastream.music.provider.DefaultAudioResolutionPipeline
 import io.github.red060324.kirastream.music.provider.LxScriptProvider
 import io.github.red060324.kirastream.music.provider.bilibili.BilibiliAudioProvider
@@ -223,6 +235,102 @@ class M3MusicSearchUiTest {
             }
         })
         return BilibiliAudioProvider(client)
+    }
+
+    @Test
+    @org.robolectric.annotation.Config(sdk = [34], qualifiers = "w411dp-h850dp")
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun firstVisibleSourceDeterminesOneTimedResultEvenAfterPaging() {
+        var now = 0L
+        val timings = FeatureTimings { now }
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val source = object : MusicSearchSource {
+            override val providerId = SourceProviderId.LX_SCRIPT
+            override val sourceCode = "local"
+            override val displayName = "测试曲库"
+            override suspend fun searchTracks(query: String, limit: Int) = searchTracks(query, limit, 1)
+            override suspend fun searchTracks(query: String, limit: Int, page: Int): List<AudioTrack> {
+                gate.await()
+                if (query == "fail") error("private")
+                return List(limit) {
+                    AudioTrack(AudioTrackKey(providerId, sourceCode, "$page-$it"), "Title $it", "Artist")
+                }
+            }
+        }
+        val catalog = MusicCatalogService(listOf(StubPlatform(MusicPlatform.WY)), listOf(source))
+        val model = MusicSearchViewModel(catalog, timings)
+        val prefs = MusicPreferences(Kv())
+        val scripts = MemScripts()
+        val provider = LxScriptProvider(scripts, { stubSandbox() }, prefs)
+        val pipeline = DefaultAudioResolutionPipeline(scripts, provider, prefs)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val client = HttpClient(MockEngine { respond("", HttpStatusCode.NotFound) })
+        val offline = MusicOfflineManager(EmptyOfflineStore(), NoopFilePort(), provider, client, scope, resolutionPipeline = pipeline)
+        val controller = MusicPlaybackController(
+            pipeline, MusicLyricsRepository(LrclibClient(client), { null }), offline, prefs,
+            InMemoryMediaFocusCoordinator(), FakeBackend(), scope,
+        )
+        val visible = mutableStateOf(false)
+        lateinit var host: android.view.View
+        fun draw() {
+            composeRule.runOnIdle {
+                now += 50
+                visible.value = true
+            }
+            composeRule.waitForIdle()
+            composeRule.runOnIdle {
+                val bitmap = Bitmap.createBitmap(host.width, host.height, Bitmap.Config.ARGB_8888)
+                try { host.draw(Canvas(bitmap)) } finally { bitmap.recycle() }
+            }
+        }
+        try {
+            composeRule.setContent {
+                host = LocalView.current
+                KiraStreamTheme {
+                    Box(Modifier.drawWithContent { if (visible.value) drawContent() }) {
+                        MusicSearchScreen(
+                            catalog, scripts, EmptyPlaylists(), offline, controller, onOpenSources = {},
+                            onBack = {}, viewModel = model,
+                        )
+                    }
+                }
+            }
+            composeRule.runOnIdle {
+                model.submitSearch("   ")
+                model.submitSearch("local fixture")
+                model.selectSource(source.sourceCode)
+            }
+            composeRule.waitForIdle()
+            assertTrue(model.uiState.value.isInitialSearching)
+            now += 100
+            gate.complete(Unit)
+            composeRule.waitForIdle()
+            assertEquals(20, model.uiState.value.sources[source.sourceCode]?.tracks?.size)
+            assertTrue(timings.snapshot().isEmpty())
+            draw()
+            assertEquals(OperationSample(Feature.SONG_SEARCH, OperationResult.SUCCESS, 150L), timings.snapshot().single())
+            composeRule.runOnIdle { model.loadNextPage(source.sourceCode) }
+            draw()
+            assertEquals(40, model.uiState.value.sources[source.sourceCode]?.tracks?.size)
+            composeRule.runOnIdle { model.selectSource("wy") }
+            draw()
+            assertEquals(1, timings.snapshot().size)
+            composeRule.runOnIdle {
+                visible.value = false
+                model.selectSource(source.sourceCode)
+                model.submitSearch("fail")
+            }
+            composeRule.waitForIdle()
+            assertEquals(1, timings.snapshot().size)
+            draw()
+            composeRule.onNodeWithText("测试曲库搜索失败").assertIsDisplayed()
+            assertEquals(OperationSample(Feature.SONG_SEARCH, OperationResult.FAILURE, 50L), timings.snapshot().first())
+            assertEquals(2, timings.snapshot().size)
+        } finally {
+            controller.clearSession()
+            scope.cancel()
+            client.close()
+        }
     }
 
     @Test

@@ -11,6 +11,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
+import io.github.red060324.kirastream.core.metrics.OperationResult
+import io.github.red060324.kirastream.diagnostics.Measurement
 import io.github.red060324.kirastream.ui.player.danmaku.DanmakuPanel
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -158,6 +160,7 @@ private enum class PlaybackRetryMode(
 @Composable
 fun PlayerScreen(
     payload: PlaybackLaunchPayload,
+    startMeasurement: Measurement? = null,
     adBlockerEnabled: Boolean = true,
     meteredPrefetchSaverEnabled: Boolean = true,
     defaultPlaybackSpeed: Float = 1.0f,
@@ -249,7 +252,7 @@ fun PlayerScreen(
     var isFullscreen by remember { mutableStateOf(false) }
     val progress = remember(payload) {
         val eligible = selectedEpisodeIndex == payload.initialEpisodeIndex && payload.watchRoomCode.isNullOrBlank()
-        PlaybackProgress(activeEpisodeId, if (eligible) payload.initialPositionMs else 0L)
+        PlaybackProgress(activeEpisodeId, if (eligible) payload.initialPositionMs else 0L, startMeasurement)
     }
     // Also invalidate callbacks in the interval between a selection change and recomposition.
     val episode = selectedEpisodeIndex
@@ -281,6 +284,14 @@ fun PlayerScreen(
     var liveSpeedLabel by remember { mutableStateOf("") }
     var isAutoRetrying by remember { mutableStateOf(false) }
     var playerErrorMsg by remember { mutableStateOf<String?>(null) }
+    val initialSelection = remember(payload) { selectedRoadIndex to selectedEpisodeIndex }
+    androidx.compose.runtime.SideEffect {
+        if (initialSelection.first != selectedRoadIndex || initialSelection.second != selectedEpisodeIndex) {
+            startMeasurement?.interrupt()
+        } else if (playerErrorMsg != null) {
+            startMeasurement?.finish(OperationResult.FAILURE)
+        }
+    }
     var activeRetryMode by remember { mutableStateOf(PlaybackRetryMode.DEFAULT) }
     var autoFallbackStep by remember { mutableIntStateOf(0) }
 
@@ -799,7 +810,10 @@ fun PlayerScreen(
             ) {
                 if (reason != Player.DISCONTINUITY_REASON_SEEK || !currentMedia()) return
                 if (!progress.isCurrent(newPosition.mediaItem?.localConfiguration?.tag)) return
-                exoPlayer.observeFrames(progress.onSeek(oldPosition.positionMs, newPosition.positionMs))
+                // Room seeks are classified below by the existing broadcast gate (it is stateful).
+                exoPlayer.observeFrames(
+                    progress.onSeek(oldPosition.positionMs, newPosition.positionMs, roomSync = connectedRoomCode != null),
+                )
                 if (activeStreamUseHls) {
                     hlsPrefetcher.onSeek(newPosition.positionMs)
                 }
@@ -808,6 +822,7 @@ fun PlayerScreen(
                 if (connectedRoomCode == null) return
                 val now = System.currentTimeMillis()
                 if (!watchPartySyncController.shouldBroadcastLocalEvent(now)) return
+                startMeasurement?.interrupt()
                 val targetMs = newPosition.positionMs.coerceAtLeast(0L)
                 watchPartySyncController.onLocalUserEvent(now, exoPlayer.isPlaying, targetMs)
                 watchPartyClient.sendSync(action = "seek", positionMs = targetMs)
@@ -1000,6 +1015,7 @@ fun PlayerScreen(
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     val handleExitBack: () -> Unit = {
         if (!isExitingPlayer) {
+            startMeasurement?.interrupt()
             isExitingPlayer = true
             runCatching {
                 exoPlayer.pause()
@@ -1030,6 +1046,7 @@ fun PlayerScreen(
         }
     }
     val skipIntro: () -> Unit = {
+        startMeasurement?.interrupt()
         val target = exoPlayer.currentPosition + 85_000L
         exoPlayer.seekTo(if (exoPlayer.duration > 0) target.coerceAtMost(exoPlayer.duration) else target)
         gestureHudText = "已跳过片头"
@@ -1098,6 +1115,7 @@ fun PlayerScreen(
                                             val dur = exoPlayer.duration
                                             if (dur > 0L) pos.coerceAtMost(dur) else pos
                                         }
+                                    startMeasurement?.interrupt()
                                     exoPlayer.seekTo(target)
                                 }
                                 accumulatedSeekMs = 0L

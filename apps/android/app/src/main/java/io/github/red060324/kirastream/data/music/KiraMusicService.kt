@@ -19,6 +19,7 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
@@ -73,10 +74,27 @@ interface MusicPlayerBackend {
     fun isRunning(): Boolean
 }
 
+/** Media3 may fill an unattributed event with the current window but no matching period. */
+@OptIn(UnstableApi::class)
+internal fun AnalyticsListener.EventTime.belongsToAudioItem(id: String): Boolean {
+    val period = mediaPeriodId ?: return false
+    if (windowIndex !in 0 until timeline.windowCount) return false
+    return try {
+        val index = timeline.getIndexOfPeriod(period.periodUid)
+        index in 0 until timeline.periodCount &&
+            timeline.getPeriod(index, Timeline.Period()).windowIndex == windowIndex &&
+            timeline.getWindow(windowIndex, Timeline.Window()).mediaItem.mediaId == id
+    } catch (_: RuntimeException) {
+        // A stale or incompatible timeline must never stop the playback callback thread.
+        false
+    }
+}
+
 @OptIn(UnstableApi::class)
 class KiraMusicService : MediaSessionService() {
 
-    private var listener: Player.Listener? = null
+    private interface PlaybackEvents : Player.Listener, AnalyticsListener
+    private var listener: PlaybackEvents? = null
     private var exoPlayer: ExoPlayer? = null
     private var forwardingPlayer: QueueForwardingPlayer? = null
     private var mediaSession: MediaSession? = null
@@ -176,7 +194,7 @@ class KiraMusicService : MediaSessionService() {
             onHole = if (uri.isEmpty()) controller.resolveMissingBytes() else null,
         )
         val needsGate = !isOfflineLocalFile && expectedDurationMs >= TrialClipPolicy.MIN_EXPECTED_DURATION_MS
-        listener?.let(player::removeListener)
+        removePlaybackEvents()
         trialGatePending = needsGate
         audioConfirmed = false
         activeExpectedDurationMs = expectedDurationMs
@@ -187,9 +205,15 @@ class KiraMusicService : MediaSessionService() {
         // Explicitly set playWhenReady BEFORE setMediaSource/prepare to clear stale true from prior track/quality switch.
         player.playWhenReady = !needsGate
         player.setMediaSource(source, startPositionMs.coerceAtLeast(0L))
-        val events = object : Player.Listener {
+        val events = object : PlaybackEvents {
             private fun current() = listener === this && currentInstance() === this@KiraMusicService &&
                 controller.state.value.instance == instance && player.currentMediaItem?.mediaId == id
+
+            override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
+                if (current() && !trialGatePending && player.playWhenReady && eventTime.belongsToAudioItem(id)) {
+                    controller.onAudioAdvancing(instance)
+                }
+            }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (current()) controller.onBackendIsPlayingChanged(isPlaying)
@@ -239,6 +263,7 @@ class KiraMusicService : MediaSessionService() {
         }
         listener = events
         player.addListener(events)
+        player.addAnalyticsListener(events)
         player.prepare()
     }
 
@@ -299,9 +324,15 @@ class KiraMusicService : MediaSessionService() {
         exoPlayer?.playWhenReady = play
     }
 
-    fun stopMedia() {
-        listener?.let { exoPlayer?.removeListener(it) }
+    private fun removePlaybackEvents() {
+        val previous = listener ?: return
         listener = null
+        exoPlayer?.removeAnalyticsListener(previous)
+        exoPlayer?.removeListener(previous)
+    }
+
+    fun stopMedia() {
+        removePlaybackEvents()
         trialGatePending = false
         audioConfirmed = false
         activeExpectedDurationMs = 0L

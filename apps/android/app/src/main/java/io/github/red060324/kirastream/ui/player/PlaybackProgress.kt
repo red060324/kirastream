@@ -1,9 +1,15 @@
 package io.github.red060324.kirastream.ui.player
 
+import io.github.red060324.kirastream.core.metrics.OperationResult
+import io.github.red060324.kirastream.diagnostics.Measurement
 import kotlin.math.abs
 
 /** Main-thread state for a single playback launch, including retries and episode changes. */
-internal class PlaybackProgress(private val initialEpisode: Long, initialPositionMs: Long) {
+internal class PlaybackProgress(
+    private val initialEpisode: Long,
+    initialPositionMs: Long,
+    private val start: Measurement? = null,
+) {
     private var resumeMs = initialPositionMs.takeIf { it > 3_000L }
     private var requested = false
     private var media: Any? = null
@@ -26,7 +32,10 @@ internal class PlaybackProgress(private val initialEpisode: Long, initialPositio
     }
 
     fun invalidate(selectedEpisode: Long = initialEpisode) {
-        if (selectedEpisode != initialEpisode) resumeMs = null
+        if (selectedEpisode != initialEpisode) {
+            start?.interrupt()
+            resumeMs = null
+        }
         media = null
         requested = false
         rendered = false
@@ -46,7 +55,8 @@ internal class PlaybackProgress(private val initialEpisode: Long, initialPositio
         return resumeMs?.also { requested = true }
     }
 
-    fun onSeek(previousPositionMs: Long, positionMs: Long): Operation {
+    fun onSeek(previousPositionMs: Long, positionMs: Long, roomSync: Boolean = false): Operation {
+        if (!requested && !roomSync) start?.interrupt()
         // Media3 can acknowledge an unchanged seek without rendering another first frame.
         if (canSave && previousPositionMs == positionMs) return operation
         if (!requested) resumeMs = null
@@ -69,11 +79,13 @@ internal class PlaybackProgress(private val initialEpisode: Long, initialPositio
         if (resumed && operationIsOpening) return false
         resumeMs = null
         canSave = true
+        start?.finish(OperationResult.SUCCESS)
         return resumed
     }
 
     /** An end before the target frame is a failed resume, even if Media3 reported no error. */
     fun onPlaybackEnded(): String? {
+        start?.finish(if (resumeMs != null) OperationResult.FAILURE else OperationResult.UNCONFIRMED)
         if (resumeMs == null) return null
         invalidate()
         return rangeError()

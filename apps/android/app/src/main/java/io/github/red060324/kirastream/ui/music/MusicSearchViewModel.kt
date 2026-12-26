@@ -3,6 +3,9 @@ package io.github.red060324.kirastream.ui.music
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import io.github.red060324.kirastream.diagnostics.Feature
+import io.github.red060324.kirastream.diagnostics.FeatureTimings
+import io.github.red060324.kirastream.diagnostics.Measurement
 import io.github.red060324.kirastream.music.catalog.MusicCatalogService
 import io.github.red060324.kirastream.music.domain.AudioTrack
 import io.github.red060324.kirastream.music.domain.MusicError
@@ -32,6 +35,7 @@ data class MusicSearchUiState(
     val committedQuery: String = "",
     val selectedSourceCode: String = MusicPlatform.WY.code,
     val isInitialSearching: Boolean = false,
+    val measurement: Measurement? = null,
     val sources: Map<String, PlatformSearchState> = emptyMap(),
 ) {
     val selectedPlatform: MusicPlatform
@@ -54,6 +58,7 @@ class MusicSearchStateHolder(
     private val catalogService: MusicCatalogService,
     private val scope: CoroutineScope,
     private val pageSize: Int = DEFAULT_PAGE_SIZE,
+    private val timings: FeatureTimings? = null,
 ) {
     private val _uiState = MutableStateFlow(
         MusicSearchUiState(
@@ -64,6 +69,13 @@ class MusicSearchStateHolder(
     val uiState: StateFlow<MusicSearchUiState> = _uiState.asStateFlow()
 
     private var searchGeneration: Long = 0L
+    private var pending: Measurement? = null
+
+    internal fun leaveSearch() {
+        pending?.interrupt()
+        pending = null
+    }
+
     private var initialSearchJob: Job? = null
     private val loadMoreJobs: MutableMap<String, Job> = mutableMapOf()
 
@@ -93,6 +105,9 @@ class MusicSearchStateHolder(
     fun submitSearch(rawKeyword: String = _uiState.value.inputQuery) {
         val clean = rawKeyword.trim()
         if (clean.isEmpty()) return
+        leaveSearch()
+        val submitted = timings?.begin(Feature.SONG_SEARCH)
+        pending = submitted
         val gen = ++searchGeneration
         initialSearchJob?.cancel()
         loadMoreJobs.values.forEach { it.cancel() }
@@ -103,6 +118,7 @@ class MusicSearchStateHolder(
                 inputQuery = rawKeyword,
                 committedQuery = clean,
                 isInitialSearching = true,
+                measurement = null,
             )
         }
 
@@ -131,7 +147,7 @@ class MusicSearchStateHolder(
             }
             _uiState.update {
                 if (gen != searchGeneration) it
-                else it.copy(isInitialSearching = false, sources = nextMap)
+                else it.copy(isInitialSearching = false, sources = nextMap, measurement = submitted)
             }
         }
     }
@@ -217,12 +233,16 @@ class MusicSearchStateHolder(
 
 class MusicSearchViewModel(
     catalogService: MusicCatalogService,
+    timings: FeatureTimings? = null,
 ) : ViewModel() {
 
     val stateHolder: MusicSearchStateHolder = MusicSearchStateHolder(
         catalogService = catalogService,
         scope = viewModelScope,
+        timings = timings,
     )
+
+    override fun onCleared() = stateHolder.leaveSearch()
 
     val uiState: StateFlow<MusicSearchUiState>
         get() = stateHolder.uiState
@@ -241,11 +261,11 @@ class MusicSearchViewModel(
     fun retryLoadMore(platform: MusicPlatform) = stateHolder.retryLoadMore(platform)
 
     companion object {
-        fun factory(catalogService: MusicCatalogService): ViewModelProvider.Factory =
+        fun factory(catalogService: MusicCatalogService, timings: FeatureTimings? = null): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                    MusicSearchViewModel(catalogService) as T
+                    MusicSearchViewModel(catalogService, timings) as T
             }
     }
 }
