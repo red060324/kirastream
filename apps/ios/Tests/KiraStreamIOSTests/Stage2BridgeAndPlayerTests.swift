@@ -47,6 +47,24 @@ final class SimMockHttpServer: @unchecked Sendable {
             self.body = body
             self.slowStream = slowStream
         }
+
+        static func mp4(_ mp4Bytes: Data, for req: Request) -> Response {
+            if let rng = req.headers["range"],
+               let parsed = LocalMediaProxyServer.parseByteRange(rng, totalLength: Int64(mp4Bytes.count)) {
+                let slice = mp4Bytes.subdata(in: Int(parsed.start)..<Int(parsed.end + 1))
+                return .init(
+                    status: 206,
+                    reason: "Partial Content",
+                    headers: [
+                        "Content-Type": "video/mp4",
+                        "Accept-Ranges": "bytes",
+                        "Content-Range": "bytes \(parsed.start)-\(parsed.end)/\(mp4Bytes.count)",
+                    ],
+                    body: slice
+                )
+            }
+            return .init(status: 200, headers: ["Content-Type": "video/mp4", "Accept-Ranges": "bytes"], body: mp4Bytes)
+        }
     }
 
     private let handler: @Sendable (Request) -> Response
@@ -381,21 +399,7 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
         let server = try SimMockHttpServer { req in
             switch req.path {
             case "/ep3_road1.mp4", "/ep4_road2.mp4":
-                if let rng = req.headers["range"],
-                   let parsed = LocalMediaProxyServer.parseByteRange(rng, totalLength: Int64(mp4Bytes.count)) {
-                    let slice = mp4Bytes.subdata(in: Int(parsed.start)..<Int(parsed.end + 1))
-                    return .init(
-                        status: 206,
-                        reason: "Partial Content",
-                        headers: [
-                            "Content-Type": "video/mp4",
-                            "Accept-Ranges": "bytes",
-                            "Content-Range": "bytes \(parsed.start)-\(parsed.end)/\(mp4Bytes.count)",
-                        ],
-                        body: slice
-                    )
-                }
-                return .init(status: 200, headers: ["Content-Type": "video/mp4", "Accept-Ranges": "bytes"], body: mp4Bytes)
+                return .mp4(mp4Bytes, for: req)
             case "/broken500.mp4":
                 return .init(status: 500, reason: "Internal Server Error")
             default:
@@ -555,9 +559,9 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
 
     func testV2_PiPLifecycle_RootRestore_DirectClose_AndCrossAnimeFocusSafety() async throws {
         let container = makeContainer()
-        let mp4Bytes = try await makeDecodableMp4Fixture(in: tempRoot)
-        let server = try SimMockHttpServer { _ in
-            .init(status: 200, headers: ["Content-Type": "video/mp4", "Accept-Ranges": "bytes"], body: mp4Bytes)
+        let mp4Bytes = try await makeDecodableMp4Fixture(in: tempRoot, seconds: 30)
+        let server = try SimMockHttpServer { request in
+            .mp4(mp4Bytes, for: request)
         }
         defer { server.stop() }
 
@@ -574,13 +578,20 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
             container.animePlayerController.player.currentItem?.status == .readyToPlay
         }
         XCTAssertTrue(pipReady)
+        let playingItem = try XCTUnwrap(container.animePlayerController.player.currentItem)
 
         // 1. Start PiP -> dismisses full-screen UI, strongly retains AVPlayerLayer & exclusive focus!
         if let pip = container.animePlayerController.pipController {
+            print("V-2.a exercising AVPictureInPictureController delegate callbacks")
             container.animePlayerController.pipDelegate.pictureInPictureControllerWillStartPictureInPicture?(pip)
             container.animePlayerController.pipDelegate.pictureInPictureControllerDidStartPictureInPicture?(pip)
-            try await Task.sleep(for: .milliseconds(80))
+            let dismissed = await waitUntil {
+                container.animePlayerController.isPiPActive && container.presentedFullScreenMedia == nil
+            }
+            XCTAssertTrue(dismissed)
         } else {
+            XCTAssertFalse(AVPictureInPictureController.isPictureInPictureSupported())
+            print("V-2.a simulator lacks PiP support, exercising lifecycle handlers")
             container.animePlayerController.handlePiPWillStart()
             container.animePlayerController.handlePiPDidStart()
         }
@@ -591,6 +602,12 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
 
         // Switch to Music tab and tap a song -> shows PiP toast & keeps music paused
         container.selectTab(.music)
+        let player = container.animePlayerController.player
+        let beforeTabPlayback = CMTimeGetSeconds(player.currentTime())
+        let stillPlaying = await waitUntil(timeout: 5) {
+            player.currentItem === playingItem && CMTimeGetSeconds(player.currentTime()) > beforeTabPlayback + 0.25
+        }
+        XCTAssertTrue(stillPlaying, "The same player item must advance after the tab change")
         let dummyTrack = AudioTrack(
             key: AudioTrackKey(providerId: "lx_script", sourceCode: "wy", trackId: "t1"),
             title: "Song",
@@ -678,8 +695,8 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
     func testV5b_ForegroundProxyRebind_And_V5c_KotlinPartialFailure() async throws {
         let container = makeContainer()
         let mp4Bytes = try await makeDecodableMp4Fixture(in: tempRoot)
-        let server = try SimMockHttpServer { _ in
-            .init(status: 200, headers: ["Content-Type": "video/mp4", "Accept-Ranges": "bytes"], body: mp4Bytes)
+        let server = try SimMockHttpServer { request in
+            .mp4(mp4Bytes, for: request)
         }
         defer { server.stop() }
 
@@ -693,9 +710,9 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
             directStreamUrl: "http://127.0.0.1:\(server.port)/rebind.mp4"
         )
         container.presentAnimePlayer(p)
-        _ = await waitUntil(timeout: 4.0) { container.animePlayerController.currentProxyMediaId != nil }
+        let registered = await waitUntil(timeout: 8) { container.animePlayerController.currentProxyMediaId != nil }
+        XCTAssertTrue(registered)
 
-        let oldPort = container.proxyServer.port
         let tokenBefore = container.proxyServer.sessionToken
         container.proxyServer.listener.close()
         container.handleAppDidBecomeActive()
@@ -706,7 +723,6 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
         XCTAssertEqual(container.proxyServer.sessionToken, tokenBefore)
         XCTAssertEqual(container.animePlayerController.lastRebuiltProxyURL?.port, Int(container.proxyServer.port))
         XCTAssertNotEqual(container.proxyServer.port, 0)
-        _ = oldPort
         container.animePlayerController.dismissFullScreenView()
 
         // V-5.c: StreamingStreamCache pinned file A + unpinned file B -> Kotlin ClearCacheResultPartialFailure!
@@ -741,8 +757,13 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
     func testV10_V12_AnimeOfflineFlow_ZeroRuleMerge_PureOfflinePlay_AndCorruption() async throws {
         let container = makeContainer()
         let mp4Bytes = try await makeDecodableMp4Fixture(in: tempRoot)
-        let server = try SimMockHttpServer { _ in
-            .init(status: 200, headers: ["Content-Type": "video/mp4", "Accept-Ranges": "bytes"], body: mp4Bytes)
+        let serveDownload = DispatchGroup()
+        serveDownload.enter()
+        let server = try SimMockHttpServer { request in
+            guard serveDownload.wait(timeout: .now() + 15) == .success else {
+                return .init(status: 504, reason: "Download gate timed out")
+            }
+            return .mp4(mp4Bytes, for: request)
         }
         defer { server.stop() }
 
@@ -773,15 +794,37 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
             detailUrl: "",
             episodePageUrl: "http://127.0.0.1:\(server.port)/off_ep1.mp4"
         )
+        // Keep each state observable even when the main-thread collector coalesces changes.
+        let coordinator = container.sniffCoordinator
+        let foreground = Task {
+            try await coordinator.withForegroundPriority {
+                try await Task.sleep(for: .seconds(20))
+            }
+        }
+        defer { foreground.cancel() }
+        let acquired = await waitUntil { coordinator.isForegroundPendingOrActive }
+        XCTAssertTrue(acquired)
         XCTAssertTrue(container.animeOfflineManager.enqueue(req))
+        let queued = await waitUntil { animeStates.contains("QUEUED") }
+        XCTAssertTrue(queued, "States before foreground release: \(animeStates)")
+        foreground.cancel()
+        _ = try? await foreground.value
+        let downloading = await waitUntil(timeout: 8) {
+            animeStates.contains("DOWNLOADING") && server.requestCount(pathPrefix: "/off_ep1.mp4") > 0
+        }
+        serveDownload.leave()
+        XCTAssertTrue(downloading, "States before serving MP4: \(animeStates)")
         await container.animeOfflineManager.waitUntilIdle()
 
-        let completedVisible = await waitUntil(timeout: 4.0) {
-            container.animeOfflineDownloads.first?.state == .completed
+        let completedVisible = await waitUntil(timeout: 5) {
+            container.animeOfflineDownloads.first?.state == .completed && animeStates.contains("COMPLETED")
         }
         XCTAssertTrue(completedVisible)
         XCTAssertTrue(allOnMain)
-        XCTAssertTrue(animeStates.contains("COMPLETED"))
+        let indices = try ["QUEUED", "DOWNLOADING", "COMPLETED"].map { state in
+            try XCTUnwrap(animeStates.firstIndex(of: state))
+        }
+        XCTAssertEqual(indices, indices.sorted(), "Unexpected transition order: \(animeStates)")
         XCTAssertEqual(musicEmissionCount, 0, "Anime offline mutations MUST NOT leak into watchMusicOfflineDownloads")
 
         // Even with rules = [], MergedOfflineAnimeEpisode merges completed offline episode!

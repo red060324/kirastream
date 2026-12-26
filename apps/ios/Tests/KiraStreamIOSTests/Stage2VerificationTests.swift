@@ -325,7 +325,9 @@ final class Stage2VerificationTests: Stage2TestCase {
                              body: Data("<html><body>Manual verification</body></html>".utf8))
             }
             switch request.path {
-            case "/challenge": return .init(status: 403, headers: headers, body: Data("Verify you are human".utf8))
+            case "/challenge":
+                let challenge = "<html><body>Verify you are human</body></html>"
+                return .init(status: 403, headers: headers, body: Data(challenge.utf8))
             case "/empty": return .init(headers: headers, body: Data("<html><body>No hits</body></html>".utf8))
             default: return .init(status: 500, headers: headers)
             }

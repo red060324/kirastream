@@ -949,6 +949,50 @@ struct Stage2CoreTests {
         }
     }
 
+    @Test("V-8.a: a preempted offline episode stays queued while the foreground owns the sniffer")
+    func preemptedEpisodeRemainsQueued() async throws {
+        try await withTempDir("kira_preempt") { root in
+            let layout = DomainStorageLayout(appSupportRoot: root, cachesRoot: root.appendingPathComponent("cache"))
+            let store = SQLiteAnimeOfflineStoreAdapter(store: try SQLiteLocalStore(path: layout.sqliteDatabasePath))
+            let mock = try LocalMockHttpServer { _ in .init(body: Data(repeating: 0x61, count: 2048)) }
+            defer { mock.stop() }
+            let coordinator = SniffPriorityCoordinator()
+            let ruleChecks = Box(0)
+            let attempts = Box(0)
+            let manager = AnimeOfflineManager(
+                store: store, layout: layout, httpClient: PinnedIpHttpClient(validator: LoopbackAllowValidator()),
+                sniffCoordinator: coordinator,
+                ruleExists: { _ in
+                    ruleChecks.modify { $0 += 1 }
+                    return true
+                }
+            ) { _, _ in
+                attempts.modify { $0 += 1 }
+                if attempts.get() == 1 { try await Task.sleep(nanoseconds: 10_000_000_000) }
+                return AnimeOfflineSniffedSource(streamUrl: "http://127.0.0.1:\(mock.port)/episode.mp4", isHls: false)
+            }
+            let request = AnimeOfflineEnqueueRequest(bgmId: 8, animeTitle: "Show", coverUrl: "", episodeId: "ep",
+                                                     episodeIndex: 1, episodeTitle: "ep", ruleName: "r", detailUrl: "",
+                                                     episodePageUrl: "https://example.org/watch")
+            let id = AnimeOfflineManager.itemId(bgmId: 8, episodeId: "ep")
+            try #require(manager.enqueue(request))
+            for _ in 0..<500 where attempts.get() == 0 { try await Task.sleep(nanoseconds: 10_000_000) }
+            try #require(attempts.get() == 1)
+            #expect(store.findById(id)?.state == "RESOLVING")
+            try await coordinator.withForegroundPriority {
+                // Wait until the worker has picked the same row a second time.
+                for _ in 0..<500 where ruleChecks.get() < 2 { try await Task.sleep(nanoseconds: 10_000_000) }
+                try #require(ruleChecks.get() == 2)
+                try await Task.sleep(nanoseconds: 50_000_000)
+                #expect(attempts.get() == 1)
+                #expect(store.findById(id)?.state == "QUEUED")
+            }
+            await manager.waitUntilIdle()
+            #expect(attempts.get() == 2)
+            #expect(store.findById(id)?.state == "COMPLETED")
+        }
+    }
+
     @Test("V-11.a: a cold snapshot must finish before enqueue or deletion can change its rows")
     func coldStartBarrier() async throws {
         try await withTempDir("kira_cold") { root in

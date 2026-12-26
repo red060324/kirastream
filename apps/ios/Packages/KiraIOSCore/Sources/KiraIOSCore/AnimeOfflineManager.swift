@@ -581,15 +581,20 @@ public final class AnimeOfflineManager: @unchecked Sendable {
                     markFailed(&item, reason: AnimeOfflineError.ruleNotFound(payload.ruleName).localizedDescription)
                     return
                 }
-                item.state = "RESOLVING"
-                item.updatedAtEpochMs = Self.nowMs()
-                persistIfNotCancelled(item)
-
                 do {
                     let targetRuleName = payload.ruleName
                     let targetPageUrl = payload.episodePageUrl
+                    let queuedItem = item
                     let sniffed = try await sniffCoordinator.withBackgroundSniff {
-                        try await self.sniffResolver(targetRuleName, targetPageUrl)
+                        // The worker can select a preempted row again while the foreground
+                        // still owns WebKit. Publish RESOLVING only after acquiring the slot.
+                        try Task.checkCancellation()
+                        guard !self.isCancelledOrPaused(id) else { throw CancellationError() }
+                        var resolving = queuedItem
+                        resolving.state = "RESOLVING"
+                        resolving.updatedAtEpochMs = Self.nowMs()
+                        self.persistIfNotCancelled(resolving)
+                        return try await self.sniffResolver(targetRuleName, targetPageUrl)
                     }
                     if isCancelled(id) { return }
                     if isPaused(id) {
@@ -603,7 +608,6 @@ public final class AnimeOfflineManager: @unchecked Sendable {
                     payload.headers = sniffed.headers
                     payload.mimeType = sniffed.mimeType
                     item.localRef = payload.toJsonString()
-                    persistIfNotCancelled(item)
                 } catch SniffPriorityError.preemptedByForeground {
                     // Yield cleanly back to QUEUED so worker picks it up after foreground finishes
                     if !isCancelledOrPaused(id) {
@@ -661,6 +665,8 @@ public final class AnimeOfflineManager: @unchecked Sendable {
                     reSniffAttempts += 1
                     payload.requestUri = ""
                     item.localRef = payload.toJsonString()
+                    item.state = "QUEUED"
+                    item.updatedAtEpochMs = Self.nowMs()
                     persistIfNotCancelled(item)
                     continue
                 }
