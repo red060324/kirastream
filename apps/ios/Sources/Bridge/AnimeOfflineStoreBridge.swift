@@ -15,7 +15,7 @@ public final class AnimeOfflineStoreBridge: AnimeOfflineStorePort, @unchecked Se
         self.facade = facade
     }
 
-    public func loadAll(domainId: String?) -> [StoredOfflineItem] {
+    public func loadAll(domainId: String) -> [StoredOfflineItem] {
         let raw = facade.loadOfflineItemsJson(domainId: domainId)
         guard let data = raw.data(using: .utf8), !data.isEmpty else { return [] }
         return (try? JSONDecoder().decode([StoredOfflineItem].self, from: data)) ?? []
@@ -29,12 +29,13 @@ public final class AnimeOfflineStoreBridge: AnimeOfflineStorePort, @unchecked Se
         return try? JSONDecoder().decode(StoredOfflineItem.self, from: data)
     }
 
-    public func upsert(_ item: StoredOfflineItem) {
+    @discardableResult
+    public func upsert(_ item: StoredOfflineItem) -> Bool {
         guard let data = try? JSONEncoder().encode(item),
               let raw = String(data: data, encoding: .utf8) else {
-            return
+            return false
         }
-        _ = facade.upsertOfflineItemJson(itemJson: raw)
+        return facade.upsertOfflineItemJson(itemJson: raw)
     }
 
     public func deleteById(_ id: String) {

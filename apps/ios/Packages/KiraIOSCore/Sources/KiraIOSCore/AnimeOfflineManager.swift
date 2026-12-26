@@ -419,6 +419,13 @@ public final class AnimeOfflineManager: @unchecked Sendable {
     }
 
     @discardableResult
+    public func redownload(id: String) async -> Bool {
+        ensureReconciled()
+        guard let existing = store.findById(id) else { return false }
+        return await redownload(item: existing, animeTitle: existing.groupTitle, coverUrl: existing.coverUrl)
+    }
+
+    @discardableResult
     public func redownload(item: StoredOfflineItem, animeTitle: String, coverUrl: String) async -> Bool {
         guard let payload = AnimeOfflinePayloadModel.fromJsonString(item.localRef) else { return false }
         await remove(id: item.id)

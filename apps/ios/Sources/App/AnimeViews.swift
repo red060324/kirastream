@@ -1,5 +1,46 @@
+import KiraIOSCore
 import KiraStreamKit
 import SwiftUI
+
+/// Offline episode entry merged for an anime (`bgmId`) independent of rules or network connectivity (`V-10.a` / `V-17.a`).
+public struct MergedOfflineAnimeEpisode: Equatable, Identifiable {
+    public let id: String
+    public let episodeId: String
+    public let episodeIndex: Int
+    public let episodeTitle: String
+    public let ruleName: String
+    public let detailUrl: String
+    public let episodePageUrl: String
+    public let downloadedBytes: Int64
+
+    public static func mergeCompleted(
+        bgmId: Int64,
+        downloads: [OfflineDownloadItem]
+    ) -> [MergedOfflineAnimeEpisode] {
+        let groupKey = String(bgmId)
+        return downloads
+            .filter { $0.groupId == groupKey && $0.state == .completed }
+            .map { item -> MergedOfflineAnimeEpisode in
+                let payload = AnimeOfflinePayloadModel.fromJsonString(item.localRef)
+                return MergedOfflineAnimeEpisode(
+                    id: item.id,
+                    episodeId: payload?.episodeId ?? item.itemKey,
+                    episodeIndex: payload?.episodeIndex ?? 0,
+                    episodeTitle: payload?.episodeTitle ?? item.title,
+                    ruleName: payload?.ruleName ?? "",
+                    detailUrl: payload?.detailUrl ?? "",
+                    episodePageUrl: payload?.episodePageUrl ?? "",
+                    downloadedBytes: item.downloadedBytes
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.episodeIndex != rhs.episodeIndex {
+                    return lhs.episodeIndex < rhs.episodeIndex
+                }
+                return lhs.episodeTitle < rhs.episodeTitle
+            }
+    }
+}
 
 // MARK: - Anime Hub
 
@@ -269,10 +310,27 @@ struct AnimeDetailView: View {
     @State private var isLoadingDetail: Bool = false
     @State private var detailError: String?
 
-    @State private var rulePreviewHits: [RuleSearchHit] = []
-    @State private var rulePreviewNotice: String?
-    @State private var stage2AlertMessage: String?
+    @State private var selectedRuleName: String = ""
+    @State private var ruleHits: [RuleSearchHit] = []
+    @State private var selectedHit: RuleSearchHit?
+    @State private var roads: [RuleChapterRoad] = []
+    @State private var selectedRoadIndex: Int = 0
+    @State private var isSearchingRules: Bool = false
+    @State private var isLoadingRoads: Bool = false
+    @State private var ruleStatusNotice: String?
+    @State private var verificationRule: KazumiRule?
     @State private var selectedOstSubject: RelatedSubject?
+
+    private var completedOfflineEpisodes: [MergedOfflineAnimeEpisode] {
+        MergedOfflineAnimeEpisode.mergeCompleted(bgmId: bgmId, downloads: container.animeOfflineDownloads)
+    }
+
+    private var selectedRule: KazumiRule? {
+        if let found = container.rules.first(where: { $0.name == selectedRuleName }) {
+            return found
+        }
+        return container.rules.first
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -290,12 +348,16 @@ struct AnimeDetailView: View {
                 ProgressView("加载番剧详情…")
                 Spacer()
             } else if let detailError, detail == nil {
-                ContentUnavailableView {
-                    Label("加载失败", systemImage: "exclamationmark.triangle")
-                } description: {
-                    Text(detailError)
-                } actions: {
-                    Button("重试") { Task { await loadDetailAndRelations() } }
+                if !completedOfflineEpisodes.isEmpty {
+                    offlineOnlyFallbackContent
+                } else {
+                    ContentUnavailableView {
+                        Label("加载失败", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(detailError)
+                    } actions: {
+                        Button("重试") { Task { await loadDetailAndRelations() } }
+                    }
                 }
             } else if let detail {
                 switch selectedTab {
@@ -314,6 +376,9 @@ struct AnimeDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             container.currentRoute = .animeDetail(bgmId)
+            if selectedRuleName.isEmpty, let first = container.rules.first {
+                selectedRuleName = first.name
+            }
         }
         .task(id: bgmId) {
             // Reset per-anime state when switching between related anime
@@ -321,22 +386,41 @@ struct AnimeDetailView: View {
             characters = []
             hasLoadedCharacters = false
             charactersError = nil
-            rulePreviewHits = []
-            rulePreviewNotice = nil
+            ruleHits = []
+            selectedHit = nil
+            roads = []
+            selectedRoadIndex = 0
+            ruleStatusNotice = nil
+            verificationRule = nil
+            if let saved = container.facade.libraryStore.getRecordForAnime(bgmId: bgmId), !saved.ruleName.isEmpty {
+                selectedRuleName = saved.ruleName
+            }
             await loadDetailAndRelations()
         }
         .task(id: "\(bgmId)::\(selectedTab.rawValue)") {
             // Strictly lazy-load Characters ONLY when user opens the Characters tab; auto-cancels on anime switch
-            guard selectedTab == .characters, !hasLoadedCharacters else { return }
-            await loadCharacters()
+            if selectedTab == .characters, !hasLoadedCharacters {
+                await loadCharacters()
+            } else if selectedTab == .episodes, ruleHits.isEmpty, !isSearchingRules, let detail, selectedRule != nil {
+                await searchActiveRule(keyword: detail.anime.displayTitle)
+            }
         }
-        .alert("Stage 2 能力预告", isPresented: Binding(
-            get: { stage2AlertMessage != nil },
-            set: { if !$0 { stage2AlertMessage = nil } }
-        )) {
-            Button("知道了", role: .cancel) {}
-        } message: {
-            Text(stage2AlertMessage ?? "")
+        .sheet(item: $verificationRule) { rule in
+            SiteVerificationSheet(
+                container: container,
+                rule: rule,
+                keyword: detail?.anime.displayTitle ?? initialTitle
+            ) { outcome in
+                verificationRule = nil
+                switch outcome {
+                case .harvested(let hits):
+                    Task { await applyRuleHits(hits, rule: rule) }
+                case .manualReSearch:
+                    Task { await searchActiveRule(keyword: detail?.anime.displayTitle ?? initialTitle) }
+                case .cancelled:
+                    break
+                }
+            }
         }
         .sheet(item: $selectedOstSubject) { ost in
             RelatedOstPreviewSheet(
@@ -453,69 +537,415 @@ struct AnimeDetailView: View {
     }
 
     @ViewBuilder
+    private var offlineOnlyFallbackContent: some View {
+        List {
+            Section("当前处于离线状态 · 已缓存剧集可直接播放") {
+                ForEach(completedOfflineEpisodes) { ep in
+                    offlineEpisodeRow(ep, coverUrl: "")
+                }
+            }
+            Section {
+                Button("重新加载在线详情") {
+                    Task { await loadDetailAndRelations() }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+    }
+
+    @ViewBuilder
+    private func offlineEpisodeRow(_ ep: MergedOfflineAnimeEpisode, coverUrl: String) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(ep.episodeTitle)
+                    .font(.subheadline.weight(.medium))
+                Text("已离线 · \(KiraFormatters.byteCount(ep.downloadedBytes))")
+                    .font(.caption2)
+                    .foregroundStyle(.green)
+            }
+            Spacer()
+            Button("离线播放") {
+                let offlineRoad = AnimeRoadOption(
+                    id: 0,
+                    name: "本地离线",
+                    episodes: completedOfflineEpisodes.map {
+                        AnimeEpisodeOption(
+                            id: $0.episodeId,
+                            episodeIndex: $0.episodeIndex,
+                            title: $0.episodeTitle,
+                            pageUrl: $0.episodePageUrl,
+                            offlineItemId: $0.id
+                        )
+                    }
+                )
+                let payload = AnimePlaybackLaunchPayload(
+                    bgmId: bgmId,
+                    animeTitle: detail?.anime.displayTitle ?? initialTitle,
+                    coverUrl: coverUrl,
+                    episodeId: ep.episodeId,
+                    episodeIndex: ep.episodeIndex,
+                    episodeTitle: ep.episodeTitle,
+                    ruleName: ep.ruleName,
+                    detailUrl: ep.detailUrl,
+                    roadIndex: 0,
+                    episodePageUrl: ep.episodePageUrl,
+                    offlineItemId: ep.id,
+                    roads: [offlineRoad]
+                )
+                container.presentAnimePlayer(payload)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .swipeActions {
+            Button("删除", role: .destructive) {
+                Task { await container.animeOfflineManager.remove(id: ep.id) }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func episodesContent(_ detail: AnimeDetail) -> some View {
         List {
-            Section {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Stage 1 说明：iOS 番剧视频播控、画中画、离线缓存与网页人机验证将于 Stage 2 独立交付。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    if !container.rules.isEmpty {
-                        Button("使用已安装规则预检片源") {
-                            Task { await previewRules(keyword: detail.anime.displayTitle) }
-                        }
-                        .font(.footnote.weight(.medium))
-                    } else {
+            // Always surface completed offline episodes even when offline or container.rules.isEmpty (`V-10.a` / `V-17.a`)
+            if !completedOfflineEpisodes.isEmpty {
+                Section("已离线剧集 (\(completedOfflineEpisodes.count)) · 断网可直播") {
+                    ForEach(completedOfflineEpisodes) { ep in
+                        offlineEpisodeRow(ep, coverUrl: detail.anime.coverUrl)
+                    }
+                }
+            }
+
+            Section("片源规则与线路") {
+                if container.rules.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("尚未导入番剧解析规则，导入用户自选 Kazumi JSON 规则后即可在线嗅探与离线缓存。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                         NavigationLink("前往导入解析规则") {
                             RuleManagerView(container: container)
                         }
-                        .font(.footnote.weight(.medium))
+                        .font(.footnote.weight(.semibold))
                     }
-                    if let notice = rulePreviewNotice {
+                } else {
+                    HStack {
+                        Picker("解析规则", selection: Binding(
+                            get: { selectedRule?.name ?? "" },
+                            set: { newName in
+                                selectedRuleName = newName
+                                ruleHits = []
+                                selectedHit = nil
+                                roads = []
+                                selectedRoadIndex = 0
+                                Task { await searchActiveRule(keyword: detail.anime.displayTitle) }
+                            }
+                        )) {
+                            ForEach(container.rules, id: \.name) { rule in
+                                Text(rule.name).tag(rule.name)
+                            }
+                        }
+
+                        Button(isSearchingRules ? "检索中…" : "重新检索") {
+                            Task { await searchActiveRule(keyword: detail.anime.displayTitle) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isSearchingRules)
+                    }
+
+                    if let notice = ruleStatusNotice {
                         Text(notice)
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
-                    ForEach(rulePreviewHits, id: \.detailUrl) { hit in
-                        Text("[\(hit.ruleName)] \(hit.title)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+
+                    if let pendingRule = verificationRule {
+                        Button("前往完成「\(pendingRule.name)」网站验证") {
+                            verificationRule = pendingRule
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    } else if ruleStatusNotice?.contains("验证") == true, let activeRule = selectedRule {
+                        Button("去完成网站验证") {
+                            verificationRule = activeRule
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+
+                    if !ruleHits.isEmpty {
+                        Picker("片源候选", selection: Binding(
+                            get: { selectedHit?.detailUrl ?? "" },
+                            set: { newUrl in
+                                if let hit = ruleHits.first(where: { $0.detailUrl == newUrl }),
+                                   let activeRule = selectedRule {
+                                    selectedHit = hit
+                                    Task { await loadRoads(rule: activeRule, hit: hit) }
+                                }
+                            }
+                        )) {
+                            ForEach(ruleHits, id: \.detailUrl) { hit in
+                                Text(hit.title).tag(hit.detailUrl)
+                            }
+                        }
+                    }
+
+                    if isLoadingRoads {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("加载播放线路…").font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else if !roads.isEmpty {
+                        Picker("播放线路", selection: $selectedRoadIndex) {
+                            ForEach(Array(roads.enumerated()), id: \.offset) { idx, road in
+                                Text("\(road.name) (\(road.episodes.count)集)").tag(idx)
+                            }
+                        }
+
+                        Button {
+                            enqueueCurrentRoadBatch(detail: detail)
+                        } label: {
+                            Label("批量离线当前线路全部剧集", systemImage: "arrow.down.to.line.circle")
+                                .font(.footnote.weight(.medium))
+                        }
                     }
                 }
-            } header: {
-                Text("片源与离线状态")
             }
 
-            Section("正片选集 (\(detail.episodes.count))") {
-                ForEach(detail.episodes, id: \.bgmEpId) { ep in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("第 \(CatalogFormatters.shared.formatEpisodeNumber(epNumber: ep.epNumber)) 话 · \(ep.titleCn.isEmpty ? ep.title : ep.titleCn)")
-                                .font(.subheadline)
-                            if !ep.airDate.isEmpty {
-                                Text(ep.airDate)
+            if roads.indices.contains(selectedRoadIndex) {
+                let road = roads[selectedRoadIndex]
+                Section("剧集列表 · \(road.name) (\(road.episodes.count))") {
+                    ForEach(Array(road.episodes.enumerated()), id: \.offset) { idx, ep in
+                        let epIndex = idx + 1
+                        let epId = "r\(selectedRoadIndex)_e\(epIndex)"
+                        let offlineMatch = findOfflineDownload(episodeId: epId, episodeIndex: epIndex)
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(ep.title.isEmpty ? "第 \(epIndex) 话" : ep.title)
+                                    .font(.subheadline)
+                                if let offlineMatch {
+                                    Text(offlineStatusLabel(for: offlineMatch))
+                                        .font(.caption2)
+                                        .foregroundStyle(offlineMatch.state == .completed ? .green : (offlineMatch.state == .failed ? .red : .secondary))
+                                }
+                            }
+                            Spacer()
+                            Button(offlineMatch?.state == .completed ? "离线播放" : "播放") {
+                                launchOnlineOrOfflineEpisode(
+                                    detail: detail,
+                                    roadIndex: selectedRoadIndex,
+                                    episodeId: epId,
+                                    episodeIndex: epIndex,
+                                    episodeTitle: ep.title.isEmpty ? "第 \(epIndex) 话" : ep.title,
+                                    episodePageUrl: ep.url,
+                                    offlineItemId: offlineMatch?.state == .completed ? offlineMatch?.id : nil
+                                )
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+
+                            offlineActionButton(
+                                detail: detail,
+                                episodeId: epId,
+                                episodeIndex: epIndex,
+                                episodeTitle: ep.title.isEmpty ? "第 \(epIndex) 话" : ep.title,
+                                episodePageUrl: ep.url,
+                                existing: offlineMatch
+                            )
+                        }
+                    }
+                }
+            } else if !detail.episodes.isEmpty {
+                Section("正片目录 (\(detail.episodes.count))") {
+                    ForEach(detail.episodes, id: \.bgmEpId) { ep in
+                        let epIdx = max(Int(ep.epNumber), 1)
+                        let offlineMatch = findOfflineDownload(episodeId: String(ep.bgmEpId), episodeIndex: epIdx)
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("第 \(CatalogFormatters.shared.formatEpisodeNumber(epNumber: ep.epNumber)) 话 · \(ep.titleCn.isEmpty ? ep.title : ep.titleCn)")
+                                    .font(.subheadline)
+                                if !ep.airDate.isEmpty {
+                                    Text(ep.airDate)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            if let offlineMatch, offlineMatch.state == .completed {
+                                Button("离线播放") {
+                                    launchOnlineOrOfflineEpisode(
+                                        detail: detail,
+                                        roadIndex: 0,
+                                        episodeId: offlineMatch.itemKey,
+                                        episodeIndex: epIdx,
+                                        episodeTitle: ep.titleCn.isEmpty ? ep.title : ep.titleCn,
+                                        episodePageUrl: "",
+                                        offlineItemId: offlineMatch.id
+                                    )
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            } else {
+                                Text(container.rules.isEmpty ? "需先导规则" : "请先选片源")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        Spacer()
-                        Button("播放") {
-                            stage2AlertMessage = "番剧视频播控与画中画（AVPlayerLayer + PiP + 番剧离线）将在 Stage 2 交付。"
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Button {
-                            stage2AlertMessage = "番剧离线下载将于 Stage 2 接入；当前 Stage 1 已完整开放音乐离线下载。"
-                        } label: {
-                            Image(systemName: "arrow.down.circle")
-                        }
-                        .buttonStyle(.borderless)
                     }
                 }
             }
         }
         .listStyle(.insetGrouped)
+    }
+
+    private func findOfflineDownload(episodeId: String, episodeIndex: Int) -> OfflineDownloadItem? {
+        let groupKey = String(bgmId)
+        let byKey = container.animeOfflineDownloads.first {
+            $0.groupId == groupKey && $0.itemKey == episodeId
+        }
+        if let byKey { return byKey }
+        return container.animeOfflineDownloads.first { item in
+            guard item.groupId == groupKey,
+                  let payload = AnimeOfflinePayloadModel.fromJsonString(item.localRef) else { return false }
+            return payload.episodeIndex == episodeIndex
+        }
+    }
+
+    private func offlineStatusLabel(for item: OfflineDownloadItem) -> String {
+        switch item.state {
+        case .completed:
+            return "已离线 · \(KiraFormatters.byteCount(item.downloadedBytes))"
+        case .downloading, .resolving:
+            let pct = Int(item.progressFraction * 100)
+            return "下载中 \(pct)% · \(KiraFormatters.byteCount(item.downloadedBytes))"
+        case .queued:
+            return "排队中"
+        case .paused:
+            return "已暂停"
+        case .failed:
+            return "失败：\(item.errorReason ?? "请重试")"
+        default:
+            return item.state.name
+        }
+    }
+
+    @ViewBuilder
+    private func offlineActionButton(
+        detail: AnimeDetail,
+        episodeId: String,
+        episodeIndex: Int,
+        episodeTitle: String,
+        episodePageUrl: String,
+        existing: OfflineDownloadItem?
+    ) -> some View {
+        if let existing {
+            switch existing.state {
+            case .completed:
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            case .downloading, .resolving, .queued:
+                Button {
+                    container.animeOfflineManager.pause(id: existing.id)
+                } label: {
+                    Image(systemName: "pause.circle")
+                }
+                .buttonStyle(.borderless)
+            case .paused, .failed:
+                Button {
+                    container.animeOfflineManager.resume(id: existing.id)
+                } label: {
+                    Image(systemName: "arrow.clockwise.circle")
+                }
+                .buttonStyle(.borderless)
+            default:
+                EmptyView()
+            }
+        } else {
+            Button {
+                guard let rule = selectedRule else { return }
+                let req = AnimeOfflineEnqueueRequest(
+                    bgmId: bgmId,
+                    animeTitle: detail.anime.displayTitle,
+                    coverUrl: detail.anime.coverUrl,
+                    episodeId: episodeId,
+                    episodeIndex: episodeIndex,
+                    episodeTitle: episodeTitle,
+                    ruleName: rule.name,
+                    detailUrl: selectedHit?.detailUrl ?? "",
+                    episodePageUrl: episodePageUrl
+                )
+                let added = container.animeOfflineManager.enqueue(req)
+                container.showToast(added ? "已加入离线下载队列" : "该剧集已在离线队列或已完成")
+            } label: {
+                Image(systemName: "arrow.down.circle")
+            }
+            .buttonStyle(.borderless)
+        }
+    }
+
+    private func enqueueCurrentRoadBatch(detail: AnimeDetail) {
+        guard roads.indices.contains(selectedRoadIndex), let rule = selectedRule else { return }
+        let road = roads[selectedRoadIndex]
+        let requests = road.episodes.enumerated().map { idx, ep in
+            let epIndex = idx + 1
+            return AnimeOfflineEnqueueRequest(
+                bgmId: bgmId,
+                animeTitle: detail.anime.displayTitle,
+                coverUrl: detail.anime.coverUrl,
+                episodeId: "r\(selectedRoadIndex)_e\(epIndex)",
+                episodeIndex: epIndex,
+                episodeTitle: ep.title.isEmpty ? "第 \(epIndex) 话" : ep.title,
+                ruleName: rule.name,
+                detailUrl: selectedHit?.detailUrl ?? "",
+                episodePageUrl: ep.url
+            )
+        }
+        let count = container.animeOfflineManager.enqueueBatch(requests)
+        container.showToast(count > 0 ? "已批量加入 \(count) 集到离线队列" : "当前线路全部剧集已在队列或已离线")
+    }
+
+    private func launchOnlineOrOfflineEpisode(
+        detail: AnimeDetail,
+        roadIndex: Int,
+        episodeId: String,
+        episodeIndex: Int,
+        episodeTitle: String,
+        episodePageUrl: String,
+        offlineItemId: String?
+    ) {
+        let roadOptions: [AnimeRoadOption] = roads.enumerated().map { rIdx, road in
+            AnimeRoadOption(
+                id: rIdx,
+                name: road.name,
+                episodes: road.episodes.enumerated().map { eIdx, ep in
+                    let idx = eIdx + 1
+                    let id = "r\(rIdx)_e\(idx)"
+                    let match = findOfflineDownload(episodeId: id, episodeIndex: idx)
+                    return AnimeEpisodeOption(
+                        id: id,
+                        episodeIndex: idx,
+                        title: ep.title.isEmpty ? "第 \(idx) 话" : ep.title,
+                        pageUrl: ep.url,
+                        offlineItemId: match?.state == .completed ? match?.id : nil
+                    )
+                }
+            )
+        }
+        let payload = AnimePlaybackLaunchPayload(
+            bgmId: bgmId,
+            animeTitle: detail.anime.displayTitle,
+            coverUrl: detail.anime.coverUrl,
+            episodeId: episodeId,
+            episodeIndex: episodeIndex,
+            episodeTitle: episodeTitle,
+            ruleName: selectedRule?.name ?? "",
+            detailUrl: selectedHit?.detailUrl ?? "",
+            roadIndex: roadIndex,
+            episodePageUrl: episodePageUrl,
+            offlineItemId: offlineItemId,
+            roads: roadOptions
+        )
+        container.presentAnimePlayer(payload)
     }
 
     @ViewBuilder
@@ -650,28 +1080,80 @@ struct AnimeDetailView: View {
         }
     }
 
-    private func previewRules(keyword: String) async {
-        guard let firstRule = container.rules.first else { return }
-        rulePreviewNotice = nil
+    private func searchActiveRule(keyword: String) async {
+        guard let rule = selectedRule else { return }
+        isSearchingRules = true
+        ruleStatusNotice = nil
+        defer { isSearchingRules = false }
         do {
-            let hits = try await container.facade.searchRuleCandidates(rule: firstRule, keyword: keyword)
-            if !Task.isCancelled {
-                rulePreviewHits = hits
-                if hits.isEmpty {
-                    rulePreviewNotice = "未命中公开候选，请尝试其他规则。"
-                }
+            let outcome = try await container.facade.searchRuleCandidatesResult(rule: rule, keyword: keyword)
+            guard !Task.isCancelled else { return }
+            switch outcome.status {
+            case .success:
+                await applyRuleHits(outcome.hits, rule: rule)
+            case .verificationRequired:
+                ruleHits = []
+                selectedHit = nil
+                roads = []
+                ruleStatusNotice = outcome.errorMessage ?? "该站点需要手动完成网站验证"
+                verificationRule = rule
+            case .error:
+                ruleHits = []
+                selectedHit = nil
+                roads = []
+                ruleStatusNotice = "检索失败：\(outcome.errorMessage ?? "请切换规则或重试")"
+            default:
+                break
             }
         } catch {
             if !Task.isCancelled {
-                let msg = error.localizedDescription
-                if msg.localizedCaseInsensitiveContains("verification") || msg.contains("人机验证") {
-                    rulePreviewNotice = "该站点触发人机验证：Stage 1 暂不支持网页验证页，请更换规则或等待 Stage 2。"
-                } else {
-                    rulePreviewNotice = "预检提示：\(msg)"
-                }
+                ruleStatusNotice = "检索失败：\(error.localizedDescription)"
             }
         }
     }
+
+    private func applyRuleHits(_ hits: [RuleSearchHit], rule: KazumiRule) async {
+        ruleHits = hits
+        guard !hits.isEmpty else {
+            selectedHit = nil
+            roads = []
+            ruleStatusNotice = "未在该规则命中公开候选，请尝试切换其他规则。"
+            return
+        }
+        ruleStatusNotice = nil
+        let savedUrl = container.facade.libraryStore.getRecordForAnime(bgmId: bgmId)?.detailUrl
+        let chosen = hits.first { $0.detailUrl == savedUrl } ?? hits[0]
+        selectedHit = chosen
+        await loadRoads(rule: rule, hit: chosen)
+    }
+
+    private func loadRoads(rule: KazumiRule, hit: RuleSearchHit) async {
+        isLoadingRoads = true
+        defer { isLoadingRoads = false }
+        do {
+            let loadedRoads = try await container.facade.loadRuleChapters(rule: rule, detailUrl: hit.detailUrl)
+            guard !Task.isCancelled else { return }
+            roads = loadedRoads
+            if let savedRoad = container.facade.libraryStore.getRecordForAnime(bgmId: bgmId)?.roadIndex,
+               loadedRoads.indices.contains(Int(savedRoad)) {
+                selectedRoadIndex = Int(savedRoad)
+            } else {
+                selectedRoadIndex = 0
+            }
+            if loadedRoads.isEmpty {
+                ruleStatusNotice = "该候选页未解析到可用播放线路，请切换候选或规则。"
+            }
+        } catch {
+            if !Task.isCancelled {
+                roads = []
+                ruleStatusNotice = "加载线路失败：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+extension KazumiRule: @retroactive Identifiable {
+    public var id: String { name }
 }
 
 extension RelatedSubject: @retroactive Identifiable {
@@ -738,7 +1220,7 @@ struct RelatedOstPreviewSheet: View {
                 } else {
                     List(candidates, id: \.key.serialized) { track in
                         Button {
-                            container.facade.musicPlaybackController.playTrack(track: track, queue: candidates)
+                            container.requestMusicPlayback(track: track, queue: candidates)
                             dismiss()
                         } label: {
                             HStack(spacing: 12) {
