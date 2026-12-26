@@ -1178,7 +1178,8 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         let seqLoader = ProgressiveAssetResourceLoader(headers: [:], cacheKey: nil, streamCache: nil, uti: "public.mpeg-4-audio")
         let seqAsset = AVURLAsset(url: seqUrl)
         seqAsset.resourceLoader.setDelegate(seqLoader, queue: seqLoader.loaderQueue)
-        XCTAssertTrue(try await seqAsset.load(.isPlayable))
+        let seqPlayable = try await seqAsset.load(.isPlayable)
+        XCTAssertTrue(seqPlayable)
         seqLoader.invalidateAndCancelAll()
 
         // HTTP 403 sanitized error (`V-15.a`)
