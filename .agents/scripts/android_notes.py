@@ -17,8 +17,11 @@ def impact(paths):
         elif path.startswith("apps/android/"):
             name = path[len("apps/android/"):]
             source = re.fullmatch(r"[^/]+/src/([^/]+)/.+", name)
-            if source and (source[1].lower().endswith("test") or
-                           source[1].startswith(("test", "androidTest", "debug", "ios", "js", "desktop"))):
+            if name.startswith(("shared-ios/", "desktop-macos/", "desktop-windows/", "desktop-shared/")):
+                other = True
+            elif source and (source[1].lower().endswith("test") or
+                             source[1].startswith(("test", "androidTest", "debug", "ios", "js", "desktop",
+                                                   "macos", "apple", "wasmJs", "native"))):
                 other = True
             elif (source and (source[1] in ("main", "release", "commonMain", "androidMain", "jvmCommonMain"))
                   or name.startswith(("gradle/", "buildSrc/"))

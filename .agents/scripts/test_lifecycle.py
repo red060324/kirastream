@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -126,16 +127,111 @@ class ReleaseTests(unittest.TestCase):
                 release.check_apk(Path("apk"), {}, Path("."), "https://api.example/")
 
     def test_recovery_after_publish(self):
-        old = dict(version="1.6.0", code=162, sha="same")
+        old = dict(version="1.6.0", code=162, sha="same", tag="android-v1.6.0")
         pr = dict(labels=[{"name":"release:minor"}])
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, GITHUB_ACTIONS="false", GITHUB_SHA="same",
                 GITHUB_EVENT_PATH=d + "/event", GITHUB_OUTPUT=d + "/output"), patch.object(
                 release, "merged_pr", return_value=pr), patch.object(release, "guard"), patch.object(
-                release, "metadata", return_value=old), patch.object(release, "latest", return_value="v1.6.0"), patch.object(
+                release, "metadata", return_value=old), patch.object(release, "latest", return_value="android-v1.6.0"), patch.object(
                 release, "PLAN", Path(d)/"release.json"):
             Path(d, "event").write_text("{}")
             release.plan()
             self.assertIn("resume=true", Path(d, "output").read_text())
+
+    def test_latest_pagination_semver_and_metadata_dual_state(self):
+        # 2-page --paginate --slurp payload (>100 total items) with non-Android, draft, prerelease, malformed, out-of-order
+        page1 = [{"tag_name": f"ios-v0.1.{i}", "draft": False, "prerelease": False} for i in range(60)]
+        page1.extend([
+            {"tag_name": "ios-v99.0.0", "draft": False, "prerelease": False},
+            {"tag_name": "macos-v5.0.0", "draft": False, "prerelease": False},
+            {"tag_name": "android-v9.9.9", "draft": True, "prerelease": False},
+            {"tag_name": "android-v9.9.8", "draft": False, "prerelease": True},
+            {"tag_name": "", "draft": False, "prerelease": False},
+            {"tag_name": None, "draft": False, "prerelease": False},
+            {"tag_name": "android-v9.9.7-rc1", "draft": False, "prerelease": False},
+            {"tag_name": "v1.5.11", "draft": False, "prerelease": False},
+            {"tag_name": "v1.8.0", "draft": False, "prerelease": False},
+        ])
+        page2 = [{"tag_name": f"web-v0.1.{i}", "draft": False, "prerelease": False} for i in range(36)]
+        calls = []
+
+        def fake_run(*args):
+            calls.append(args)
+            return json.dumps([page1, page2])
+
+        with patch.object(release, "run", side_effect=fake_run):
+            self.assertEqual(release.latest(), "v1.8.0")
+        self.assertTrue(any("--paginate" in c and "--slurp" in c for c in calls))
+        self.assertFalse(any("releases/latest" in " ".join(c) for c in calls))
+
+        # Numerical SemVer: 1.10.0 > 1.9.0 and prefixed android-v1.8.0 > legacy v1.8.0
+        page2_new = page2 + [
+            {"tag_name": "v1.9.0", "draft": False, "prerelease": False},
+            {"tag_name": "android-v1.10.0", "draft": False, "prerelease": False},
+        ]
+        with patch.object(release, "run", return_value=json.dumps([page1, page2_new])):
+            self.assertEqual(release.latest(), "android-v1.10.0")
+        page2_tie = page2 + [{"tag_name": "android-v1.8.0", "draft": False, "prerelease": False}]
+        with patch.object(release, "run", return_value=json.dumps([page1, page2_tie])):
+            self.assertEqual(release.latest(), "android-v1.8.0")
+        with patch.object(release, "run", return_value=json.dumps([[{"tag_name": "ios-v1.0.0"}]])):
+            with self.assertRaisesRegex(ValueError, "no Android release found"):
+                release.latest()
+
+        # Real metadata() unmocked: BASELINE, legacy v1.8.0, new android-v1.8.1, reject ios-v1.8.0 and tampered tag
+        self.assertEqual(release.metadata("v1.5.11")["tag"], "v1.5.11")
+        with self.assertRaisesRegex(ValueError, "invalid release tag"):
+            release.metadata("ios-v1.8.0")
+        sha = "a" * 40
+        with patch.object(release, "run", side_effect=[json.dumps({"version": "1.8.0", "code": 168, "sha": sha}), sha]):
+            meta_legacy = release.metadata("v1.8.0")
+            self.assertEqual(meta_legacy["tag"], "v1.8.0")
+        with patch.object(release, "run", return_value=json.dumps({"version": "1.8.1", "code": 169, "sha": sha, "tag": "android-v1.8.1"})), \
+                patch.object(release, "verify_remote_tag") as vrt:
+            meta_new = release.metadata("android-v1.8.1", published_sha=sha)
+            self.assertEqual(meta_new["tag"], "android-v1.8.1")
+            vrt.assert_called_once_with("android-v1.8.1", sha)
+        with patch.object(release, "run", return_value=json.dumps({"version": "1.8.1", "code": 169, "sha": sha, "tag": "v1.8.1"})):
+            with self.assertRaisesRegex(ValueError, "metadata mismatch"):
+                release.metadata("android-v1.8.1", published_sha=sha)
+
+    def test_verify_ota_dual_state_and_mismatch(self):
+        import io
+        # Legacy v1.8.0 expects legacy_url; mismatch if direct .apk URL given
+        def fake_open(payload):
+            def _open(url, timeout=10):
+                body = {"status": "ok"} if url.endswith("healthz") else payload
+                return io.BytesIO(json.dumps(body).encode())
+            return _open
+
+        legacy_data = dict(version="1.8.0", tag="v1.8.0", text="说明")
+        legacy_ok = dict(latestVersion="1.8.0", downloadUrl=ota.legacy_url("1.8.0"), changelog="说明")
+        legacy_bad = dict(latestVersion="1.8.0", downloadUrl=ota.download_url("1.8.0"), changelog="说明")
+        with patch.object(release, "urlopen", side_effect=fake_open(legacy_ok)):
+            release.verify_ota(legacy_data, "https://api.example.com")
+        with patch.object(release, "urlopen", side_effect=fake_open(legacy_bad)):
+            with self.assertRaisesRegex(ValueError, "OTA mismatch"):
+                release.verify_ota(legacy_data, "https://api.example.com")
+
+        new_data = dict(version="1.8.1", tag="android-v1.8.1", text="说明")
+        new_ok = dict(latestVersion="1.8.1", downloadUrl=ota.download_url("1.8.1"), changelog="说明")
+        new_bad = dict(latestVersion="1.8.1", downloadUrl=ota.legacy_url("1.8.1"), changelog="说明")
+        with patch.object(release, "urlopen", side_effect=fake_open(new_ok)):
+            release.verify_ota(new_data, "https://api.example.com")
+        with patch.object(release, "urlopen", side_effect=fake_open(new_bad)):
+            with self.assertRaisesRegex(ValueError, "OTA mismatch"):
+                release.verify_ota(new_data, "https://api.example.com")
+
+    def test_ota_python36_syntax_and_api_compliance(self):
+        import ast
+        src = Path(ota.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src, feature_version=(3, 6))
+        self.assertNotIn("from __future__ import annotations", src)
+        for forbidden in (".removeprefix(", ".removesuffix(", "text=", "capture_output="):
+            self.assertNotIn(forbidden, src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+                self.assertNotIn(node.value.id, ("list", "dict", "set", "tuple"))
 
     def test_failed_ota_restores_original(self):
         old = "KIRASTREAM_LATEST_APP_VERSION=1.5.11\n"
@@ -153,8 +249,13 @@ class ReleaseTests(unittest.TestCase):
         old = "KIRASTREAM_LATEST_APP_VERSION=1.5.11\nKEEP=yes\n"
         result = ota.render(old, "1.5.12", "说明")
         self.assertIn("KEEP=yes", result)
-        self.assertIn("releases/tag/v1.5.12", result)
+        self.assertIn(
+            "https://github.com/red060324/kirastream/releases/download/android-v1.5.12/KiraStream-android-v1.5.12.apk",
+            result,
+        )
         self.assertEqual(result, ota.render(result, "1.5.12", "说明"))
+        with self.assertRaises(ValueError):
+            ota.download_url("1.5.12\nEVIL=1")
         with self.assertRaises(ValueError):
             ota.render(result, "1.5.11", "旧版")
         with self.assertRaises(ValueError):

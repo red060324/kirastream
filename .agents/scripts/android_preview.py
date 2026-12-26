@@ -62,7 +62,7 @@ def create():
     tag = r.latest()
     data = snapshot(pr, base, tag, r.metadata(tag))
     Path(FILE).write_text(json.dumps(data, ensure_ascii=False, sort_keys=True))
-    r.summary(f"PR {number} · v{data['version']} · {data['aggregate']}")
+    r.summary(f"PR {number} · {r.android_tag(data['version'])} · {data['aggregate']}")
     r.summary("\n".join("- " + row for row in data["changes"]))
 
 

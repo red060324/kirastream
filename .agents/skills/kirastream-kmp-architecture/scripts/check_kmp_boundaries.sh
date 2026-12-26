@@ -70,6 +70,27 @@ for mod_dir in apps/android/core-*; do
   fi
 done
 
+if [ -d "apps/android/desktop-shared" ]; then
+  # 5. Verify :desktop-shared production sources stay strictly OS-agnostic and never depend on platform shells
+  if [ -d "apps/android/desktop-shared/src/main" ]; then
+    FORBIDDEN_DESKTOP_SHARED='^import[[:space:]]+(com\.sun\.jna\.platform\.win32\.|com\.apple\.|android\.|androidx\.(activity|appcompat|core|fragment|lifecycle|media3|navigation|palette|room|sqlite|webkit|work)\.)|libmpv-2\.dll|libmpv\.dylib'
+    matches="$(grep -RInE "$FORBIDDEN_DESKTOP_SHARED" "apps/android/desktop-shared/src/main" 2>/dev/null || true)"
+    if [ -n "$matches" ]; then
+      echo "❌ Forbidden OS-specific import or hardcoded native library name in desktop-shared/src/main:"
+      echo "$matches"
+      FAIL=1
+    fi
+  fi
+  if [ -f "apps/android/desktop-shared/build.gradle.kts" ]; then
+    shell_deps="$(grep -nE 'project\(":(desktop-macos|desktop-windows|app)"\)' "apps/android/desktop-shared/build.gradle.kts" || true)"
+    if [ -n "$shell_deps" ]; then
+      echo "❌ Forbidden platform shell dependency in desktop-shared/build.gradle.kts:"
+      echo "$shell_deps"
+      FAIL=1
+    fi
+  fi
+fi
+
 if [ "$FAIL" -ne 0 ]; then
   echo "❌ KMP architecture boundary check failed."
   exit 1

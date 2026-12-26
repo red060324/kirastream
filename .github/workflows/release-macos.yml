@@ -1,0 +1,205 @@
+name: Release macOS DMG
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Semantic version without prefix, MAJOR >= 1 for macOS DMG (e.g. 1.0.0)"
+        required: true
+        type: string
+      mode:
+        description: "unsigned-dmg (zero-secret Compose Desktop DMG) or notarized-dmg (protected preflight placeholder)"
+        required: true
+        default: unsigned-dmg
+        type: choice
+        options:
+          - unsigned-dmg
+          - notarized-dmg
+      publish_release:
+        description: "Publish non-latest GitHub Release macos-v<version> (main only)"
+        required: false
+        default: false
+        type: boolean
+      notes:
+        description: "Optional plain-text release notes"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kirastream-macos-release
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Preflight macOS Release Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.gate.outputs.tag }}
+      version: ${{ steps.gate.outputs.version }}
+      mode: ${{ steps.gate.outputs.mode }}
+      publish_release: ${{ steps.gate.outputs.publish_release }}
+      allow_protected: ${{ steps.gate.outputs.allow_protected }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate inputs, readiness, main HEAD, tag, and protected environment
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          python3 -B .agents/scripts/platform_release.py preflight \
+            --platform macos \
+            --version "$INPUT_VERSION" \
+            --mode "$INPUT_MODE" \
+            --publish-release "$INPUT_PUBLISH_RELEASE"
+
+  build-unsigned-dmg:
+    name: Build Unsigned macOS DMG
+    needs: preflight
+    if: needs.preflight.outputs.mode == 'unsigned-dmg'
+    runs-on: macos-15
+    timeout-minutes: 45
+    outputs:
+      artifact_name: ${{ steps.checksum.outputs.artifact_name }}
+      sha256: ${{ steps.checksum.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build Compose Desktop macOS DMG
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          pushd apps/android >/dev/null
+          gradle -Pkirastream.desktopOnly=true :desktop-macos:packageDmg "-PKIRASTREAM_VERSION_NAME=$VERSION" --no-daemon
+          popd >/dev/null
+          DMG_FILES=()
+          while IFS= read -r line; do
+            DMG_FILES+=("$line")
+          done < <(find apps/android/desktop-macos/build/compose/binaries -type f -name '*.dmg' | sort)
+          if [ "${#DMG_FILES[@]}" -ne 1 ]; then
+            echo "ERROR: expected exactly 1 .dmg artifact, found ${#DMG_FILES[@]}" >&2
+            exit 1
+          fi
+          test -s "${DMG_FILES[0]}"
+          OUT_DIR="$RUNNER_TEMP/out"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+          cp "${DMG_FILES[0]}" "$OUT_DIR/KiraStream-${TAG}-arm64.dmg"
+
+      - name: Generate SHA-256 checksum
+        id: checksum
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 -B .agents/scripts/platform_release.py sha256 \
+            "$RUNNER_TEMP/out/KiraStream-${TAG}-arm64.dmg"
+
+      - name: Upload unsigned DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-assets
+          path: |
+            ${{ runner.temp }}/out/KiraStream-${{ needs.preflight.outputs.tag }}-arm64.dmg
+            ${{ runner.temp }}/out/KiraStream-${{ needs.preflight.outputs.tag }}-arm64.dmg.sha256
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Non-Latest macOS GitHub Release
+    needs: [preflight, build-unsigned-dmg]
+    if: needs.preflight.outputs.publish_release == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download built DMG artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-release-assets
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Re-check main HEAD and tag uniqueness, verify checksum, and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          ARTIFACT_NAME: ${{ needs.build-unsigned-dmg.outputs.artifact_name }}
+          EXPECTED_SHA256: ${{ needs.build-unsigned-dmg.outputs.sha256 }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          python3 -B .agents/scripts/platform_release.py recheck-publish --tag "$TAG"
+          ASSET="$RUNNER_TEMP/release-assets/$ARTIFACT_NAME"
+          python3 -B .agents/scripts/platform_release.py verify-sha256 \
+            "$ASSET" \
+            --expected "$EXPECTED_SHA256"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.txt"
+          if [ -n "$INPUT_NOTES" ]; then
+            printf '%s\n' "$INPUT_NOTES" > "$NOTES_FILE"
+          else
+            printf 'Unsigned macOS arm64 DMG build %s (non-latest release).\n' "$TAG" > "$NOTES_FILE"
+          fi
+          python3 -B .agents/scripts/platform_release.py publish \
+            --tag "$TAG" \
+            --sha "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes-file "$NOTES_FILE" \
+            "$ASSET" "${ASSET}.sha256"
+
+  publish-notarized-dmg:
+    name: Protected macOS Notarization Preflight Placeholder
+    needs: preflight
+    if: needs.preflight.outputs.allow_protected == 'true' && needs.preflight.outputs.mode == 'notarized-dmg' && github.ref == 'refs/heads/main'
+    environment: macos-production
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify Apple Developer ID secrets and fail-closed until notarization is wired
+        env:
+          MACOS_DEV_ID_P12_BASE64: ${{ secrets.MACOS_DEV_ID_P12_BASE64 }}
+          MACOS_DEV_ID_PASSWORD: ${{ secrets.MACOS_DEV_ID_PASSWORD }}
+          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${MACOS_DEV_ID_P12_BASE64:?missing MACOS_DEV_ID_P12_BASE64}"
+          : "${MACOS_DEV_ID_PASSWORD:?missing MACOS_DEV_ID_PASSWORD}"
+          : "${MACOS_NOTARY_APPLE_ID:?missing MACOS_NOTARY_APPLE_ID}"
+          : "${MACOS_NOTARY_TEAM_ID:?missing MACOS_NOTARY_TEAM_ID}"
+          : "${MACOS_NOTARY_PASSWORD:?missing MACOS_NOTARY_PASSWORD}"
+          python3 -B .agents/scripts/platform_release.py protected-placeholder \
+            --platform macos --mode notarized-dmg

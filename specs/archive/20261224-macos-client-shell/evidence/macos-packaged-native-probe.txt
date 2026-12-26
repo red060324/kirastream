@@ -1,0 +1,30 @@
+# Isolated Probe: jpackage .app Embedding Custom Swift/JNI dylib + QuickJS Native Runtime
+Date: 2026-12-24
+Environment: macOS 26.6.2 arm64, OpenJDK 17.0.21.1 (Homebrew), Gradle 9.9.4, Compose Multiplatform 1.7.3
+
+## 1. Configuration Tested
+- `appResourcesRootDir.set(project.layout.projectDirectory.dir("resources"))` containing `resources/macos-arm64/libkira_swift_core.dylib` (56 KB) and `libkira_jni_bridge.dylib` (33 KB, `@loader_path` rpath).
+- Dependency: `io.github.dokar3:quickjs-kt:1.0.0-alpha13` + `kotlinx-coroutines-core:1.10.1`.
+- `macOS { bundleID = "io.github.red060324.kirastream.nativeprobe"; minimumSystemVersion = "13.0" }`.
+
+## 2. Build, Metadata & Code Signing Verification
+Command:
+  gradle createDistributable -Pcompose.desktop.packaging.checkJdkVendor=false --no-daemon
+  grep -A1 LSMinimumSystemVersion KiraNativeProbe.app/Contents/Info.plist
+  codesign --verify --deep --strict --verbose=2 KiraNativeProbe.app
+Actual Observations:
+- BUILD SUCCESSFUL in 12s
+- `Info.plist`: `<key>LSMinimumSystemVersion</key><string>13.0</string>` (matches `-target arm64-apple-macosx13.0` dylib deployment target)
+- `codesign --verify --deep --strict`:
+  `KiraNativeProbe.app: valid on disk`
+  `KiraNativeProbe.app: satisfies its Designated Requirement`
+
+## 3. Packaged Binary Execution Smoke Test (Under Hardened Runtime Ad-Hoc Signature)
+Command:
+  KiraNativeProbe.app/Contents/MacOS/KiraNativeProbe
+Actual Observations:
+- `RESOURCES_DIR=.../KiraNativeProbe.app/Contents/app/resources`
+- `JNI_LIB_EXISTS=true`
+- `CUSTOM_DYLIB_LOADED=true` (both `libkira_jni_bridge.dylib` and `@loader_path/libkira_swift_core.dylib` loaded via `System.load`)
+- `PACKAGED_QUICKJS_EVAL=42` (`QuickJs.create(Dispatchers.Default)` extracted native library and evaluated JS cleanly inside packaged `.app`)
+- Scope Boundary: Tested with ad-hoc signing (`flags=0x10002(adhoc,runtime)`); Apple Developer ID + notarization (`notarytool`) entitlements (`com.apple.security.cs.allow-jit` / `disable-library-validation`) remain unverified without Apple developer certificates.
