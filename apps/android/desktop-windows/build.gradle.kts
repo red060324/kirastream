@@ -50,7 +50,7 @@ val prepareWindowsLibmpv = tasks.register("prepareWindowsLibmpv") {
     val expectedShaOverride = providers.gradleProperty("kirastream.winLibmpvSha256").orNull
     val cacheDir = layout.buildDirectory.dir("libmpv-win-cache").get().asFile
     val outDir = nativeWindowsResourcesDir.get().asFile.resolve("native")
-    outputs.dir(outDir)
+    outputs.file(outDir.resolve("libmpv-2.dll"))
 
     doLast {
         val osName = System.getProperty("os.name").orEmpty().lowercase()
@@ -100,9 +100,7 @@ val prepareWindowsWebView2Sdk = tasks.register("prepareWindowsWebView2Sdk") {
     val expectedShaOverride = providers.gradleProperty("kirastream.webView2Sha256").orNull
     val cacheDir = layout.buildDirectory.dir("webview2-cache").get().asFile
     val sdkOut = webView2ExtractDir.get().asFile
-    val licenseOut = nativeCommonResourcesDir.get().asFile.resolve("THIRD_PARTY_LICENSES")
     outputs.dir(sdkOut)
-    outputs.dir(licenseOut)
 
     doLast {
         cacheDir.mkdirs()
@@ -142,11 +140,7 @@ val prepareWindowsWebView2Sdk = tasks.register("prepareWindowsWebView2Sdk") {
 
         check(sdkOut.resolve("build/native/include/WebView2.h").isFile) { "WebView2.h missing in SDK" }
         check(sdkOut.resolve("build/native/x64/WebView2LoaderStatic.lib").isFile) { "WebView2LoaderStatic.lib missing in SDK" }
-
-        licenseOut.mkdirs()
-        val sdkLicense = sdkOut.resolve("LICENSE.txt")
-        check(sdkLicense.isFile) { "LICENSE.txt missing in WebView2 NuGet package" }
-        sdkLicense.copyTo(licenseOut.resolve("WebView2-SDK-License.txt"), overwrite = true)
+        check(sdkOut.resolve("LICENSE.txt").isFile) { "LICENSE.txt missing in WebView2 NuGet package" }
     }
 }
 
@@ -160,7 +154,7 @@ val buildWindowsWebView2Sniffer = tasks.register("buildWindowsWebView2Sniffer") 
     val sdkDir = webView2ExtractDir.get().asFile
     val outDir = nativeWindowsResourcesDir.get().asFile.resolve("native")
     inputs.dir(nativeSrcDir)
-    outputs.dir(outDir)
+    outputs.file(outDir.resolve("kira-webview2-sniffer.exe"))
 
     doLast {
         val osName = System.getProperty("os.name").orEmpty().lowercase()
@@ -193,8 +187,12 @@ val buildWindowsWebView2Sniffer = tasks.register("buildWindowsWebView2Sniffer") 
 
 val copyWindowsLicenses = tasks.register<Copy>("copyWindowsLicenses") {
     group = "windows-native"
-    description = "Copies LGPL-2.1.txt and THIRD_PARTY_NOTICES.txt into packaged app resources."
+    description = "Copies LGPL-2.1.txt, THIRD_PARTY_NOTICES.txt, and WebView2-SDK-License.txt into packaged app resources."
+    dependsOn(prepareWindowsWebView2Sdk)
     from(layout.projectDirectory.dir("licenses"))
+    from(webView2ExtractDir.map { it.file("LICENSE.txt") }) {
+        rename { "WebView2-SDK-License.txt" }
+    }
     into(nativeCommonResourcesDir.map { it.dir("THIRD_PARTY_LICENSES") })
 }
 
@@ -285,6 +283,10 @@ tasks.withType<Test>().configureEach {
     systemProperty("kira.app.version", winAppVersion)
     systemProperty("kirastream.windows.nativeResourcesDir", nativeWindowsResourcesDir.get().asFile.absolutePath)
     systemProperty("kirastream.windows.commonResourcesDir", nativeCommonResourcesDir.get().asFile.absolutePath)
+    systemProperty("kira.runRealWebView2Test", System.getProperty("kira.runRealWebView2Test") ?: "false")
+    System.getProperty("kira.webview2.sniffer.path")?.takeIf { it.isNotBlank() }?.let { snifferPath ->
+        systemProperty("kira.webview2.sniffer.path", snifferPath)
+    }
 }
 
 fun downloadToFile(url: String, dest: File) {

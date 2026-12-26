@@ -255,13 +255,16 @@ bool isolateProtocolOutputAndRedirectStdToNul() {
         FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if (hNul != INVALID_HANDLE_VALUE) {
-        SetStdHandle(STD_OUTPUT_HANDLE, hNul);
-        SetStdHandle(STD_ERROR_HANDLE, hNul);
         int nulFd = _open_osfhandle(reinterpret_cast<intptr_t>(hNul), _O_WRONLY);
         if (nulFd >= 0) {
             _dup2(nulFd, 1);
             _dup2(nulFd, 2);
             _close(nulFd);
+            SetStdHandle(STD_OUTPUT_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(1)));
+            SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(2)));
+        } else {
+            SetStdHandle(STD_OUTPUT_HANDLE, hNul);
+            SetStdHandle(STD_ERROR_HANDLE, hNul);
         }
     }
     return true;
@@ -283,43 +286,8 @@ void attachNonInheritableKillOnCloseJobObject() {
 }
 
 // -----------------------------------------------------------------------------
-// Minimal COM Helpers (Zero WRL/WIL Dependency)
+// Minimal COM Helpers (Zero WRL/WIL Dependency; uses __uuidof to avoid LNK2001)
 // -----------------------------------------------------------------------------
-
-template <typename Interface, typename Fn>
-class CallbackImpl final : public Interface {
-public:
-    explicit CallbackImpl(Fn fn) : fn_(std::move(fn)) {}
-    ~CallbackImpl() = default;
-
-    ULONG STDMETHODCALLTYPE AddRef() override {
-        return static_cast<ULONG>(++refCount_);
-    }
-    ULONG STDMETHODCALLTYPE Release() override {
-        ULONG remaining = static_cast<ULONG>(--refCount_);
-        if (remaining == 0) delete this;
-        return remaining;
-    }
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == __uuidof(Interface)) {
-            *ppv = static_cast<Interface*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *ppv = nullptr;
-        return E_NOINTERFACE;
-    }
-
-    template <typename... Args>
-    HRESULT invokeImpl(Args&&... args) {
-        return fn_(std::forward<Args>(args)...);
-    }
-
-private:
-    std::atomic<long> refCount_{1};
-    Fn fn_;
-};
 
 // Concrete callback adapters matching WebView2 IDL Invoke signatures
 class EnvCompletedHandler final : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
@@ -334,7 +302,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler) {
+        if (riid == IID_IUnknown || riid == __uuidof(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler)) {
             *ppv = static_cast<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*>(this);
             AddRef();
             return S_OK;
@@ -361,7 +329,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler) {
+        if (riid == IID_IUnknown || riid == __uuidof(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler)) {
             *ppv = static_cast<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler*>(this);
             AddRef();
             return S_OK;
@@ -388,7 +356,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2WebMessageReceivedEventHandler) {
+        if (riid == IID_IUnknown || riid == __uuidof(ICoreWebView2WebMessageReceivedEventHandler)) {
             *ppv = static_cast<ICoreWebView2WebMessageReceivedEventHandler*>(this);
             AddRef();
             return S_OK;
@@ -415,7 +383,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2FrameWebMessageReceivedEventHandler) {
+        if (riid == IID_IUnknown || riid == __uuidof(ICoreWebView2FrameWebMessageReceivedEventHandler)) {
             *ppv = static_cast<ICoreWebView2FrameWebMessageReceivedEventHandler*>(this);
             AddRef();
             return S_OK;
@@ -442,7 +410,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2FrameCreatedEventHandler) {
+        if (riid == IID_IUnknown || riid == __uuidof(ICoreWebView2FrameCreatedEventHandler)) {
             *ppv = static_cast<ICoreWebView2FrameCreatedEventHandler*>(this);
             AddRef();
             return S_OK;
@@ -469,7 +437,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2WebResourceRequestedEventHandler) {
+        if (riid == IID_IUnknown || riid == __uuidof(ICoreWebView2WebResourceRequestedEventHandler)) {
             *ppv = static_cast<ICoreWebView2WebResourceRequestedEventHandler*>(this);
             AddRef();
             return S_OK;
@@ -496,7 +464,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2NavigationStartingEventHandler) {
+        if (riid == IID_IUnknown || riid == __uuidof(ICoreWebView2NavigationStartingEventHandler)) {
             *ppv = static_cast<ICoreWebView2NavigationStartingEventHandler*>(this);
             AddRef();
             return S_OK;
@@ -522,7 +490,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2NewWindowRequestedEventHandler) {
+        if (riid == IID_IUnknown || riid == __uuidof(ICoreWebView2NewWindowRequestedEventHandler)) {
             *ppv = static_cast<ICoreWebView2NewWindowRequestedEventHandler*>(this);
             AddRef();
             return S_OK;
@@ -548,7 +516,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2DownloadStartingEventHandler) {
+        if (riid == IID_IUnknown || riid == __uuidof(ICoreWebView2DownloadStartingEventHandler)) {
             *ppv = static_cast<ICoreWebView2DownloadStartingEventHandler*>(this);
             AddRef();
             return S_OK;
@@ -577,7 +545,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2PermissionRequestedEventHandler) {
+        if (riid == IID_IUnknown || riid == __uuidof(ICoreWebView2PermissionRequestedEventHandler)) {
             *ppv = static_cast<ICoreWebView2PermissionRequestedEventHandler*>(this);
             AddRef();
             return S_OK;
@@ -604,7 +572,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2GetCookiesCompletedHandler) {
+        if (riid == IID_IUnknown || riid == __uuidof(ICoreWebView2GetCookiesCompletedHandler)) {
             *ppv = static_cast<ICoreWebView2GetCookiesCompletedHandler*>(this);
             AddRef();
             return S_OK;
@@ -632,7 +600,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2EnvironmentOptions) {
+        if (riid == IID_IUnknown || riid == __uuidof(ICoreWebView2EnvironmentOptions)) {
             *ppv = static_cast<ICoreWebView2EnvironmentOptions*>(this);
             AddRef();
             return S_OK;
@@ -955,7 +923,7 @@ void completeWithMediaCandidate(
     ICoreWebView2_2* webview2 = nullptr;
     ICoreWebView2CookieManager* cookieMgr = nullptr;
     if (session->webview &&
-        SUCCEEDED(session->webview->QueryInterface(IID_ICoreWebView2_2, reinterpret_cast<void**>(&webview2))) &&
+        SUCCEEDED(session->webview->QueryInterface(__uuidof(ICoreWebView2_2), reinterpret_cast<void**>(&webview2))) &&
         webview2 != nullptr) {
         if (SUCCEEDED(webview2->get_CookieManager(&cookieMgr)) && cookieMgr != nullptr) {
             std::wstring targetW = utf8ToWide(cookieTarget);
@@ -1220,7 +1188,7 @@ int runSniffMode() {
 
             // Force audio mute via ICoreWebView2_8::put_IsMuted(TRUE)
             ICoreWebView2_8* wv8 = nullptr;
-            if (SUCCEEDED(wv->QueryInterface(IID_ICoreWebView2_8, reinterpret_cast<void**>(&wv8))) && wv8) {
+            if (SUCCEEDED(wv->QueryInterface(__uuidof(ICoreWebView2_8), reinterpret_cast<void**>(&wv8))) && wv8) {
                 wv8->put_IsMuted(TRUE);
                 wv8->Release();
             }
@@ -1236,7 +1204,7 @@ int runSniffMode() {
                 settings->put_AreDefaultContextMenusEnabled(FALSE);
                 if (!rawSession->req.userAgent.empty()) {
                     ICoreWebView2Settings2* settings2 = nullptr;
-                    if (SUCCEEDED(settings->QueryInterface(IID_ICoreWebView2Settings2, reinterpret_cast<void**>(&settings2))) && settings2) {
+                    if (SUCCEEDED(settings->QueryInterface(__uuidof(ICoreWebView2Settings2), reinterpret_cast<void**>(&settings2))) && settings2) {
                         std::wstring uaW = utf8ToWide(rawSession->req.userAgent);
                         settings2->put_UserAgent(uaW.c_str());
                         settings2->Release();
@@ -1289,7 +1257,7 @@ int runSniffMode() {
             // Child <iframe> support via ICoreWebView2_4::add_FrameCreated -> ICoreWebView2Frame2::add_WebMessageReceived
             // Plus DownloadStarting blocking via ICoreWebView2_4::add_DownloadStarting
             ICoreWebView2_4* wv4 = nullptr;
-            if (SUCCEEDED(wv->QueryInterface(IID_ICoreWebView2_4, reinterpret_cast<void**>(&wv4))) && wv4) {
+            if (SUCCEEDED(wv->QueryInterface(__uuidof(ICoreWebView2_4), reinterpret_cast<void**>(&wv4))) && wv4) {
                 auto* dlHandler = new DownloadStartingHandler();
                 wv4->add_DownloadStarting(dlHandler, &tok);
                 dlHandler->Release();
@@ -1300,7 +1268,7 @@ int runSniffMode() {
                     if (SUCCEEDED(args->get_Frame(&frame)) && frame) {
                         rawSession->childFrames.push_back(frame); // Keep ref until cleanup
                         ICoreWebView2Frame2* frame2 = nullptr;
-                        if (SUCCEEDED(frame->QueryInterface(IID_ICoreWebView2Frame2, reinterpret_cast<void**>(&frame2))) && frame2) {
+                        if (SUCCEEDED(frame->QueryInterface(__uuidof(ICoreWebView2Frame2), reinterpret_cast<void**>(&frame2))) && frame2) {
                             EventRegistrationToken fTok{};
                             auto* fMsgHandler = new FrameMessageHandler([rawSession](ICoreWebView2Frame*, ICoreWebView2WebMessageReceivedEventArgs* fArgs) -> HRESULT {
                                 if (!fArgs) return S_OK;
@@ -1364,8 +1332,8 @@ int runSniffMode() {
             if (!rawSession->req.referer.empty() && rawSession->env) {
                 ICoreWebView2Environment2* env2 = nullptr;
                 ICoreWebView2_2* wv2 = nullptr;
-                if (SUCCEEDED(rawSession->env->QueryInterface(IID_ICoreWebView2Environment2, reinterpret_cast<void**>(&env2))) && env2 &&
-                    SUCCEEDED(wv->QueryInterface(IID_ICoreWebView2_2, reinterpret_cast<void**>(&wv2))) && wv2) {
+                if (SUCCEEDED(rawSession->env->QueryInterface(__uuidof(ICoreWebView2Environment2), reinterpret_cast<void**>(&env2))) && env2 &&
+                    SUCCEEDED(wv->QueryInterface(__uuidof(ICoreWebView2_2), reinterpret_cast<void**>(&wv2))) && wv2) {
                     std::wstring headersW = L"Referer: " + utf8ToWide(rawSession->req.referer) + L"\r\n";
                     ICoreWebView2WebResourceRequest* navReq = nullptr;
                     if (SUCCEEDED(env2->CreateWebResourceRequest(targetUrlW.c_str(), L"GET", nullptr, headersW.c_str(), &navReq)) && navReq) {

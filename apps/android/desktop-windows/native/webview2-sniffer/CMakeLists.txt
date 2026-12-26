@@ -30,6 +30,7 @@ target_compile_definitions(kira-webview2-sniffer PRIVATE
     _UNICODE
     NOMINMAX
     WIN32_LEAN_AND_MEAN
+    _CRT_SECURE_NO_WARNINGS
 )
 
 if(MSVC)

@@ -65,7 +65,7 @@ jobs:
         working-directory: apps/android
         shell: pwsh
         run: |
-          gradle -Pkirastream.desktopOnly=true `
+          gradle "-Pkirastream.desktopOnly=true" `
             :core-common:desktopTest `
             :core-anime:desktopTest `
             :core-music:desktopTest `
@@ -77,7 +77,7 @@ jobs:
         working-directory: apps/android
         shell: pwsh
         run: |
-          gradle -Pkirastream.desktopOnly=true :desktop-windows:prepareWindowsNativeResources --no-daemon
+          gradle "-Pkirastream.desktopOnly=true" :desktop-windows:prepareWindowsNativeResources --no-daemon
 
       - name: Verify kira-webview2-sniffer.exe static linking via dumpbin /dependents
         shell: pwsh
@@ -122,25 +122,26 @@ jobs:
         shell: pwsh
         run: |
           $exe = (Resolve-Path "desktop-windows/build/windows-native-resources/windows-x64/native/kira-webview2-sniffer.exe").Path
-          gradle -Pkirastream.desktopOnly=true :desktop-windows:test `
+          gradle "-Pkirastream.desktopOnly=true" :desktop-windows:test `
             --tests "*WindowsWebView2RealIntegrationTest*" `
             "-Dkira.webview2.sniffer.path=$exe" `
             "-Dkira.runRealWebView2Test=true" `
+            --rerun-tasks `
             --no-daemon
 
       - name: Build v1.0.0 Distributable, Portable ZIP, and MSI + Run Trimmed --smoke-check
         working-directory: apps/android
         shell: pwsh
         run: |
-          gradle -Pkirastream.desktopOnly=true `
+          gradle "-Pkirastream.desktopOnly=true" `
             :desktop-windows:createDistributable `
             :desktop-windows:packageWindowsPortableZip `
             :desktop-windows:packageMsi `
-            -PKIRASTREAM_VERSION_NAME=1.0.0 `
+            "-PKIRASTREAM_VERSION_NAME=1.0.0" `
             --no-daemon
 
           $appDir = "desktop-windows/build/compose/binaries/main/app/KiraStream"
-          $appExe = Join-Path $appDir "KiraStream.exe"
+          $appExe = (Resolve-Path (Join-Path $appDir "KiraStream.exe")).Path
           if (-not (Test-Path $appExe)) { throw "Missing $appExe" }
 
           # Verify loose replaceable binaries & required licenses exist
@@ -152,10 +153,14 @@ jobs:
             throw "Missing required packaged native/license artifacts under $appDir"
           }
 
-          # Run headless trimmed-runtime --smoke-check --print-version
-          $smokeOut = (& $appExe --smoke-check --print-version) | Out-String
+          # Run headless trimmed-runtime --smoke-check --print-version (GUI exe writes report via --smoke-out)
+          $smokeFile = Join-Path $env:RUNNER_TEMP "smoke-v1.0.0.txt"
+          Remove-Item $smokeFile -ErrorAction SilentlyContinue
+          $smokeProc = Start-Process -FilePath $appExe -ArgumentList "--smoke-check", "--print-version", "--smoke-out=$smokeFile" -Wait -PassThru
+          if (-not (Test-Path $smokeFile)) { throw "--smoke-check produced no output file (exit=$($smokeProc.ExitCode))" }
+          $smokeOut = Get-Content -Raw -Path $smokeFile
           Write-Host $smokeOut
-          if ($LASTEXITCODE -ne 0) { throw "--smoke-check failed with exit=$LASTEXITCODE" }
+          if ($smokeProc.ExitCode -ne 0) { throw "--smoke-check failed with exit=$($smokeProc.ExitCode)" }
           if ($smokeOut -notmatch "KIRA_WINDOWS_SMOKE_PASSED=true") { throw "Smoke check did not pass" }
           if ($smokeOut -notmatch "KIRA_APP_VERSION=1\.0\.0") { throw "Expected version 1.0.0" }
 
@@ -165,9 +170,9 @@ jobs:
         working-directory: apps/android
         shell: pwsh
         run: |
-          gradle -Pkirastream.desktopOnly=true `
+          gradle "-Pkirastream.desktopOnly=true" `
             :desktop-windows:packageMsi `
-            -PKIRASTREAM_VERSION_NAME=1.0.1 `
+            "-PKIRASTREAM_VERSION_NAME=1.0.1" `
             --no-daemon
           Copy-Item "desktop-windows/build/compose/binaries/main/msi/KiraStream-1.0.1.msi" "$env:RUNNER_TEMP/KiraStream-1.0.1.msi" -Force
 
@@ -215,10 +220,14 @@ jobs:
             if ($installLoc) { $installedExe = Join-Path $installLoc "KiraStream.exe" }
           }
           if (-not (Test-Path $installedExe)) { throw "Installed KiraStream.exe not found" }
-          $upOut = (& $installedExe --smoke-check --print-version) | Out-String
+          $upSmokeFile = Join-Path $env:RUNNER_TEMP "smoke-v1.0.1.txt"
+          Remove-Item $upSmokeFile -ErrorAction SilentlyContinue
+          $upProc = Start-Process -FilePath $installedExe -ArgumentList "--smoke-check", "--print-version", "--smoke-out=$upSmokeFile" -Wait -PassThru
+          if (-not (Test-Path $upSmokeFile)) { throw "Upgraded --smoke-check produced no output file (exit=$($upProc.ExitCode))" }
+          $upOut = Get-Content -Raw -Path $upSmokeFile
           Write-Host $upOut
-          if ($LASTEXITCODE -ne 0 -or $upOut -notmatch "KIRA_APP_VERSION=1\.0\.1") {
-            throw "Upgraded smoke check failed: exit=$LASTEXITCODE"
+          if ($upProc.ExitCode -ne 0 -or $upOut -notmatch "KIRA_WINDOWS_SMOKE_PASSED=true" -or $upOut -notmatch "KIRA_APP_VERSION=1\.0\.1") {
+            throw "Upgraded smoke check failed: exit=$($upProc.ExitCode)"
           }
 
           # 6. Verify byte-for-byte SHA-256 preservation of user data

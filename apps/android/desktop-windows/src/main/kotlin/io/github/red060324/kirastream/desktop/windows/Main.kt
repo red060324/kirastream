@@ -37,11 +37,21 @@ fun main(args: Array<String>) {
 
     if (args.any { it == "--smoke-check" }) {
         val skipNative = args.any { it == "--skip-native" }
+        val smokeOutArg = args.firstOrNull { it.startsWith("--smoke-out=") }?.substringAfter("--smoke-out=")
         val report = WindowsSmokeCheck.run(verifyNativeBinaries = !skipNative && WindowsAppDirsAdapter.isWindowsOs())
-        if (args.any { it == "--print-version" }) {
-            println(report.appVersion)
+        val formatted = buildString {
+            if (args.any { it == "--print-version" }) {
+                appendLine(report.appVersion)
+            }
+            append(WindowsSmokeCheck.formatReport(report))
         }
-        println(WindowsSmokeCheck.formatReport(report))
+        if (!smokeOutArg.isNullOrBlank()) {
+            val outPath = java.nio.file.Paths.get(smokeOutArg).toAbsolutePath().normalize()
+            outPath.parent?.let { java.nio.file.Files.createDirectories(it) }
+            java.nio.file.Files.writeString(outPath, formatted, Charsets.UTF_8)
+        }
+        print(formatted)
+        System.out.flush()
         exitProcess(if (report.allPassed) 0 else 1)
     }
 
