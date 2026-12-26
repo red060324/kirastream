@@ -1313,7 +1313,7 @@ int runSniffMode() {
                 wv4->Release();
             }
 
-            // Network-layer interception + ad-domain filtering (fast non-blocking STA callback)
+            // Network-layer interception + ad-domain filtering + Referer injection (fast non-blocking STA callback)
             wv->AddWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
             auto* resHandler = new WebResourceHandler([rawSession](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
                 if (!args) return S_OK;
@@ -1323,6 +1323,14 @@ int runSniffMode() {
                     if (SUCCEEDED(req->get_Uri(&uriW)) && uriW) {
                         std::string uri = wideToUtf8(uriW);
                         CoTaskMemFree(uriW);
+                        if (!rawSession->req.referer.empty() && uri == rawSession->req.episodePageUrl) {
+                            ICoreWebView2HttpRequestHeaders* hdrs = nullptr;
+                            if (SUCCEEDED(req->get_Headers(&hdrs)) && hdrs) {
+                                std::wstring refW = utf8ToWide(rawSession->req.referer);
+                                hdrs->SetHeader(L"Referer", refW.c_str());
+                                hdrs->Release();
+                            }
+                        }
                         if (rawSession->req.adBlockerEnabled && isAdUrl(uri)) {
                             ICoreWebView2WebResourceResponse* blocked = nullptr;
                             if (rawSession->env &&

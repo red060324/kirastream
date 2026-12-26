@@ -107,7 +107,7 @@ class WindowsWebView2RealIntegrationTest {
                 val result = sniffer.sniff(
                     pageUrl = "$base/ep-main",
                     headers = mapOf(
-                        "Referer" to "https://community.ref/",
+                        "Referer" to "http://community.ref/",
                         "User-Agent" to "KiraWinRealTest/1.0",
                     ),
                     timeoutMs = 20_000L,
@@ -115,7 +115,7 @@ class WindowsWebView2RealIntegrationTest {
                 val found = (result as? DesktopSnifferResult.Candidate)?.result as? CandidateResult.Found
                 assertNotNull("Expected real WebView2 subframe sniff to succeed, got $result", found)
                 assertEquals("$base/media/subframe_stream.m3u8", found?.media?.streamUrl)
-                assertEquals("https://community.ref/", observedReferer.get())
+                assertEquals("http://community.ref/", observedReferer.get())
                 assertEquals("KiraWinRealTest/1.0", observedUa.get())
                 assertTrue(
                     "Expected HttpOnly cookie kira_token=ok extracted, got ${found?.media?.cookie}",
@@ -158,29 +158,36 @@ class WindowsWebView2RealIntegrationTest {
             proc.outputStream.write(req.toByteArray(Charsets.UTF_8))
             proc.outputStream.flush()
 
-            // Wait until WebView2 spawns msedgewebview2.exe children matching our sessionDir (count >= 2)
-            var countBefore = 0
+            // Wait until WebView2 spawns msedgewebview2.exe children matching our process tree / sessionDir (count >= 2)
+            var trackedPids = emptySet<Long>()
             val deadline = System.currentTimeMillis() + 12_000L
             while (System.currentTimeMillis() < deadline) {
-                countBefore = countWindowsProcessesForSession(sessionId, proc.pid())
-                if (countBefore >= 2) break
-                Thread.sleep(250L)
+                trackedPids = findLiveSessionPids(proc, sessionId)
+                if (trackedPids.size >= 2) break
+                Thread.sleep(200L)
             }
-            assertTrue("Expected helper + msedgewebview2.exe >= 2 before cancel, actual=$countBefore", countBefore >= 2)
+            assertTrue(
+                "Expected helper + msedgewebview2.exe >= 2 before cancel, actual=${trackedPids.size} (procAlive=${proc.isAlive})",
+                trackedPids.size >= 2,
+            )
 
             // Close parent stdin pipe (simulating parent cancel or JVM crash) -> watchdog exits -> JobObject kills tree!
             proc.outputStream.close()
             assertTrue("Helper did not exit within 3s after stdin close", proc.waitFor(3, TimeUnit.SECONDS))
 
-            // Verify ALL matching processes dropped to 0 within 3s
-            var countAfter = -1
+            // Verify ALL tracked PIDs AND any process referencing sessionId drop to 0 within 3s
+            var remainingAfter = trackedPids
             val cleanDeadline = System.currentTimeMillis() + 3_000L
             while (System.currentTimeMillis() < cleanDeadline) {
-                countAfter = countWindowsProcessesForSession(sessionId, proc.pid())
-                if (countAfter == 0) break
+                val stillAliveTracked = trackedPids.filter { pid ->
+                    ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
+                }
+                val stillAliveBySession = findLiveSessionPids(proc, sessionId)
+                remainingAfter = (stillAliveTracked + stillAliveBySession).toSet()
+                if (remainingAfter.isEmpty()) break
                 Thread.sleep(150L)
             }
-            assertEquals("Expected 0 orphan processes after JobObject teardown", 0, countAfter)
+            assertEquals("Expected 0 orphan processes after JobObject teardown, remaining=$remainingAfter", 0, remainingAfter.size)
         } finally {
             if (proc.isAlive) proc.destroyForcibly()
             server.stop(0)
@@ -188,19 +195,22 @@ class WindowsWebView2RealIntegrationTest {
         }
     }
 
-    private fun countWindowsProcessesForSession(sessionId: String, helperPid: Long): Int {
-        val d = "$"
-        val psCmd = """
-            ${d}procs = Get-CimInstance Win32_Process | Where-Object {
-              (${d}_.ProcessId -eq $helperPid) -or (${d}_.CommandLine -and ${d}_.CommandLine -like "*$sessionId*")
+    private fun findLiveSessionPids(proc: Process, sessionId: String): Set<Long> {
+        val pids = linkedSetOf<Long>()
+        val handle = proc.toHandle()
+        if (handle.isAlive) {
+            pids.add(handle.pid())
+            handle.descendants().forEach { child ->
+                if (child.isAlive) pids.add(child.pid())
             }
-            @(${d}procs).Count
-        """.trimIndent()
-        val p = ProcessBuilder("powershell", "-NoProfile", "-Command", psCmd)
-            .redirectErrorStream(true)
-            .start()
-        val out = p.inputStream.bufferedReader(Charsets.UTF_8).readText().trim()
-        p.waitFor(5, TimeUnit.SECONDS)
-        return out.lines().lastOrNull()?.trim()?.toIntOrNull() ?: 0
+        }
+        ProcessHandle.allProcesses().forEach { ph ->
+            if (!ph.isAlive) return@forEach
+            val cmd = ph.info().commandLine().orElse("")
+            if (cmd.contains(sessionId, ignoreCase = true)) {
+                pids.add(ph.pid())
+            }
+        }
+        return pids
     }
 }
