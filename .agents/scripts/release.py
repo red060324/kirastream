@@ -18,7 +18,41 @@ import ota
 REPO = "red060324/kirastream"
 CERT = "6a11cfb029f9468623dda05048736dcd0347c1b7fd2893b88441ef17af4fe3d8"
 BASELINE = "1.5.11"
+ANDROID_PREFIX = "android-v"
 PLAN = Path("release.json")
+
+
+def android_tag(ver):
+    ota.version(ver)
+    return ANDROID_PREFIX + ver
+
+
+def parse_android_tag(tag):
+    if not isinstance(tag, str):
+        return None
+    if tag.startswith(ANDROID_PREFIX):
+        ver, prefixed = tag[len(ANDROID_PREFIX):], True
+    elif tag.startswith("v"):
+        ver, prefixed = tag[1:], False
+    else:
+        return None
+    try:
+        ota.version(ver)
+    except ValueError:
+        return None
+    return ver, prefixed
+
+
+def asset_name(tag):
+    return f"KiraStream-{tag}.apk"
+
+
+def resolve_release_tag(data):
+    tag = data.get("tag") or android_tag(data["version"])
+    parsed = parse_android_tag(tag)
+    if not parsed or parsed[0] != data["version"]:
+        raise ValueError("release metadata mismatch")
+    return tag, parsed[1]
 
 
 def run(*args):
@@ -27,6 +61,17 @@ def run(*args):
 
 def api(path):
     return json.loads(run("gh", "api", f"repos/{REPO}/{path}"))
+
+
+def api_pages(path):
+    pages = json.loads(run("gh", "api", "--paginate", "--slurp", f"repos/{REPO}/{path}"))
+    items = []
+    for page in pages:
+        if isinstance(page, list):
+            items.extend(page)
+        else:
+            items.append(page)
+    return items
 
 
 def policy(labels):
@@ -72,20 +117,42 @@ def summary(message):
 
 
 def latest():
-    return api("releases/latest")["tag_name"]
+    candidates = []
+    for item in api_pages("releases?per_page=100"):
+        if item.get("draft") or item.get("prerelease"):
+            continue
+        tag = item.get("tag_name")
+        parsed = parse_android_tag(tag)
+        if not parsed:
+            continue
+        ver, prefixed = parsed
+        candidates.append((ota.version(ver), prefixed, tag))
+    if not candidates:
+        raise ValueError("no Android release found")
+    return max(candidates)[2]
 
 
-def metadata(tag):
-    if not tag.startswith("v"):
+def metadata(tag, *, published_sha=None):
+    parsed = parse_android_tag(tag)
+    if not parsed:
         raise ValueError("invalid release tag")
-    ota.version(tag[1:])
+    ver, _ = parsed
     if tag == "v" + BASELINE:
-        return dict(version=BASELINE, code=161)
+        return dict(version=BASELINE, code=161, tag=tag)
     data = json.loads(run("curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
                           "--max-time", "30", "--retry", "3", "--retry-all-errors",
                           f"https://github.com/{REPO}/releases/download/{tag}/release.json"))
-    if tag != "v" + data["version"] or data["sha"] != run("git", "rev-parse", tag + "^{commit}"):
+    if ver != data["version"]:
         raise ValueError("release metadata mismatch")
+    if "tag" in data and data["tag"] != tag:
+        raise ValueError("release metadata mismatch")
+    if published_sha and data["sha"] == published_sha:
+        # Publishing creates the remote tag after checkout. Check its
+        # target directly without fetching or rewriting any local ref.
+        verify_remote_tag(tag, published_sha)
+    elif data["sha"] != run("git", "rev-parse", tag + "^{commit}"):
+        raise ValueError("release metadata mismatch")
+    data["tag"] = tag
     return data
 
 
@@ -116,6 +183,15 @@ def bootstrap_check(base, head, mode):
 
 def plan():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        import android_preview
+        data, resume = android_preview.resolve()
+        PLAN.write_text(json.dumps(data, ensure_ascii=False))
+        output("version", data["version"])
+        output("code", data["code"])
+        output("ready", "true")
+        output("resume", "true" if resume else "false")
+        return
     if "pull_request" not in event and os.getenv("GITHUB_EVENT_NAME") == "push" and os.getenv("GITHUB_ACTIONS") == "true":
         from delivery_guard import guard as preflight
         import delivery
@@ -125,13 +201,14 @@ def plan():
         sha = os.environ["GITHUB_SHA"]
         old = metadata(latest())
         if old.get("sha") == sha:
-            if (old["version"], old["code"], delivery.digest(old["changes"])) != (
-                    approved["version"], approved["code"], approved["aggregate"]):
+            if (old["version"], old["code"], old["previous"], old["text"], delivery.digest(old["changes"])) != (
+                    approved["version"], approved["code"], approved["previous"],
+                    "；".join(old["changes"]), approved["aggregate"]):
                 raise ValueError("published metadata differs from approved delivery")
             data = old
             output("resume", "true")
         else:
-            rows = delivery.preview(approved, REPO, os.environ["DELIVERY_SIGNERS"])
+            rows = delivery.preview(approved, REPO, os.environ["DELIVERY_SIGNERS"], sha)
             data = dict(version=approved["version"], code=approved["code"], sha=sha,
                         previous=approved["previous"], text="；".join(rows), changes=rows)
         PLAN.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -158,36 +235,21 @@ def plan():
             output("resume", "true")
             summary(f"恢复 {tag} 公开附件验证和 OTA 同步")
             return
-    # An approved preview must not silently advance to another baseline.
-    if preview:
-        head = pr["head"]["sha"]
-        subprocess.run(["git", "merge-base", "--is-ancestor", tag, head], check=True)
+        raise ValueError("手工新发布必须核对受保护的预览审批")
+    import android_preview
+    import delivery
+    head, base = pr["head"]["sha"], pr["base"]["sha"]
+    signers = os.getenv("DELIVERY_SIGNERS", "")
+    signed = delivery.intent(head, pr["head"]["ref"], base, REPO, signers)
+    if signed:
+        delivery.require(signed["policy"] == mode and signed["notes"] == notes(pr["body"]),
+                         "PR 与签署不一致")
+        rows = delivery.preview(signed, REPO, signers, head)
     else:
-        comparison = api(f"compare/{tag}...{pr['head']['sha']}")
-        if comparison["status"] not in ("identical", "ahead"):
-            raise ValueError("PR base predates latest release")
+        rows = android_preview.snapshot(pr, base, tag, old)["changes"]
     version, code = bump(old["version"], old["code"], mode)
-    current = notes(pr["body"])
-    if not current:
-        raise ValueError("在 PR 的 ## 用户更新说明 下填写 - 开头的用户可见更新")
-    summary(f"Android · {mode} · {tag} → v{version} · versionCode {code}")
-    if preview:
-        return
-    subprocess.run(["git", "merge-base", "--is-ancestor", tag, sha], check=True)
-    previous = run("git", "rev-list", "--first-parent", "--reverse", f"{tag}..{sha}^")
-    lines = []
-    for commit in previous.splitlines():
-        prior = merged_pr(commit)
-        if prior:
-            lines.extend(notes(prior["body"]))
-    lines = list(dict.fromkeys(lines + current))
-    text = "；".join(lines)
-    ota.validate(text)
-    data = dict(version=version, code=code, sha=sha, previous=tag, text=text, changes=lines)
-    PLAN.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    output("version", version)
-    output("code", code)
-    output("ready", "true")
+    summary(f"Android · {mode} · {tag} → {android_tag(version)} · versionCode {code} · {delivery.digest(rows)}")
+    summary("\n".join("- " + line for line in rows))
 
 
 def check_certificate(certs):
@@ -219,24 +281,25 @@ def check_apk(path, data, sdk, url):
 
 def publish(data, sdk, url):
     guard(data["sha"])
-    tag = "v" + data["version"]
+    tag = android_tag(data["version"])
     if latest() != data["previous"]:
         raise ValueError("release baseline changed")
-    apk = Path(f"KiraStream-{tag}.apk")
+    apk = Path(asset_name(tag))
     apk.write_bytes(Path("apps/android/app/build/outputs/apk/release/app-release.apk").read_bytes())
     check_apk(apk, data, sdk, url)
     digest = hashlib.sha256(apk.read_bytes()).hexdigest()
     checksum = Path(str(apk) + ".sha256")
     checksum.write_text(f"{digest}  {apk.name}\n")
     data["sha256"] = digest
+    data["tag"] = tag
     PLAN.write_text(json.dumps(data, ensure_ascii=False))
     body = "\n".join("- " + line for line in data["changes"])
     # A draft can be resumed only when it belongs to this exact commit.
-    drafts = [r for r in api("releases?per_page=100") if r["tag_name"] == tag]
+    drafts = [r for r in api_pages("releases?per_page=100") if r.get("tag_name") == tag]
     if run("git", "ls-remote", "--tags", "origin", "refs/tags/" + tag):
         raise ValueError("tag already exists")
     if drafts:
-        if len(drafts) != 1 or not drafts[0]["draft"] or drafts[0]["target_commitish"] != data["sha"]:
+        if len(drafts) != 1 or not drafts[0].get("draft") or drafts[0].get("target_commitish") != data["sha"]:
             raise ValueError("conflicting release")
         run("gh", "release", "upload", tag, str(apk), str(checksum), str(PLAN), "--clobber")
     else:
@@ -257,12 +320,12 @@ def verify_remote_tag(tag, sha):
 
 
 def verify(data, sdk, url):
-    tag = "v" + data["version"]
+    tag, _ = resolve_release_tag(data)
     if latest() != tag:
         raise ValueError("not latest")
     verify_remote_tag(tag,data["sha"])
     with tempfile.TemporaryDirectory() as folder:
-        name = f"KiraStream-{tag}.apk"
+        name = asset_name(tag)
         for asset in (name, name + ".sha256"):
             run("curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
                 "--max-time", "90", "--retry", "3", "--retry-all-errors",
@@ -283,9 +346,11 @@ def verify_ota(data, url):
         with urlopen(urljoin(url.rstrip("/") + "/", path), timeout=10) as response:
             return json.load(response)
     version = data["version"]
+    _, is_prefixed = resolve_release_tag(data)
+    expected_url = ota.download_url(version) if is_prefixed else ota.legacy_url(version)
     info = get("api/v1/app/version")
     if (get("healthz")["status"] != "ok" or info["latestVersion"] != version or
-            info["downloadUrl"] != ota.URL + version or info["changelog"] != data.get("text", info["changelog"])):
+            info["downloadUrl"] != expected_url or info["changelog"] != data.get("text", info["changelog"])):
         raise ValueError("OTA mismatch")
     summary("线上健康和 OTA 通过 · " + version)
 
@@ -303,7 +368,12 @@ if __name__ == "__main__":
         verify_ota(data, url)
         sys.exit()
     data = json.loads(PLAN.read_text())
-    if cmd in ("publish","verify") and os.getenv("GITHUB_ACTIONS") == "true":
+    if cmd in ("publish", "verify") and os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        import android_preview
+        approved, resume = android_preview.resolve()
+        if approved != data or resume != (cmd == "verify"):
+            raise ValueError("手工发布输入变化")
+    elif cmd in ("publish","verify") and os.getenv("GITHUB_ACTIONS") == "true":
         from delivery_guard import guard as preflight
         import delivery
         record = preflight("android")
@@ -313,6 +383,8 @@ if __name__ == "__main__":
                 or delivery.digest(data["changes"]) != record["aggregate"]
                 or data["text"] != "；".join(data["changes"])):
             raise ValueError("release inputs changed")
+        if cmd == "publish":
+            delivery.preview(record, REPO, os.environ["DELIVERY_SIGNERS"], data["sha"])
     if cmd == "publish":
         publish(data, sdk, url)
     elif cmd == "verify":

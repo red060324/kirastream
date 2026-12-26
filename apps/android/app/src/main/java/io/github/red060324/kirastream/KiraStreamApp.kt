@@ -85,8 +85,12 @@ import io.github.red060324.kirastream.music.port.JsSandboxPort
 import io.github.red060324.kirastream.music.port.LxScriptStore
 import io.github.red060324.kirastream.music.port.MusicPlaylistStore
 import io.github.red060324.kirastream.music.port.MusicPreferences
+import io.github.red060324.kirastream.music.provider.AudioResolutionPipeline
+import io.github.red060324.kirastream.music.provider.DefaultAudioResolutionPipeline
 import io.github.red060324.kirastream.music.provider.LxScriptProvider
 import io.github.red060324.kirastream.music.provider.MusicHttpGuard
+import io.github.red060324.kirastream.music.provider.OneClickRecommendedSourceUseCase
+import io.github.red060324.kirastream.music.provider.bilibili.BilibiliAudioProvider
 import io.github.red060324.kirastream.music.provider.QuickJsSandboxAdapter
 import io.github.red060324.kirastream.ui.player.KiraMediaCache
 import io.ktor.client.HttpClient
@@ -272,15 +276,24 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
         createPlatformHttpClient(connectTimeoutMs = 10_000L, socketTimeoutMs = 15_000L)
     }
 
+    private val bilibiliApiHttpClient: HttpClient by lazy {
+        MusicHttpGuard.createCookieFreeClient()
+    }
+
+    val bilibiliAudioProvider: BilibiliAudioProvider by lazy {
+        BilibiliAudioProvider(httpClient = bilibiliApiHttpClient)
+    }
+
     val musicCatalogService: MusicCatalogService by lazy {
         MusicCatalogService(
-            listOf(
+            platforms = listOf(
                 WyCatalogPlatform(musicCatalogHttpClient),
                 TxCatalogPlatform(musicCatalogHttpClient),
                 KwCatalogPlatform(musicCatalogHttpClient),
                 KgCatalogPlatform(musicCatalogHttpClient),
                 MgCatalogPlatform(musicCatalogHttpClient),
             ),
+            extraSearchSources = listOf(bilibiliAudioProvider),
         )
     }
 
@@ -289,6 +302,24 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
             scriptStore = lxScriptStore,
             sandboxProvider = { jsSandboxPort },
             preferences = musicPreferences,
+        )
+    }
+
+    val audioResolutionPipeline: AudioResolutionPipeline by lazy {
+        DefaultAudioResolutionPipeline(
+            scriptStore = lxScriptStore,
+            scriptProvider = lxScriptProvider,
+            preferences = musicPreferences,
+            additionalProviders = listOf(bilibiliAudioProvider),
+        )
+    }
+
+    val oneClickRecommendedSourceUseCase: OneClickRecommendedSourceUseCase by lazy {
+        OneClickRecommendedSourceUseCase(
+            scriptStore = lxScriptStore,
+            scriptProvider = lxScriptProvider,
+            preferences = musicPreferences,
+            onConfigChanged = { audioResolutionPipeline.notifyConfigChanged() },
         )
     }
 
@@ -310,18 +341,27 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
             sourceProvider = lxScriptProvider,
             httpClient = MusicHttpGuard.createCookieFreeClient(),
             scope = appScope,
+            resolutionPipeline = audioResolutionPipeline,
         )
+    }
+
+    val musicStreamCache by lazy {
+        io.github.red060324.kirastream.data.music.MusicStreamCache(onlineMusicCache, okhttp3.OkHttpClient())
     }
 
     val musicPlaybackController: MusicPlaybackController by lazy {
         MusicPlaybackController(
-            sourceProvider = lxScriptProvider,
+            resolutionPipeline = audioResolutionPipeline,
             lyricsRepository = musicLyricsRepository,
             offlineManager = musicOfflineManager,
             preferences = musicPreferences,
             mediaFocusCoordinator = mediaFocusCoordinator,
             backend = ServiceBackedMusicPlayerBackend(applicationContext),
-            scope = appScope,
+            scope = CoroutineScope(appScope.coroutineContext + Dispatchers.Main.immediate),
+            queueStore = io.github.red060324.kirastream.data.music.MusicQueueStore(noBackupFilesDir, appScope),
+            streamCache = { musicStreamCache },
+            network = io.github.red060324.kirastream.data.music.unmeteredNetworks(applicationContext),
+            catalogService = musicCatalogService,
         )
     }
 
@@ -433,6 +473,10 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
                 MusicDomainId to DomainStorageBinding(
                     registration = MusicStorageRegistration,
                     streamCache = onlineMusicCache,
+                    beforeClearStream = {
+                        musicPlaybackController.clearStreamState()
+                        musicStreamCache.clear()
+                    },
                     streamEvictor = onlineMusicCacheEvictor,
                     catalogTtlCache = null,
                     imageLoader = musicImageLoader,

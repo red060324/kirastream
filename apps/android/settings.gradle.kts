@@ -21,4 +21,11 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "KiraStream"
-include(":app", ":core-common", ":core-anime", ":core-music")
+val desktopOnly = providers.gradleProperty("kirastream.desktopOnly").orNull?.toBoolean() == true
+if (!desktopOnly) {
+    include(":app", ":shared-ios")
+}
+include(":core-common", ":core-anime", ":core-music", ":desktop-shared", ":desktop-macos")
+if (file("desktop-windows/build.gradle.kts").exists()) {
+    include(":desktop-windows")
+}

@@ -1,6 +1,6 @@
 # KiraStream
 
-> Next-generation multi-platform media client (Android / iOS / macOS / Windows / Web) powered by **Go**, **Kotlin Multiplatform (KMP)**, **Jetpack Compose / Media3**, and **React 19 / Electron**.
+> Next-generation multi-platform media client (Android / iOS / macOS / Windows / Web) powered by **Go**, **Kotlin Multiplatform (KMP / CMP)**, **Jetpack Compose / Media3**, **SwiftUI**, and **React 19**.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
@@ -40,14 +40,11 @@ KiraStream separates **cloud intelligence** from **local media playback**:
   - Self-built sharded Danmaku engine (time-bucket storage, Redis hot cache, WebSocket episode rooms, AC-automaton filtering, high-energy heatmap)
   - Multi-device playback progress handoff with optimistic locking
   - AI semantic anime discovery (`pgvector` RAG) & spoiler-shield danmaku tagging
-- **Desktop Client (`apps/desktop` — Electron + React 19 + TypeScript)**
-  - Strict multi-process isolation (`contextIsolation: true`, `nodeIntegration: false`, typed `ContextBridge` IPC)
-  - Main-process `HTTP 206 Range` loopback streaming proxy with backpressure control & CORS headers (local files, WebDAV/Alist, extensible clean plugin interface)
-  - WebGL2 `Anime4K` real-time upscaling shader pipeline with split-screen comparison
-  - `OffscreenCanvas` + `Web Worker` 60fps high-density Danmaku renderer & Wasm ASS subtitle engine
-- **Multi-Platform Shared Core & Android Client (`apps/android` — KMP + Compose + Media3 + Room)**
+- **Multi-Platform Shared Core & Native/Desktop Clients (`apps/android` & `apps/ios` — KMP / CMP + Compose + SwiftUI + Media3 + Room)**
   - Business-agnostic KMP microkernel (`:core-common`) + independent vertical domain plugins (`:core-anime`, `:core-music`, and future domains)
-  - Narrow Port + constructor injection across platforms (`commonMain` -> `jvmCommonMain`/`appleMain` -> thin platform shells)
+  - Narrow Port + constructor injection across platforms (`commonMain` -> `jvmCommonMain`/`appleMain` -> thin platform shells for Android, iOS SwiftUI, and macOS/Windows Compose Multiplatform)
+- **Web Admin & Shared Contracts (`apps/admin`, `packages/shared-types` — React 19 + TypeScript)**
+  - Shared OpenAPI-aligned TypeScript DTOs (`@kirastream/shared-types`) and cloud administration console (`@kirastream/admin`)
 
 ## Quick Start
 

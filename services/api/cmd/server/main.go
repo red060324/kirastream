@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -255,6 +256,26 @@ func main() {
 	}
 	watchPartyHub := transport.NewWatchPartyHub(wpStore)
 	imageProxyHandler := transport.NewImageProxyHandler(os.Getenv("KIRASTREAM_IMAGE_PROXY_URL"), nil)
+	if dataDir != "" {
+		cacheMaxBytes := int64(transport.DefaultImageCacheMaxBytes)
+		if rawMax := strings.TrimSpace(os.Getenv("KIRASTREAM_IMAGE_CACHE_MAX_BYTES")); rawMax != "" {
+			if parsed, err := strconv.ParseInt(rawMax, 10, 64); err == nil && parsed >= 0 {
+				cacheMaxBytes = parsed
+			}
+		}
+		cacheTTL := transport.DefaultImageCacheTTL
+		if rawTTL := strings.TrimSpace(os.Getenv("KIRASTREAM_IMAGE_CACHE_TTL")); rawTTL != "" {
+			if d, err := time.ParseDuration(rawTTL); err == nil && d > 0 {
+				cacheTTL = d
+			} else if secs, err := strconv.ParseInt(rawTTL, 10, 64); err == nil && secs > 0 {
+				cacheTTL = time.Duration(secs) * time.Second
+			}
+		}
+		if imgCache := transport.NewImageDiskCache(filepath.Join(dataDir, "img-cache"), cacheMaxBytes, cacheTTL); imgCache != nil {
+			imageProxyHandler.WithDiskCache(imgCache)
+			log.Printf("[kirastream-api] Cover image disk cache enabled (dir=%s maxBytes=%d ttl=%s)", filepath.Join(dataDir, "img-cache"), cacheMaxBytes, cacheTTL)
+		}
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", transport.NewHealthHandler(serverVersion))

@@ -34,11 +34,13 @@ class GitFixture(unittest.TestCase):
         self.base = d.git("rev-parse","HEAD")
         d.git("update-ref","refs/remotes/origin/main",self.base)
         d.git("switch","-c","feat/sample")
-        Path("file").write_text("example")
-        d.git("add","file")
+        self.source = "apps/android/app/src/main/file"
+        Path(self.source).parent.mkdir(parents=True)
+        Path(self.source).write_text("example")
+        d.git("add",self.source)
         d.git("commit","-qm","fix(ui): 修复列表")
         self.args = ["delivery","--repo",REPO,"--base",self.base,"--task","sample",
-                     "--approval","a"*64,"--key",str(Path("../testkey").resolve()),"--evidence","local tests","--merge"]
+                     "--approval","a"*64,"--key",str(Path("../testkey").resolve()),"--evidence","local tests","--merge","--note","修复列表"]
         with patch("sys.argv",self.args):
             d.authorize()
         self.sha = d.git("rev-parse","HEAD")
@@ -93,14 +95,14 @@ class GitFixture(unittest.TestCase):
     def test_merged_signed_tree(self):
         sha = self.merge()
         self.assertEqual(d.merged_intent(sha,REPO,self.signers), self.signed())
-        Path("file").write_text("other")
+        Path(self.source).write_text("other")
         d.git("commit","--amend","-a","--no-edit")
         with self.assertRaises(ValueError):
             d.merged_intent("HEAD",REPO,self.signers)
 
     def test_backend_required(self):
         Path("services/api").mkdir(parents=True)
-        d.git("mv","file","services/api/file")
+        d.git("mv",self.source,"services/api/file")
         d.git("commit","-qm","rename")
         with patch("sys.argv",self.args), self.assertRaises(ValueError):
             d.authorize()
@@ -170,19 +172,21 @@ class GitFixture(unittest.TestCase):
     def test_previous_and_version(self):
         sha = self.merge()
         d.git("tag","v1.5.13",self.base)
+        Path(self.source).write_text("menu")
+        d.git("commit","-qam","menu")
         data = dict(policy="patch",previous="v1.5.13",code=164,version="1.5.14",
                     notes=["新增菜单"],base=sha,aggregate=d.digest(["修复列表","新增菜单"]))
         with patch.object(c.release,"latest",return_value="v1.5.13"),patch.object(
                 c.release,"metadata",return_value=dict(version="1.5.13",code=163)):
-            self.assertEqual(d.preview(data,REPO,self.signers),["修复列表","新增菜单"])
+            self.assertEqual(d.preview(data,REPO,self.signers,"HEAD"),["修复列表","新增菜单"])
             for mode, version in (("minor","1.6.0"),("major","2.0.0")):
                 variant = dict(data,policy=mode,version=version,notes=["修复列表","新增菜单"])
-                self.assertEqual(d.preview(variant,REPO,self.signers),["修复列表","新增菜单"])
+                self.assertEqual(d.preview(variant,REPO,self.signers,"HEAD"),["修复列表","新增菜单"])
             with self.assertRaisesRegex(ValueError,"invalid OTA text"):
-                d.preview(dict(data,notes=["字"*1200]),REPO,self.signers)
+                d.preview(dict(data,notes=["字"*1200]),REPO,self.signers,"HEAD")
             for k,v in [("code",165),("version","1.6.0"),("aggregate","wrong"),("previous","v1.5.12")]:
                 with self.assertRaises(ValueError):
-                    d.preview(dict(data,**{k:v}),REPO,self.signers)
+                    d.preview(dict(data,**{k:v}),REPO,self.signers,"HEAD")
 
 
 class ApiTests(unittest.TestCase):
@@ -381,7 +385,7 @@ class Coordination(unittest.TestCase):
         with (patch.object(c, "latest_run", side_effect=[self.run_info, None, self.run_info, failed]),
               patch.object(c.release, "merged_pr", return_value={"number": 8}),
               patch.object(d, "merged_intent", return_value={"version": "1.2.3"}),
-              patch.object(c.release, "latest", return_value="v1.2.3")):
+              patch.object(c.release, "latest", return_value="android-v1.2.3")):
             self.assertFalse(self.controller.settled())
             self.assertEqual(self.records, [])
             self.assertFalse(self.controller.settled())
@@ -578,3 +582,49 @@ class Coordination(unittest.TestCase):
         self.controller.run()
         self.assertIsNotNone(self.pr)
         self.assertEqual(self.merged,[])
+
+    def test_describe_and_settled_use_android_prefixed_tag(self):
+        _, block, label = c.describe("feat/sample", self.sha, ["apps/android/app/src/main/App.kt"],
+                                     dict(self.info, policy="patch", version="1.8.1"))
+        self.assertEqual(label, "release:patch")
+        self.assertIn("release:patch · android-v1.8.1", block)
+
+        # settled() success branch with android-v1.8.1
+        self.controller.base = "9" * 40
+        ci_run = dict(id=101, head_sha=self.controller.base, event="push",
+                      path=".github/workflows/ci.yml", status="completed", conclusion="success",
+                      head_repository=dict(full_name=REPO))
+        ecs_run = dict(id=102, head_sha=self.controller.base, event="push",
+                       path=".github/workflows/deploy-backend.yml", status="completed", conclusion="failure",
+                       head_repository=dict(full_name=REPO))
+        pr_obj = dict(number=99)
+        merged_data = dict(self.info, policy="patch", version="1.8.1")
+
+        def status_ok(run, job):
+            return "通过"
+
+        with patch.object(c, "latest_run", return_value=ci_run), \
+                patch.object(d, "paths", return_value=["apps/android/app/src/main/App.kt"]), \
+                patch.object(self.controller, "status", side_effect=status_ok), \
+                patch.object(c.release, "merged_pr", return_value=pr_obj), \
+                patch.object(d, "merged_intent", return_value=merged_data), \
+                patch.object(c.release, "latest", return_value="android-v1.8.1"), \
+                patch.object(c.release, "metadata", return_value={"sha": self.controller.base}), \
+                patch.object(self.controller, "notify") as notify:
+            self.assertTrue(self.controller.settled())
+            self.assertIn("已发布 android-v1.8.1", notify.call_args.args[2])
+            self.assertIn("/releases/tag/android-v1.8.1", notify.call_args.args[2])
+
+        # settled() failure-after-publish branch (L174): android-v1.8.1 already published while ECS failed
+        def status_ecs_fail(run, job):
+            return "失败" if run is ecs_run else "通过"
+
+        with patch.object(c, "latest_run", side_effect=[ci_run, ecs_run]), \
+                patch.object(d, "paths", return_value=["services/api/main.go"]), \
+                patch.object(self.controller, "status", side_effect=status_ecs_fail), \
+                patch.object(c.release, "merged_pr", return_value=pr_obj), \
+                patch.object(d, "merged_intent", return_value=merged_data), \
+                patch.object(c.release, "latest", return_value="android-v1.8.1"), \
+                patch.object(self.controller, "notify") as notify:
+            self.assertFalse(self.controller.settled())
+            self.assertIn("GitHub 已公开，核对 OTA 和部署，恢复原任务，勿重发", notify.call_args.args[2])

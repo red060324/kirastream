@@ -3,6 +3,7 @@ package io.github.red060324.kirastream.ui.music
 import android.app.Activity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,7 +45,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
+import androidx.compose.runtime.key
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -52,7 +56,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -75,6 +78,7 @@ import io.github.red060324.kirastream.KiraStreamApp
 import io.github.red060324.kirastream.core.domain.model.DownloadState
 import io.github.red060324.kirastream.core.domain.model.OfflineDownloadItem
 import io.github.red060324.kirastream.data.music.MusicPlaybackController
+import io.github.red060324.kirastream.data.music.MusicPlaybackUiState
 import io.github.red060324.kirastream.music.catalog.MusicCatalogService
 import io.github.red060324.kirastream.music.domain.AudioQuality
 import io.github.red060324.kirastream.music.domain.MusicDomainId
@@ -86,6 +90,7 @@ import io.github.red060324.kirastream.music.port.MusicPlaylistStore
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun MusicPlayerScreen(
     controller: MusicPlaybackController,
@@ -141,13 +146,13 @@ fun MusicPlayerScreen(
         )
     }
 
-    LaunchedEffect(state.statusNotice) {
-        val notice = state.statusNotice
-        if (!notice.isNullOrBlank()) {
-            transientBanner = notice
+    LaunchedEffect(state.statusNoticeEvent?.id) {
+        val event = state.statusNoticeEvent
+        if (event != null && event.message.isNotBlank()) {
+            transientBanner = event.message
             delay(2_600L)
             transientBanner = null
-            controller.clearStatusNotice()
+            controller.clearStatusNotice(event.id)
         }
     }
 
@@ -188,11 +193,13 @@ fun MusicPlayerScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                    .padding(vertical = 8.dp),
             ) {
                 // Top Bar: Collapse + Quality Capsule + More Menu
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
@@ -305,7 +312,19 @@ fun MusicPlayerScreen(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(vertical = 12.dp),
+                        .padding(vertical = 8.dp)
+                        .then(
+                            if (!showLyrics) {
+                                Modifier
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) { showLyrics = true }
+                                    .testTag("music_player_cover_stage")
+                            } else {
+                                Modifier
+                            },
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (showLyrics) {
@@ -313,16 +332,20 @@ fun MusicPlayerScreen(
                             lyrics = state.lyrics,
                             isLoading = state.isLyricsLoading,
                             positionMs = state.positionMs,
-                            onSeekTo = { controller.seekTo(it) },
+                            onSeekTo = { timeMs ->
+                                controller.seekTo(timeMs)
+                                if (!state.isPlaybackActiveOrLoading) {
+                                    controller.resume()
+                                }
+                            },
                             onToggleBackToCover = { showLyrics = false },
                         )
                     } else {
                         Box(
                             modifier = Modifier
+                                .padding(horizontal = 20.dp)
                                 .fillMaxWidth(0.82f)
-                                .aspectRatio(1f)
-                                .clickable { showLyrics = true }
-                                .testTag("music_player_cover_stage"),
+                                .aspectRatio(1f),
                             contentAlignment = Alignment.Center,
                         ) {
                             MusicCoverImage(
@@ -335,6 +358,12 @@ fun MusicPlayerScreen(
                         }
                     }
                 }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                ) {
 
                 // Transient notice or actionable error strip
                 val activeError = state.error
@@ -411,6 +440,26 @@ fun MusicPlayerScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        val fallbackTrack = state.fallbackPlaybackTrack
+                        if (fallbackTrack != null) {
+                            val platformLabel = fallbackTrack.platform?.displayName ?: fallbackTrack.key.sourceCode
+                            val scriptSuffix = state.fallbackScriptName?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color.White.copy(alpha = 0.14f),
+                                modifier = Modifier.testTag("music_player_fallback_badge"),
+                            ) {
+                                Text(
+                                    text = "已切至 $platformLabel$scriptSuffix",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.92f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     // Side-by-side ♥ / ＋ / ⬇
@@ -446,6 +495,10 @@ fun MusicPlayerScreen(
                             onClick = {
                                 if (track == null) return@IconButton
                                 val item = currentOfflineItem
+                                if (state.fallbackPlaybackTrack != null && item?.state != DownloadState.COMPLETED) {
+                                    transientBanner = "当前正由跨平台音源替播，离线下载仅支持原平台曲目；如需下载请通过「更多 → 换源」手动切换"
+                                    return@IconButton
+                                }
                                 scope.launch {
                                     when (item?.state) {
                                         null -> {
@@ -506,48 +559,7 @@ fun MusicPlayerScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // Progress slider
-                val totalMs = state.durationMs.coerceAtLeast(1L)
-                var dragging by remember { mutableStateOf(false) }
-                var sliderPos by remember { mutableFloatStateOf(0f) }
-                val shownFraction = if (dragging) {
-                    sliderPos
-                } else {
-                    (state.positionMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
-                }
-
-                Slider(
-                    value = shownFraction,
-                    onValueChange = {
-                        dragging = true
-                        sliderPos = it
-                    },
-                    onValueChangeFinished = {
-                        dragging = false
-                        controller.seekTo((sliderPos * totalMs).toLong())
-                    },
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = Color.White,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.28f),
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = formatTrackDuration(if (dragging) (sliderPos * totalMs).toLong() else state.positionMs),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White.copy(alpha = 0.65f),
-                    )
-                    Text(
-                        text = formatTrackDuration(state.durationMs),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White.copy(alpha = 0.65f),
-                    )
-                }
+                MusicProgress(state, controller::seekTo)
 
                 Spacer(modifier = Modifier.height(8.dp))
 
@@ -570,6 +582,10 @@ fun MusicPlayerScreen(
                     IconButton(onClick = { controller.skipPrevious() }) {
                         Icon(Icons.Rounded.SkipPrevious, contentDescription = "上一首", tint = Color.White, modifier = Modifier.size(34.dp))
                     }
+                    val showPlaySpinner = rememberDebouncedLoading(
+                        isBusy = state.isResolving || state.isBuffering,
+                        key = state.instance,
+                    )
                     Surface(
                         shape = CircleShape,
                         color = Color.White,
@@ -579,16 +595,19 @@ fun MusicPlayerScreen(
                             onClick = { controller.togglePlayPause() },
                             modifier = Modifier.testTag("music_player_play_pause"),
                         ) {
-                            if (state.isResolving || state.isBuffering) {
+                            if (showPlaySpinner) {
                                 CircularProgressIndicator(
                                     strokeWidth = 2.5.dp,
                                     color = Color(0xFF10131C),
-                                    modifier = Modifier.size(26.dp),
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .testTag("music_player_play_spinner"),
                                 )
                             } else {
+                                val activeIntent = state.isPlaybackActiveOrLoading
                                 Icon(
-                                    imageVector = if (state.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    contentDescription = if (state.isPlaying) "暂停" else "播放",
+                                    imageVector = if (activeIntent) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (activeIntent) "暂停" else "播放",
                                     tint = Color(0xFF10131C),
                                     modifier = Modifier.size(34.dp),
                                 )
@@ -601,6 +620,7 @@ fun MusicPlayerScreen(
                     IconButton(onClick = { showQueueSheet = true }) {
                         Icon(Icons.AutoMirrored.Rounded.PlaylistPlay, contentDescription = "播放队列", tint = Color.White.copy(alpha = 0.85f))
                     }
+                }
                 }
             }
 
@@ -670,12 +690,61 @@ fun MusicPlayerScreen(
                     currentIndex = state.currentIndex,
                     onSelectIndex = { idx ->
                         showQueueSheet = false
-                        controller.playQueue(state.queue, idx)
+                        controller.playQueueIndex(idx)
                     },
                     onRemoveIndex = { idx -> controller.removeFromQueue(idx) },
                     onDismiss = { showQueueSheet = false },
                 )
             }
+        }
+    }
+}
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+internal fun MusicProgress(state: MusicPlaybackUiState, onSeek: (Long, Long) -> Unit) {
+    key(state.instance) {
+        val totalMs = state.durationMs.coerceAtLeast(1L)
+        var preview by remember { mutableStateOf<Float?>(null) }
+        val shown = if (state.durationMs <= 0) 0f else preview ?: (state.positionMs.toFloat() / totalMs).coerceIn(0f, 1f)
+        val buffered = if (state.durationMs <= 0) 0f else (state.bufferedPositionMs.toFloat() / totalMs).coerceIn(0f, 1f)
+        Slider(
+            value = shown,
+            enabled = state.durationMs > 0 && !state.isResolving,
+            onValueChange = { preview = it },
+            onValueChangeFinished = {
+                preview?.let { onSeek((it * totalMs).toLong(), state.instance) }
+                preview = null
+            },
+            thumb = {
+                Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(if (preview == null) 10.dp else 15.dp).background(Color.White, CircleShape))
+                }
+            },
+            track = {
+                Canvas(Modifier.fillMaxWidth().height(3.dp)) {
+                    fun segment(fraction: Float, opacity: Float) {
+                        if (fraction > 0) drawLine(
+                            Color.White.copy(alpha = opacity), Offset(0f, center.y),
+                            Offset(size.width * fraction, center.y), size.height, StrokeCap.Round,
+                        )
+                    }
+                    segment(1f, 0.18f)
+                    segment(buffered, 0.32f)
+                    segment(shown, 1f)
+                }
+            },
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("music_seek"),
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(
+                formatTrackDuration(preview?.let { (it * totalMs).toLong() } ?: state.positionMs),
+                style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.65f),
+            )
+            Text(
+                formatTrackDuration(state.durationMs),
+                style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.65f),
+            )
         }
     }
 }

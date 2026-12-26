@@ -1,0 +1,22 @@
+# Isolated Probe: Real AVPlayer Decoding over Local HTTP 206 Range Loopback Server
+Date: 2026-12-24
+Environment: macOS 26.6.2 arm64, Apple Swift 6.3.3 (CommandLineTools), OpenJDK 17.0.21.1
+
+## 1. Setup
+- Generated synthetic 0.5-second 44.1 kHz 16-bit mono PCM WAV in memory (44-byte RIFF header + 44,100 bytes data).
+- Served via local Java `HttpServer` bound strictly to `127.0.0.1:<ephemeral>` supporting `Accept-Ranges: bytes`, `Range: bytes=start-end` -> `206 Partial Content`, and `Content-Range`.
+- Swift `AVPlayer` loaded two URLs sequentially while setting `MPNowPlayingInfoCenter.default().playbackState = .playing` and polling `AVPlayerItem.status`.
+
+## 2. Negative Control (Extensionless URL + application/octet-stream)
+- Input URL: `http://127.0.0.1:<port>/stream/tok/track_noext` (`Content-Type: application/octet-stream`)
+- Actual Observation: `AVPLAYER_NOEXT_OCTET_RESULT=-11828` (`AVError.Code.fileFormatNotRecognized`)
+- Proves: `AVPlayer` rejects extensionless loopback URLs without recognized extension/MIME; local media proxy MUST include canonical file extensions (`.mp3`, `.flac`, `.m4a`, `.wav`, `.mp4`, `.m3u8`, `.ts`) and accurate `Content-Type`.
+
+## 3. Positive Verification (Canonical Extension + HTTP 206 Range Probe)
+- Input URL: `http://127.0.0.1:<port>/stream/tok/track.wav` (`Content-Type: audio/wav`)
+- Actual Observation:
+  - `AVPLAYER_WAV_206_DURATION_MS=500` (`AVPlayerItem.status == .readyToPlay`, decoded exact 0.500s duration)
+  - `HTTP_206_RANGE_REQUESTS=4`
+  - `HTTP_BYTES_0_1_PROBES=2` (`AVPlayer` issues `Range: bytes=0-1` probe requests before fetching payload)
+  - `MPNowPlayingInfoCenter.default().playbackState` transitioned `.playing` -> `.paused` without error.
+- Scope Boundary: This probe verifies audio HTTP 206 container probing and `.readyToPlay` decoding on macOS ARM64; it does NOT yet benchmark 1080p/4K 60fps `AVPlayerItemVideoOutput` -> Skia `ImageBitmap` frame copy throughput or real HLS AES-128 playback.

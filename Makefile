@@ -1,4 +1,4 @@
-.PHONY: task-start branch-check branch-clean release-check test-lifecycle agent-check test-agent-check help infra-up infra-down test-go bench-go vet-go test-ts typecheck compliance-scan test-quick pre-merge
+.PHONY: task-start branch-check branch-clean release-check test-lifecycle agent-check test-agent-check help infra-up infra-down test-go bench-go vet-go test-ts typecheck compliance-scan test-quick pre-merge sync-icons
 
 help: ## 显示所有可用的工程与门禁命令
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -38,6 +38,9 @@ test-quick: vet-go test-go typecheck ## 快速增量自检（日常提交前）
 pre-merge: compliance-scan vet-go test-go typecheck test-ts ## PRE_MERGE 全量合入门禁
 	@echo "✅ All PRE_MERGE verification gates passed."
 
+sync-icons: ## 从单一矢量母版一键同步全平台（Android/Desktop/Admin/iOS/Web）应用图标
+	@python3 -B packages/brand/sync_brand_icons.py
+
 agent-check: ## 查看当前分支的 Spec 状态与下一步
 	@python3 -B "$(dir $(firstword $(MAKEFILE_LIST))).agents/scripts/agent_check.py"
 
@@ -75,8 +78,9 @@ branch-clean: ## 默认预览，指定 BRANCH、TIP 和 APPLY=1 执行
 release-check: ## 只读核验最新正式 APK、校验和、签名与线上 OTA
 	@python3 -B .agents/scripts/release.py check
 
-test-lifecycle: test-delivery ## 在临时仓库回归分支清理、发版和 OTA
+test-lifecycle: test-delivery ## 在临时仓库回归分支清理、发版、多端预检和 OTA
 	@python3 -B .agents/scripts/test_lifecycle.py
+	@python3 -B .agents/scripts/test_platform_release.py
 	@python3 -B .agents/scripts/test_local_branch_cleanup.py
 
 .PHONY: test-delivery

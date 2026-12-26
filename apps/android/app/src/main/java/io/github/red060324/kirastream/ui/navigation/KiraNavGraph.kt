@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -87,6 +88,7 @@ import io.github.red060324.kirastream.ui.music.MusicHubScreen
 import io.github.red060324.kirastream.ui.music.MusicPlayerScreen
 import io.github.red060324.kirastream.ui.music.MusicPlaylistDetailScreen
 import io.github.red060324.kirastream.ui.music.MusicSearchScreen
+import io.github.red060324.kirastream.ui.music.MusicSearchViewModel
 import io.github.red060324.kirastream.ui.music.MusicSourceConfigScreen
 import io.github.red060324.kirastream.ui.music.RelatedOstPreviewSheet
 import io.github.red060324.kirastream.ui.onboarding.RuleOnboardingScreen
@@ -196,7 +198,7 @@ fun KiraNavGraph(
     val miniVisibility = MiniPlayerVisibilityPolicy.evaluate(
         route = currentRoute,
         hasActiveTrack = musicState.hasActiveTrack,
-        isPlaying = musicState.isPlaying,
+        isPlaying = musicState.isPlaybackActiveOrLoading,
         dismissedWhilePlaying = musicState.dismissedWhilePlaying,
         isExclusiveForegroundActive = isExclusiveForegroundActive,
     )
@@ -409,6 +411,8 @@ fun KiraNavGraph(
                                     if (app != null) {
                                         MusicHubScreen(
                                             catalogService = app.musicCatalogService,
+                                            scriptStore = app.lxScriptStore,
+                                            oneClickUseCase = app.oneClickRecommendedSourceUseCase,
                                             onOpenSearch = { navController.navigate("music_search") { launchSingleTop = true } },
                                             onOpenSources = { navController.navigate("music_sources") { launchSingleTop = true } },
                                             onOpenDiscoverPlaylist = { sourceCode, listId ->
@@ -426,23 +430,20 @@ fun KiraNavGraph(
                                 }
                             }
                         }
-                        composable("music_search") {
-                            if (app != null) {
-                                CompositionLocalProvider(LocalDomainImageLoader provides app.musicImageLoader) {
-                                    MusicSearchScreen(
-                                        catalogService = app.musicCatalogService,
-                                        scriptStore = app.lxScriptStore,
-                                        playlistStore = app.musicPlaylistStore,
-                                        offlineManager = app.musicOfflineManager,
-                                        controller = app.musicPlaybackController,
-                                        prefillQuery = pendingMusicSearchQuery,
-                                        onConsumePrefillQuery = { pendingMusicSearchQuery = null },
-                                        onOpenSources = { navController.navigate("music_sources") { launchSingleTop = true } },
-                                        onBack = { navController.popBackStack() },
-                                    )
-                                }
-                            }
-                        }
+                        musicSearchRoute(
+                            catalogService = app?.musicCatalogService,
+                            scriptStore = app?.lxScriptStore,
+                            playlistStore = app?.musicPlaylistStore,
+                            offlineManager = app?.musicOfflineManager,
+                            controller = app?.musicPlaybackController,
+                            imageLoader = app?.musicImageLoader,
+                            prefillQuery = { pendingMusicSearchQuery },
+                            onConsumePrefillQuery = { pendingMusicSearchQuery = null },
+                            onOpenSources = { navController.navigate("music_sources") { launchSingleTop = true } },
+                            onBack = { navController.popBackStack() },
+                            resolutionPipeline = app?.audioResolutionPipeline,
+                            oneClickUseCase = app?.oneClickRecommendedSourceUseCase,
+                        )
                         composable("music_sources") {
                             if (app != null) {
                                 MusicSourceConfigScreen(
@@ -451,6 +452,8 @@ fun KiraNavGraph(
                                     catalogService = app.musicCatalogService,
                                     preferences = app.musicPreferences,
                                     onBack = { navController.popBackStack() },
+                                    oneClickUseCase = app.oneClickRecommendedSourceUseCase,
+                                    onConfigChanged = { app.audioResolutionPipeline.notifyConfigChanged() },
                                 )
                             }
                         }
@@ -716,6 +719,39 @@ fun KiraNavGraph(
                 }
             }
 
+            // Global floating music notice host (exclusive with MusicPlayerScreen)
+            if (app != null && currentRoute != "music_player") {
+                val activeNotice = musicState.statusNoticeEvent
+                LaunchedEffect(activeNotice?.id) {
+                    if (activeNotice != null) {
+                        kotlinx.coroutines.delay(2_600L)
+                        app.musicPlaybackController.clearStatusNotice(activeNotice.id)
+                    }
+                }
+                if (activeNotice != null && activeNotice.message.isNotBlank()) {
+                    val noticeBottomPad = effectiveBarHeight + effectiveMiniPlayerHeight + 12.dp
+                    androidx.compose.material3.Surface(
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(18.dp),
+                        color = androidx.compose.material3.MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.94f),
+                        tonalElevation = 4.dp,
+                        shadowElevation = 4.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 20.dp)
+                            .padding(bottom = noticeBottomPad)
+                            .testTag("music_global_notice_pill"),
+                    ) {
+                        Text(
+                            text = activeNotice.message,
+                            style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
+                            color = androidx.compose.material3.MaterialTheme.colorScheme.inverseOnSurface,
+                            maxLines = 2,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+            }
+
             // Global floating MiniPlayer overlay (Expanded or minimal text-free CollapsedHandle)
             if (app != null) {
                 MiniPlayerHostOverlay(
@@ -743,8 +779,13 @@ fun KiraNavGraph(
                     fallbackAnimeTitle = ostRequest.second,
                     catalogService = app.musicCatalogService,
                     scriptStore = app.lxScriptStore,
-                    onPlayCandidate = { selected, all ->
-                        app.musicPlaybackController.playTrack(selected, all)
+                    resolutionPipeline = app.audioResolutionPipeline,
+                    oneClickUseCase = app.oneClickRecommendedSourceUseCase,
+                    onPlayCandidate = { selected, _ ->
+                        app.musicPlaybackController.playSingleInsert(selected)
+                    },
+                    onPlayNextCandidate = { selected ->
+                        app.musicPlaybackController.playNext(selected)
                     },
                     onOpenSources = {
                         navController.navigate("music_sources") { launchSingleTop = true }
@@ -755,6 +796,60 @@ fun KiraNavGraph(
                     },
                     onDismiss = { activeOstPreview = null },
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Production route definition for `music_search`, scoping [MusicSearchViewModel] strictly to the
+ * `music_search` `NavBackStackEntry` so navigating to `music_player` and popping back retains
+ * search query, selected platform, multi-platform results, pagination state, and scroll positions,
+ * while popping `music_search` itself clears the ViewModel cleanly.
+ */
+internal fun NavGraphBuilder.musicSearchRoute(
+    catalogService: io.github.red060324.kirastream.music.catalog.MusicCatalogService?,
+    scriptStore: io.github.red060324.kirastream.music.port.LxScriptStore?,
+    playlistStore: io.github.red060324.kirastream.music.port.MusicPlaylistStore?,
+    offlineManager: io.github.red060324.kirastream.music.offline.MusicOfflineManager?,
+    controller: io.github.red060324.kirastream.data.music.MusicPlaybackController?,
+    imageLoader: coil3.ImageLoader? = null,
+    prefillQuery: () -> String? = { null },
+    onConsumePrefillQuery: () -> Unit = {},
+    onOpenSources: () -> Unit,
+    onBack: () -> Unit,
+    resolutionPipeline: io.github.red060324.kirastream.music.provider.AudioResolutionPipeline? = null,
+    oneClickUseCase: io.github.red060324.kirastream.music.provider.OneClickRecommendedSourceUseCase? = null,
+) {
+    composable("music_search") {
+        if (catalogService != null && scriptStore != null && playlistStore != null &&
+            offlineManager != null && controller != null
+        ) {
+            val vm: MusicSearchViewModel = viewModel(
+                factory = MusicSearchViewModel.factory(catalogService),
+            )
+            val content: @Composable () -> Unit = {
+                MusicSearchScreen(
+                    catalogService = catalogService,
+                    scriptStore = scriptStore,
+                    playlistStore = playlistStore,
+                    offlineManager = offlineManager,
+                    controller = controller,
+                    prefillQuery = prefillQuery(),
+                    onConsumePrefillQuery = onConsumePrefillQuery,
+                    onOpenSources = onOpenSources,
+                    onBack = onBack,
+                    resolutionPipeline = resolutionPipeline,
+                    oneClickUseCase = oneClickUseCase,
+                    viewModel = vm,
+                )
+            }
+            if (imageLoader != null) {
+                CompositionLocalProvider(LocalDomainImageLoader provides imageLoader) {
+                    content()
+                }
+            } else {
+                content()
             }
         }
     }

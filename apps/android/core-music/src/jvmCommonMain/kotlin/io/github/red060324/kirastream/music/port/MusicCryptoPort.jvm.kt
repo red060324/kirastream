@@ -104,6 +104,8 @@ private class JvmMusicCryptoPort : MusicCryptoPort {
 
 actual fun createPlatformMusicCrypto(): MusicCryptoPort = JvmMusicCryptoPort()
 
+internal actual val needsJniReanchorWorkaround: Boolean = true
+
 actual fun createSingleThreadJsDispatcher(name: String): SingleThreadJsDispatcher {
     val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, name).apply { isDaemon = true }

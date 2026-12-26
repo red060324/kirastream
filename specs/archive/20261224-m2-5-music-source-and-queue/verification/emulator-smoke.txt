@@ -1,0 +1,8 @@
+AVD Smoke Test (2026-12-24)
+AVD: medium_phone (Android 16)
+APK: apps/android/app/build/outputs/apk/debug/app-debug.apk (sha256: 9b89e9352db3d50736fc4019c6aefaa039df4c31f53285d97e5f3bfbee5cba77)
+Boot completed: 1
+adb install -r: Performing Streamed Install -> Success
+adb shell am start -n io.github.red060324.kirastream/.MainActivity -> Started cleanly (pid 2016)
+adb logcat -d -s AndroidRuntime:E -> Empty (0 uncaught exceptions / crashes)
+Emulator shutdown: OK

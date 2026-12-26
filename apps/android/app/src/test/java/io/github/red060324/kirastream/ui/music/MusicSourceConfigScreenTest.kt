@@ -473,6 +473,58 @@ class MusicSourceConfigScreenTest {
         )
     }
 
+    @Test
+    fun runningProbeIsCancelledOnReplacementRemovalAndExit() {
+        val visible = androidx.compose.runtime.mutableStateOf(true)
+        val prefs = MusicPreferences(SimpleKvStore())
+        val store = InMemoryLxScriptStore()
+        val started = java.util.concurrent.atomic.AtomicInteger()
+        val closed = java.util.concurrent.atomic.AtomicInteger()
+        val sandbox = object : JsSandboxPort by FakeUiSandbox() {
+            override suspend fun withProbeSession(
+                script: LxScriptRecord, timeoutMs: Long,
+                consume: suspend (suspend (AudioTrack, AudioQuality) -> LxPlatformProbeResult) -> Unit,
+            ) {
+                started.incrementAndGet()
+                try {
+                    kotlinx.coroutines.awaitCancellation()
+                } finally {
+                    closed.incrementAndGet()
+                }
+            }
+        }
+        val provider = LxScriptProvider(store, { sandbox }, prefs)
+        runBlocking {
+            for (id in listOf("one", "two")) {
+                store.saveScript(LxScriptRecord(
+                    id = id, metadata = LxScriptMetadata(id), rawScript = "// $id",
+                    supportedSources = listOf(LxPlatformCapability("wy", listOf(AudioQuality.Q128K))),
+                    isActive = false,
+                ), false)
+            }
+        }
+        val catalog = sampleCatalogService()
+        composeRule.setContent {
+            KiraStreamTheme {
+                if (visible.value) MusicSourceConfigScreen(store, provider, catalog, prefs, onBack = {})
+            }
+        }
+        fun probe(id: String, count: Int) {
+            val tag = "music_script_probe_$id"
+            composeRule.onNodeWithTag("music_sources_screen").performScrollToNode(hasTestTag(tag))
+            composeRule.onNodeWithTag(tag).performClick()
+            composeRule.waitUntil(3000) { started.get() == count }
+        }
+        probe("one", 1)
+        probe("two", 2)
+        composeRule.waitUntil(3000) { closed.get() == 1 }
+        runBlocking { store.deleteScript("two") }
+        composeRule.waitUntil(3000) { closed.get() == 2 }
+        probe("one", 3)
+        visible.value = false
+        composeRule.waitUntil(3000) { closed.get() == 3 }
+    }
+
     private fun sampleCatalogService(): MusicCatalogService {
         val wy = object : MusicCatalogPlatform {
             override val platform = MusicPlatform.WY

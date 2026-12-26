@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -66,6 +67,10 @@ import io.github.red060324.kirastream.music.domain.Playlist
 import io.github.red060324.kirastream.music.domain.PlaylistKind
 import io.github.red060324.kirastream.music.offline.MusicOfflineManager
 import io.github.red060324.kirastream.music.port.MusicPlaylistStore
+import io.github.red060324.kirastream.music.catalog.ExternalPlaylistDetail
+import io.github.red060324.kirastream.music.catalog.syncExternalPlaylist
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 @Composable
@@ -268,15 +273,7 @@ fun MusicPlaylistsTab(
                             } else {
                                 runCatching {
                                     val detail = catalogService.fetchExternalPlaylist(parsed.platform, parsed.playlistId)
-                                    playlistStore.importOrRefreshReadOnly(
-                                        sourceCode = parsed.platform.code,
-                                        externalPlaylistId = parsed.playlistId,
-                                        externalUrl = parsed.canonicalUrl,
-                                        name = detail.name,
-                                        coverUrl = detail.coverUrl,
-                                        tracks = detail.tracks,
-                                        syncedAtEpochMs = currentTimeMillis(),
-                                    )
+                                    playlistStore.syncExternalPlaylist(detail, currentTimeMillis(), externalUrl = parsed.canonicalUrl)
                                 }.onSuccess { imported ->
                                     feedback = "已同步「${imported.name}」(${imported.trackCount} 首)"
                                 }.onFailure { err ->
@@ -383,7 +380,8 @@ fun MusicPlaylistDetailScreen(
             ) {
                 Button(
                     enabled = pl.tracks.isNotEmpty(),
-                    onClick = { controller.playQueue(pl.tracks, 0) },
+                    onClick = { controller.playAllFromContext("playlist:${pl.id}", pl.tracks) },
+                    modifier = Modifier.testTag("playlist_play_all_btn"),
                 ) {
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(4.dp))
@@ -401,13 +399,7 @@ fun MusicPlaylistDetailScreen(
                                     statusMsg = null
                                     runCatching {
                                         val detail = catalogService.fetchExternalPlaylist(platform, extId)
-                                        playlistStore.refreshImportedPlaylist(
-                                            playlistId = pl.id,
-                                            name = detail.name,
-                                            coverUrl = detail.coverUrl,
-                                            tracks = detail.tracks,
-                                            syncedAtEpochMs = currentTimeMillis(),
-                                        )
+                                        playlistStore.syncExternalPlaylist(detail, currentTimeMillis(), existingPlaylistId = pl.id)
                                     }.onSuccess {
                                         statusMsg = "已刷新同步"
                                     }.onFailure { err ->
@@ -458,26 +450,20 @@ fun MusicPlaylistDetailScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                items(pl.tracks, key = { it.key.serialized }) { track ->
+                itemsIndexed(pl.tracks, key = { idx, track -> "$idx:${track.key.serialized}" }) { idx, track ->
                     MusicTrackListItem(
                         track = track,
                         isFavorite = track.key.serialized in favoriteKeys,
-                        onPlay = { controller.playTrack(track, pl.tracks) },
+                        onPlay = { controller.playFromContext("playlist:${pl.id}", pl.tracks, idx) },
                         onToggleFavorite = { scope.launch { playlistStore.toggleFavorite(track) } },
                         onDownload = {
                             scope.launch {
                                 offlineManager.enqueueTrack(track, controller.state.value.activeQuality)
                             }
                         },
-                        trailingExtra = if (!pl.isReadOnly) {
-                            {
-                                IconButton(
-                                    onClick = { scope.launch { playlistStore.removeTrack(pl.id, track.key) } },
-                                    modifier = Modifier.size(34.dp),
-                                ) {
-                                    Icon(Icons.Rounded.Delete, contentDescription = "移出歌单", modifier = Modifier.size(18.dp))
-                                }
-                            }
+                        onPlayNext = { controller.playNext(track) },
+                        onRemoveFromPlaylist = if (!pl.isReadOnly) {
+                            { scope.launch { playlistStore.removeTrack(pl.id, track.key) } }
                         } else {
                             null
                         },
@@ -531,13 +517,17 @@ fun MusicCollectionPreviewScreen(
     val miniPlayerPadding = LocalMiniPlayerBottomPadding.current
 
     var title by remember { mutableStateOf(if (isChart) "榜单详情" else "歌单预览") }
-    var coverUrl by remember { mutableStateOf("") }
     var tracks by remember { mutableStateOf<List<AudioTrack>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var importFeedback by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(sourceCode, collectionId, isChart) {
+    var retry by remember { mutableStateOf(0) }
+    var preview by remember(sourceCode, collectionId, isChart) { mutableStateOf<ExternalPlaylistDetail?>(null) }
+    val warning = preview?.completeness?.warning
+    LaunchedEffect(sourceCode, collectionId, isChart, retry) {
+        preview = null
+        importFeedback = null
         isLoading = true
         errorMsg = null
         val platform = MusicPlatform.fromCode(sourceCode)
@@ -551,16 +541,17 @@ fun MusicCollectionPreviewScreen(
                 val charts = runCatching { catalogService.fetchCharts(platform) }.getOrDefault(emptyList())
                 charts.firstOrNull { it.id == collectionId }?.let {
                     title = it.name
-                    coverUrl = it.coverUrl
                 }
                 tracks = catalogService.fetchChartTracks(platform, collectionId)
             } else {
                 val detail = catalogService.fetchExternalPlaylist(platform, collectionId)
+                ensureActive()
+                preview = detail
                 title = detail.name
-                coverUrl = detail.coverUrl
                 tracks = detail.tracks
             }
         }.onFailure { err ->
+            if (err is CancellationException) throw err
             errorMsg = err.message ?: "加载失败"
         }
         isLoading = false
@@ -587,12 +578,10 @@ fun MusicCollectionPreviewScreen(
             when {
                 isLoading -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
                 errorMsg != null -> {
-                    Text(
-                        text = errorMsg!!,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.align(Alignment.Center),
-                    )
+                    Column(modifier = Modifier.align(Alignment.Center)) {
+                        Text(errorMsg!!, color = MaterialTheme.colorScheme.error)
+                        TextButton(onClick = { retry++ }) { Text("重试") }
+                    }
                 }
                 else -> {
                     Column(modifier = Modifier.fillMaxSize()) {
@@ -604,26 +593,28 @@ fun MusicCollectionPreviewScreen(
                         ) {
                             Button(
                                 enabled = tracks.isNotEmpty(),
-                                onClick = { controller.playQueue(tracks, 0) },
+                                onClick = {
+                                    controller.playAllFromContext("online:$sourceCode:$collectionId", tracks)
+                                },
+                                modifier = Modifier.testTag("online_preview_play_all_btn"),
                             ) {
                                 Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text("播放全部 (${tracks.size})")
                             }
-                            if (!isChart && tracks.isNotEmpty()) {
+                            val snapshot = preview
+                            if (snapshot != null && warning == null && tracks.isNotEmpty()) {
                                 OutlinedButton(
                                     onClick = {
                                         scope.launch {
-                                            playlistStore.importOrRefreshReadOnly(
-                                                sourceCode = sourceCode,
-                                                externalPlaylistId = collectionId,
-                                                externalUrl = "$sourceCode:$collectionId",
-                                                name = title,
-                                                coverUrl = coverUrl,
-                                                tracks = tracks,
-                                                syncedAtEpochMs = currentTimeMillis(),
-                                            )
-                                            importFeedback = "已导入为只读歌单"
+                                            importFeedback = try {
+                                                playlistStore.syncExternalPlaylist(snapshot, currentTimeMillis())
+                                                "已导入为只读歌单"
+                                            } catch (cancelled: CancellationException) {
+                                                throw cancelled
+                                            } catch (error: Exception) {
+                                                error.message ?: "导入失败"
+                                            }
                                         }
                                     },
                                 ) {
@@ -632,6 +623,9 @@ fun MusicCollectionPreviewScreen(
                                     Text("导入歌单")
                                 }
                             }
+                        }
+                        warning?.let { message ->
+                            TextButton(onClick = { retry++ }) { Text("$message · 重试") }
                         }
                         importFeedback?.let {
                             Text(
@@ -651,17 +645,21 @@ fun MusicCollectionPreviewScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxSize(),
                         ) {
-                            items(tracks, key = { it.key.serialized }) { track ->
+                            itemsIndexed(tracks, key = { idx, track -> "$idx:${track.key.serialized}" }) { idx, track ->
                                 MusicTrackListItem(
                                     track = track,
                                     isFavorite = track.key.serialized in favoriteKeys,
-                                    onPlay = { controller.playTrack(track, tracks) },
+                                    onPlay = {
+                                        controller.playFromContext("online:$sourceCode:$collectionId", tracks, idx)
+                                    },
                                     onToggleFavorite = { scope.launch { playlistStore.toggleFavorite(track) } },
                                     onDownload = {
                                         scope.launch {
                                             offlineManager.enqueueTrack(track, controller.state.value.activeQuality)
                                         }
                                     },
+                                    onPlayNext = { controller.playNext(track) },
+                                    rowTestTag = "online_track_${idx}_${track.key.sourceCode}_${track.key.trackId}",
                                 )
                             }
                         }

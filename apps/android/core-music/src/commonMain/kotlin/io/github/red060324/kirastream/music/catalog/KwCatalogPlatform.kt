@@ -1,6 +1,8 @@
 package io.github.red060324.kirastream.music.catalog
 
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.arr
+import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.discoverArray
+import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.invalidDiscover
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.asObj
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.formatPlayCount
 import io.github.red060324.kirastream.music.catalog.CatalogJsonSupport.longVal
@@ -29,18 +31,30 @@ class KwCatalogPlatform(
         "Referer" to "https://www.kuwo.cn/",
     )
 
-    override suspend fun searchTracks(query: String, limit: Int): List<AudioTrack> {
-        val url = "https://search.kuwo.cn/r.s?client=kt&all=${query.encodeURLParameter()}&pn=0&rn=${limit.coerceIn(1, 50)}&uid=794762570&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1&issubtitle=1"
+    override suspend fun searchTracks(query: String, limit: Int): List<AudioTrack> =
+        searchTracks(query, limit, 1)
+
+    override suspend fun searchTracks(query: String, limit: Int, page: Int): List<AudioTrack> {
+        val safeLimit = limit.coerceIn(1, 50)
+        val safePage = page.coerceAtLeast(1)
+        val pn = safePage - 1
+        val url = "https://search.kuwo.cn/r.s?client=kt&all=${query.encodeURLParameter()}&pn=$pn&rn=$safeLimit&uid=794762570&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1&issubtitle=1"
         val root = CatalogJsonSupport.getJsonObject(httpClient, url, kwHeaders)
         return root.arr("abslist").mapNotNull { it.asObj()?.let(::parseAbsSong) }
     }
 
-    override suspend fun fetchDiscoverPlaylists(limit: Int): List<MusicDiscoverPlaylist> {
-        val url = "https://wapi.kuwo.cn/api/pc/classify/playlist/getRcmPlayList?loginUid=0&loginSid=0&appUid=76039576&pn=1&rn=${limit.coerceIn(1, 30)}&order=hot"
+    override suspend fun fetchDiscoverPlaylists(limit: Int): List<MusicDiscoverPlaylist> =
+        fetchDiscoverPlaylists(limit, 1)
+
+    override suspend fun fetchDiscoverPlaylists(limit: Int, page: Int): List<MusicDiscoverPlaylist> {
+        val safeLimit = limit.coerceIn(1, 30)
+        val safePage = page.coerceAtLeast(1)
+        val url = "https://wapi.kuwo.cn/api/pc/classify/playlist/getRcmPlayList?loginUid=0&loginSid=0&appUid=76039576&pn=$safePage&rn=$safeLimit&order=hot"
         val root = CatalogJsonSupport.getJsonObject(httpClient, url, kwHeaders)
-        return root.obj("data")?.arr("data").orEmpty().mapNotNull { el ->
-            val o = el.asObj() ?: return@mapNotNull null
-            val id = o.str("id").ifBlank { return@mapNotNull null }
+        if ("code" in root && root.str("code") !in setOf("0", "200")) invalidDiscover()
+        return root.obj("data").discoverArray("data").map { el ->
+            val o = el.asObj() ?: invalidDiscover()
+            val id = o.str("id").ifBlank { invalidDiscover() }
             MusicDiscoverPlaylist(
                 id = id,
                 sourceCode = platform.code,

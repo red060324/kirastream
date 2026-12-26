@@ -1,6 +1,6 @@
 # 推送后的交付
 
-**启用条件**　先运行 `make delivery-check`，核实仓库变量 DELIVERY_MODE 和最近一次真实演练。未配置时自动建单、Android 发布和自动部署默认关闭。observe 模式会发起 PR、检查和通知，禁止自动合并与生产写入。merge 模式才允许按下列规则交付。严禁在尚未迁移凭据、启用保护、完成隔离验收的仓库直接开启。
+**启用条件**　先运行 `make delivery-check`，核实仓库变量 DELIVERY_MODE 和最近一次真实演练。全端独立发布流水线与 `<platform>-vX.Y.Z` 前缀 Tag 规范见[全端独立发布与部署规范](multi-platform-release.md)。未配置时自动建单、Android 发布和自动部署默认关闭。observe 模式会发起 PR、检查和通知，禁止自动合并与生产写入。merge 模式才允许按下列规则交付。严禁在尚未迁移凭据、启用保护、完成隔离验收的仓库直接开启。
 
 ## 开发者如何判断推送结果
 
@@ -29,7 +29,11 @@ python3 -B "$TRUSTED_SCRIPTS/delivery.py" --repo red060324/kirastream \
 git push -u origin HEAD
 ```
 
-需要上线后端则另加 --deploy。改交付流程、部署配置或 Makefile 需明确许可并加 --control。发版另加 --policy patch、minor 或 major 之一，以及 --version 和 --code，先按批准值核对。说明可重复传 --note，缺省从 feat 和 fix 标题提取。签署前审核全部公开文字，严禁凭据和会话原文。受信工具需要能访问前一版元数据。不可为通过检查伪造批准、测试、签名或改标。
+需要上线后端则另加 --deploy。改交付流程、部署配置或 Makefile 需明确许可并加 --control。发版另加 --policy patch、minor 或 major 之一，以及 --version 和 --code，先按批准值核对。新发布逐条传 `--note`，不从提交标题提取。纯后端 skip 可省略说明。签署前审核全部公开文字，严禁凭据和会话原文。受信工具需要能访问前一版元数据。不可为通过检查伪造批准、测试、签名或改标。
+
+Android 新版只展示客户端中文说明。纯客户端可直接写中文。混合改动中，给每条客户端说明加 `[Android] ` 前缀。历史混合改动需人工逐条挑出客户端影响，按 `[Android 完整合并提交SHA] 中文说明` 另行补录。历史纯客户端英文按原顺序逐条补录，原中文保留。预览按历史顺序去重，人工核对最终列表与摘要，摘要变化需重新签署。
+
+手工 PR 在「用户更新说明」下用 `- ` 列出同格式条目。合入前从 main 运行 Preview manual Android release，指定 PR 编号。审核成功运行的列表、版本、基线与产物后，由有权审批者将摘要页的 `运行ID:产物ID:ZIP的SHA256` 写入受保护环境 android-production 的 `ANDROID_PREVIEW_APPROVAL`，仅用于本次手工发布。标准双亲合并且主干 CI 通过后，从 main 手工运行 Release Android APK，输入同一串值。审批缺失、过期或内容变化需重新预览并审批。已签署任务仍走原自动链路。
 
 ## 管理员启用与回退
 

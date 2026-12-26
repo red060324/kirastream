@@ -1,0 +1,240 @@
+name: Release iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Semantic version without prefix (e.g. 0.1.0)"
+        required: true
+        type: string
+      build_number:
+        description: "Positive integer CFBundleVersion (e.g. 1)"
+        required: false
+        default: "1"
+        type: string
+      mode:
+        description: "unsigned-ipa (zero-secret sideload IPA) or testflight (protected preflight placeholder)"
+        required: true
+        default: unsigned-ipa
+        type: choice
+        options:
+          - unsigned-ipa
+          - testflight
+      publish_release:
+        description: "Publish non-latest GitHub Release ios-v<version> (main only)"
+        required: false
+        default: false
+        type: boolean
+      notes:
+        description: "Optional plain-text release notes"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kirastream-ios-release
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Preflight iOS Release Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.gate.outputs.tag }}
+      version: ${{ steps.gate.outputs.version }}
+      build_number: ${{ steps.gate.outputs.build_number }}
+      mode: ${{ steps.gate.outputs.mode }}
+      publish_release: ${{ steps.gate.outputs.publish_release }}
+      allow_protected: ${{ steps.gate.outputs.allow_protected }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate inputs, readiness, main HEAD, tag, and protected environment
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          python3 -B .agents/scripts/platform_release.py preflight \
+            --platform ios \
+            --version "$INPUT_VERSION" \
+            --build-number "$INPUT_BUILD_NUMBER" \
+            --mode "$INPUT_MODE" \
+            --publish-release "$INPUT_PUBLISH_RELEASE"
+
+  build-unsigned-ipa:
+    name: Build Unsigned iOS IPA
+    needs: preflight
+    if: needs.preflight.outputs.mode == 'unsigned-ipa'
+    runs-on: macos-15
+    timeout-minutes: 45
+    outputs:
+      artifact_name: ${{ steps.checksum.outputs.artifact_name }}
+      sha256: ${{ steps.checksum.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Cache Kotlin/Native Konan toolchains
+        uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: ${{ runner.os }}-konan-${{ hashFiles('apps/android/gradle/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-konan-
+
+      - name: Assemble KMP KiraStreamKit XCFramework
+        working-directory: apps/android
+        run: |
+          set -euo pipefail
+          gradle :shared-ios:assembleKiraStreamKitXCFramework --no-daemon
+          test -d "shared-ios/build/XCFrameworks/release/KiraStreamKit.xcframework/ios-arm64/KiraStreamKit.framework"
+
+      - name: Archive unsigned iOS app and package IPA
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          BUILD_NUMBER: ${{ needs.preflight.outputs.build_number }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          pushd apps/ios >/dev/null
+          xcodegen generate
+          xcodebuild archive \
+            -project KiraStreamIOS.xcodeproj \
+            -scheme KiraStreamIOS \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/KiraStreamIOS.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
+          popd >/dev/null
+
+          APP_DIR="$RUNNER_TEMP/KiraStreamIOS.xcarchive/Products/Applications/KiraStreamIOS.app"
+          test -d "$APP_DIR"
+          STAGE_DIR="$RUNNER_TEMP/ipa-stage"
+          OUT_DIR="$RUNNER_TEMP/out"
+          rm -rf "$STAGE_DIR" "$OUT_DIR"
+          mkdir -p "$STAGE_DIR/Payload" "$OUT_DIR"
+          cp -R "$APP_DIR" "$STAGE_DIR/Payload/KiraStreamIOS.app"
+          IPA_PATH="$OUT_DIR/KiraStream-${TAG}-unsigned.ipa"
+          (cd "$STAGE_DIR" && zip -ry "$IPA_PATH" Payload)
+          python3 -B .agents/scripts/platform_release.py verify-ipa \
+            "$IPA_PATH" \
+            --version "$VERSION" \
+            --build-number "$BUILD_NUMBER"
+
+      - name: Generate SHA-256 checksum
+        id: checksum
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 -B .agents/scripts/platform_release.py sha256 \
+            "$RUNNER_TEMP/out/KiraStream-${TAG}-unsigned.ipa"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-release-assets
+          path: |
+            ${{ runner.temp }}/out/KiraStream-${{ needs.preflight.outputs.tag }}-unsigned.ipa
+            ${{ runner.temp }}/out/KiraStream-${{ needs.preflight.outputs.tag }}-unsigned.ipa.sha256
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Non-Latest iOS GitHub Release
+    needs: [preflight, build-unsigned-ipa]
+    if: needs.preflight.outputs.publish_release == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download built IPA artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-release-assets
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Re-check main HEAD and tag uniqueness, verify checksum, and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          ARTIFACT_NAME: ${{ needs.build-unsigned-ipa.outputs.artifact_name }}
+          EXPECTED_SHA256: ${{ needs.build-unsigned-ipa.outputs.sha256 }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          python3 -B .agents/scripts/platform_release.py recheck-publish --tag "$TAG"
+          ASSET="$RUNNER_TEMP/release-assets/$ARTIFACT_NAME"
+          python3 -B .agents/scripts/platform_release.py verify-sha256 \
+            "$ASSET" \
+            --expected "$EXPECTED_SHA256"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.txt"
+          if [ -n "$INPUT_NOTES" ]; then
+            printf '%s\n' "$INPUT_NOTES" > "$NOTES_FILE"
+          else
+            printf 'Unsigned iOS sideload build %s (non-latest release).\n' "$TAG" > "$NOTES_FILE"
+          fi
+          python3 -B .agents/scripts/platform_release.py publish \
+            --tag "$TAG" \
+            --sha "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes-file "$NOTES_FILE" \
+            "$ASSET" "${ASSET}.sha256"
+
+  publish-testflight:
+    name: Protected iOS TestFlight Preflight Placeholder
+    needs: preflight
+    if: needs.preflight.outputs.allow_protected == 'true' && needs.preflight.outputs.mode == 'testflight' && github.ref == 'refs/heads/main'
+    environment: ios-production
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify Apple signing secrets and fail-closed until TestFlight upload is wired
+        env:
+          IOS_CERT_P12_BASE64: ${{ secrets.IOS_CERT_P12_BASE64 }}
+          IOS_CERT_PASSWORD: ${{ secrets.IOS_CERT_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          APP_STORE_CONNECT_API_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          : "${IOS_CERT_P12_BASE64:?missing IOS_CERT_P12_BASE64}"
+          : "${IOS_CERT_PASSWORD:?missing IOS_CERT_PASSWORD}"
+          : "${IOS_PROVISIONING_PROFILE_BASE64:?missing IOS_PROVISIONING_PROFILE_BASE64}"
+          : "${APP_STORE_CONNECT_API_KEY_BASE64:?missing APP_STORE_CONNECT_API_KEY_BASE64}"
+          python3 -B .agents/scripts/platform_release.py protected-placeholder \
+            --platform ios --mode testflight

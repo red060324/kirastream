@@ -9,10 +9,10 @@ KiraStream 采用 **「双契约锚点 + 业务无关微内核 + 平等垂直业
 | `services/api` | 云端大脑层（全 5 端共享） | **主力开发中** | Go 1.22+ / PG16 (`pgvector`) / Redis | 公开元数据同步与缓存、自研分桶弹幕与 WS 房间广播、多端进度同步、AI 语义检索 |
 | `apps/android` | KMP 共享核心 + Android 壳 | **主力开发中** | KMP (4 Targets) / Kotlin / Compose / Media3 / Room | KMP 多模块核心（`:core-common` 微内核、`:core-anime` / `:core-music` 垂直业务插件）与 Android 消费端薄壳 |
 | `apps/admin` | Web 后台管理系统 | **第一梯队预留** | React 19 / TypeScript | 同步任务监控、弹幕屏蔽词库热更新、房间状态看板、AI 向量索引管理 |
-| `apps/desktop` | PC 桌面端 | **第二梯队拓展** | Electron / React 19 / WebGL2（未来可接 KMP Desktop） | Phase 1 种子已就位；复用 OpenAPI 契约与本地 `HTTP 206` 代理、WebGL 超分 |
+| `apps/android/desktop-{macos,windows}` | PC 桌面端（macOS / Windows） | **演进中** | Kotlin / Compose Multiplatform Desktop + KMP Core | 统一复用 KMP 微内核与垂直业务插件，产出 `.dmg` / `.msi` 独立桌面壳 |
 | `apps/web` | 纯 Web 用户端 | **第二梯队预留** | React 19 / TypeScript | 零安装浏览器端，通过 OpenAPI/WS 复用云端能力与浏览器兼容播放 |
-| `apps/ios` | 原生 iOS 端 | **第二梯队预留** | Swift / SwiftUI / AVFoundation + KMP Core | 链接 KMP `iosArm64/Simulator` 核心，提供苹果生态原生壳 |
-| `packages/shared-types` | TS 跨端契约层 | **已启用** | TypeScript (Strict) | Web / Admin / Desktop 共享的 DTO 与 IPC 协议类型 |
+| `apps/ios` | 原生 iOS 端 | **已就位** | Swift / SwiftUI / AVFoundation + KMP Core | 链接 KMP `iosArm64/Simulator` 核心，提供苹果生态原生壳 |
+| `packages/shared-types` | TS 跨端契约层 | **已启用** | TypeScript (Strict) | Web / Admin 共享的 OpenAPI DTO 与协议类型 |
 | `docs/api/openapi.yaml` | 全局唯一云端接口契约 | **已启用** | OpenAPI 3.0 | Go / Kotlin (KMP) / Swift / TypeScript 五端对齐源 |
 
 ## 2. 核心架构总览（三层结构）
@@ -43,4 +43,4 @@ KiraStream 采用 **「双契约锚点 + 业务无关微内核 + 平等垂直业
    - **REST API**（契约见 `docs/api/openapi.yaml`）：公开目录、关联与角色元数据、时间分桶历史弹幕、高能波浪曲线、AI 检索与后台治理接口。
    - **WebSocket (`/api/v1/ws`)**：剧集弹幕房间实时收发广播、一起看与多设备进度毫秒级接力。
 2. **媒体数据流本地直连原则**：
-   - 视频/音频流由客户端在本地直连解码（Android 使用 Media3 `DataSource`；Desktop 使用主进程 `127.0.0.1` `HTTP 206 Range` 回环代理），不经过 Go 云端服务器中转以节省服务端带宽。
+   - 视频/音频流由客户端在本地直连解码（Android 使用 Media3 `DataSource`，iOS 使用 `AVPlayer`，Desktop 使用本地原生/JVM 播放器内核），不经过 Go 云端服务器中转以节省服务端带宽。

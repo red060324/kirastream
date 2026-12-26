@@ -18,10 +18,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.QueuePlayNext
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -32,6 +34,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +49,11 @@ import io.github.red060324.kirastream.music.domain.AudioTrack
 import io.github.red060324.kirastream.music.domain.MusicPlatform
 import io.github.red060324.kirastream.music.domain.OstSearchQuerySanitizer
 import io.github.red060324.kirastream.music.port.LxScriptStore
+import io.github.red060324.kirastream.music.provider.AudioResolutionPipeline
+import io.github.red060324.kirastream.music.provider.MusicHttpGuard
+import io.github.red060324.kirastream.music.provider.OneClickRecommendedSourceUseCase
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 /**
  * Lightweight candidate preview bottom sheet for Anime Detail OP/ED/OST items (decision 3A).
@@ -61,8 +70,13 @@ fun RelatedOstPreviewSheet(
     onOpenSources: () -> Unit,
     onOpenSearchWithQuery: (String) -> Unit,
     onDismiss: () -> Unit,
+    resolutionPipeline: AudioResolutionPipeline? = null,
+    oneClickUseCase: OneClickRecommendedSourceUseCase? = null,
+    onPlayNextCandidate: ((AudioTrack) -> Unit)? = null,
 ) {
     val activeScript by scriptStore.observeActiveScript().collectAsStateWithLifecycle(initialValue = null)
+    val installedScripts by scriptStore.observeScripts().collectAsStateWithLifecycle(initialValue = emptyList())
+    val scope = rememberCoroutineScope()
     val sanitizedQuery = remember(rawTitle, fallbackAnimeTitle) {
         OstSearchQuerySanitizer.sanitizeCandidates(rawTitle, fallbackAnimeTitle).firstOrNull().orEmpty()
     }
@@ -70,10 +84,14 @@ fun RelatedOstPreviewSheet(
     var isLoading by remember { mutableStateOf(false) }
     var candidates by remember { mutableStateOf<List<AudioTrack>>(emptyList()) }
     var hasError by remember { mutableStateOf(false) }
+    var emptySourceDismissed by rememberSaveable { mutableStateOf(false) }
+    var isEnablingRecommended by remember { mutableStateOf(false) }
+    var enableError by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(activeScript?.id, sanitizedQuery, retryNonce) {
-        val script = activeScript
-        if (script == null || sanitizedQuery.isBlank()) {
+    val hasAnySource = if (resolutionPipeline != null) installedScripts.isNotEmpty() else activeScript != null
+
+    LaunchedEffect(installedScripts, activeScript?.id, sanitizedQuery, retryNonce) {
+        if (!hasAnySource || sanitizedQuery.isBlank()) {
             isLoading = false
             candidates = emptyList()
             hasError = false
@@ -81,7 +99,12 @@ fun RelatedOstPreviewSheet(
         }
         isLoading = true
         hasError = false
-        val targetPlatforms = script.supportedPlatformCodes
+        val targetCodes = if (resolutionPipeline != null) {
+            resolutionPipeline.effectiveSupportedPlatforms()
+        } else {
+            activeScript?.supportedPlatformCodes.orEmpty()
+        }
+        val targetPlatforms = targetCodes
             .mapNotNull(MusicPlatform::fromCode)
             .ifEmpty { MusicPlatform.entries }
         val results = catalogService.searchAcrossPlatforms(
@@ -98,7 +121,7 @@ fun RelatedOstPreviewSheet(
         RelatedOstPreviewContent(
             rawTitle = rawTitle,
             sanitizedQuery = sanitizedQuery,
-            hasActiveScript = activeScript != null,
+            hasActiveScript = hasAnySource,
             isLoading = isLoading,
             hasError = hasError,
             candidates = candidates,
@@ -106,6 +129,7 @@ fun RelatedOstPreviewSheet(
                 onPlayCandidate(track, candidates)
                 onDismiss()
             },
+            onPlayNextCandidate = onPlayNextCandidate,
             onOpenSources = {
                 onDismiss()
                 onOpenSources()
@@ -115,6 +139,31 @@ fun RelatedOstPreviewSheet(
                 onDismiss()
                 onOpenSearchWithQuery(sanitizedQuery.ifBlank { rawTitle })
             },
+            showQuickEnableBar = !hasAnySource && !emptySourceDismissed && oneClickUseCase != null,
+            isEnablingRecommended = isEnablingRecommended,
+            enableError = enableError,
+            onOneClickEnable = {
+                val useCase = oneClickUseCase ?: return@RelatedOstPreviewContent
+                scope.launch {
+                    isEnablingRecommended = true
+                    enableError = null
+                    try {
+                        val outcome = useCase.execute()
+                        if (outcome.installedCount > 0) {
+                            retryNonce++
+                        } else if (outcome.hasFailures) {
+                            enableError = outcome.failures.first().second
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (err: Throwable) {
+                        enableError = MusicHttpGuard.redactSecrets(err.message).ifBlank { "一键启用失败，请重试或前往音源配置" }
+                    } finally {
+                        isEnablingRecommended = false
+                    }
+                }
+            },
+            onDismissQuickEnable = { emptySourceDismissed = true },
         )
     }
 }
@@ -131,6 +180,12 @@ internal fun RelatedOstPreviewContent(
     onOpenSources: () -> Unit,
     onRetry: () -> Unit,
     onOpenSearchWithQuery: () -> Unit,
+    onPlayNextCandidate: ((AudioTrack) -> Unit)? = null,
+    showQuickEnableBar: Boolean = false,
+    isEnablingRecommended: Boolean = false,
+    enableError: String? = null,
+    onOneClickEnable: () -> Unit = {},
+    onDismissQuickEnable: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -150,6 +205,17 @@ internal fun RelatedOstPreviewContent(
 
         when {
             !hasActiveScript -> {
+                if (showQuickEnableBar) {
+                    EmptySourceQuickEnableBar(
+                        tagPrefix = "ost",
+                        isEnabling = isEnablingRecommended,
+                        errorMessage = enableError,
+                        onOneClickEnable = onOneClickEnable,
+                        onOpenSources = onOpenSources,
+                        onDismiss = onDismissQuickEnable,
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
                 Text(
                     text = "尚未配置可用音源脚本",
                     style = MaterialTheme.typography.bodyMedium,
@@ -228,6 +294,21 @@ internal fun RelatedOstPreviewContent(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                            }
+                            if (onPlayNextCandidate != null) {
+                                IconButton(
+                                    onClick = { onPlayNextCandidate(track) },
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .testTag("ost_play_next_${track.key.sourceCode}_${track.key.trackId}"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.QueuePlayNext,
+                                        contentDescription = "下一首播放",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                             Icon(
                                 imageVector = Icons.Rounded.PlayArrow,

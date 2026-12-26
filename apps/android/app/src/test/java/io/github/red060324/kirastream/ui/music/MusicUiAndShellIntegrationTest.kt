@@ -9,10 +9,17 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.util.UnstableApi
@@ -88,6 +95,41 @@ class MusicUiAndShellIntegrationTest {
      * - Hidden: reports measuredHeight == 0.dp immediately
      */
     @Test
+    fun progressSupportsAccessibilityZeroAndDiscardsGestureOnReplacement() {
+        val state = mutableStateOf(MusicPlaybackUiState(
+            instance = 1, positionMs = 20_000, bufferedPositionMs = 35_000, durationMs = 100_000,
+        ))
+        val seeks = mutableListOf<Pair<Long, Long>>()
+        composeRule.setContent {
+            val density = androidx.compose.ui.platform.LocalDensity.current.density
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(density, 1.8f),
+            ) {
+                androidx.compose.foundation.layout.Column {
+                    MusicProgress(state.value) { pos, instance ->
+                        seeks += pos to instance
+                        state.value = state.value.copy(positionMs = pos)
+                    }
+                }
+            }
+        }
+        val slider = composeRule.onNodeWithTag("music_seek")
+        composeRule.onNodeWithText("00:20").assertIsDisplayed()
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { it(.6f) }
+        composeRule.onNodeWithText("01:00").assertIsDisplayed()
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { it(0f) }
+        composeRule.onNodeWithText("00:00").assertIsDisplayed()
+        assertEquals(listOf(60_000L to 1L, 0L to 1L), seeks)
+        slider.performTouchInput { down(center); moveTo(centerRight) }
+        composeRule.runOnIdle { state.value = MusicPlaybackUiState(instance = 2) }
+        slider.assertIsNotEnabled().performTouchInput { up() }
+        composeRule.runOnIdle { state.value = state.value.copy(durationMs = 80_000) }
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { it(2f) }
+        composeRule.waitForIdle()
+        assertEquals(listOf(60_000L to 1L, 0L to 1L, 80_000L to 2L), seeks)
+    }
+
+    @Test
     fun miniPlayerHostOverlay_threeStates_textFreeCollapsedHandle_andHeightReset() {
         val track = sampleTrack("wy", "1", "青春コンプレックス")
         val visState = mutableStateOf<MiniPlayerVisibilityState>(
@@ -157,16 +199,19 @@ class MusicUiAndShellIntegrationTest {
     }
 
     /**
-     * V-8.a: MusicLyricsView renders bilingual lines & tapping line seeks to exact timeMs;
-     * AddToPlaylistSheet filters out IMPORTED_READONLY and exposes inline create-and-add.
+     * V-8.a (updated by 20261225-music-player-lyrics-ux):
+     * MusicLyricsView renders bilingual lines; idle tap on lyric line returns to cover (zero accidental seek),
+     * while user drag enters NetEase-style scrub mode where tapping a line seeks to exact timeMs.
      */
     @Test
     fun lyricsViewTapSeek_andAddToPlaylistSheetExcludesReadOnly() {
         var seekedMs = -1L
+        var backToCoverCount = 0
         val doc = LyricsDocument(
             lines = listOf(
                 LyricsLine(12_000L, "Hello world", "你好世界"),
                 LyricsLine(25_000L, "Second line", "第二行"),
+                LyricsLine(40_000L, "Third line", "第三行"),
             ),
         )
         composeRule.setContent {
@@ -176,11 +221,20 @@ class MusicUiAndShellIntegrationTest {
                     isLoading = false,
                     positionMs = 15_000L,
                     onSeekTo = { seekedMs = it },
-                    onToggleBackToCover = {},
+                    onToggleBackToCover = { backToCoverCount += 1 },
                 )
             }
         }
         composeRule.onNodeWithText("你好世界").assertIsDisplayed()
+        // Idle tap on lyric line returns to cover without seeking
+        composeRule.onNodeWithTag("lyrics_line_1").performClick()
+        assertEquals(1, backToCoverCount)
+        assertEquals(-1L, seekedMs)
+
+        // Real drag enters NetEase-style scrub mode; tapping line seeks to exact timeMs
+        composeRule.onNodeWithTag("lyrics_list").performTouchInput { swipeUp() }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("lyrics_scrub_bar").assertIsDisplayed()
         composeRule.onNodeWithTag("lyrics_line_1").performClick()
         assertEquals(25_000L, seekedMs)
     }
@@ -298,7 +352,10 @@ class MusicUiAndShellIntegrationTest {
                     )
                 }
             }
-            composeRule.waitForIdle()
+            // The storage scan runs on IO, outside Compose's idle clock.
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                composeRule.onAllNodesWithTag("storage_offline_entry_anime").fetchSemanticsNodes().isNotEmpty()
+            }
             composeRule.onNodeWithTag("storage_offline_entry_anime").performScrollTo().performClick()
             composeRule.onNodeWithTag("storage_offline_entry_music").performScrollTo().performClick()
             assertEquals(listOf(AnimeDomainId, MusicDomainId), clickedDomains)

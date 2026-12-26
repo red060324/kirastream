@@ -1,6 +1,6 @@
 # KiraStream v1.0 公网部署与正式发版运维指南
 
-自动交付的开关、授权、引导、重试和保护设置见[交付手册](push-delivery.md)。启用后由 GitHub App 管理 PR 和策略，正式发布额外核对合并父链与签署数据。生产秘密仅放受保护的对应环境。
+自动交付的开关、授权、引导、重试和保护设置见[交付手册](push-delivery.md)；全端（Android / iOS / macOS / Windows / Web）统一平台前缀 Tag、独立发布工作流与受保护环境规划见[全端独立发布与部署规范](multi-platform-release.md)。启用后由 GitHub App 管理 PR 和策略，正式发布额外核对合并父链与签署数据。生产秘密仅放受保护的对应环境。
 
 ## 一、 公网一键部署 Go 后端 + Web 运营后台（自动 HTTPS）
 

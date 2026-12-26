@@ -2,7 +2,7 @@
   "name": "kirastream",
   "version": "0.1.0",
   "private": true,
-  "description": "Next-generation full-stack anime desktop client (Go + Electron + React 19 + WebGL Anime4K)",
+  "description": "Next-generation multi-platform media client (Go + KMP/CMP + SwiftUI + React 19)",
   "workspaces": [
     "packages/*",
     "apps/*"

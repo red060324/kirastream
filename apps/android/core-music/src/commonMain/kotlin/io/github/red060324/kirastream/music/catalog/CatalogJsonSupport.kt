@@ -123,6 +123,12 @@ internal object CatalogJsonSupport {
         }
     }
 
+    fun JsonObject?.discoverArray(key: String): JsonArray =
+        this?.get(key) as? JsonArray ?: invalidDiscover()
+
+    fun invalidDiscover(): Nothing =
+        throw MusicDomainException(MusicError.NetworkFailure(userMessage = "推荐歌单数据异常"))
+
     fun JsonObject.obj(key: String): JsonObject? = this[key] as? JsonObject
     fun JsonObject.arr(key: String): JsonArray = (this[key] as? JsonArray) ?: JsonArray(emptyList())
     fun JsonObject.str(key: String): String = (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
