@@ -1,0 +1,231 @@
+name: KiraStream Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kirastream-windows-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-desktop-gate:
+    name: Windows x64 Gate (Tests + WebView2 Helper + Smoke Check + MSI Upgrade)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify zero tracked native binaries in Git
+        shell: pwsh
+        run: |
+          $bad = git ls-files | Where-Object { $_ -match '\.(dll|exe|msi|lib)$' }
+          if ($bad) {
+            Write-Error "Forbidden tracked Windows native binaries found:`n$($bad -join "`n")"
+            exit 1
+          }
+          Write-Host "Zero tracked Windows native binaries verified."
+
+      - name: Check KMP Architecture Boundaries
+        shell: bash
+        run: bash .agents/skills/kirastream-kmp-architecture/scripts/check_kmp_boundaries.sh
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Add WiX Toolset v3.14 to PATH
+        shell: pwsh
+        run: |
+          $wixBin = "C:\Program Files (x86)\WiX Toolset v3.14\bin"
+          if (-not (Test-Path (Join-Path $wixBin "candle.exe"))) {
+            Write-Error "WiX Toolset v3.14 candle.exe not found at $wixBin"
+            exit 1
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $wixBin
+          Write-Host "Added WiX v3 bin to GITHUB_PATH: $wixBin"
+
+      - name: Run KMP Core + Desktop Shared + Windows Unit Tests (including real libquickjs.dll)
+        working-directory: apps/android
+        shell: pwsh
+        run: |
+          gradle -Pkirastream.desktopOnly=true `
+            :core-common:desktopTest `
+            :core-anime:desktopTest `
+            :core-music:desktopTest `
+            :desktop-shared:test `
+            :desktop-windows:test `
+            --no-daemon
+
+      - name: Prepare LGPL libmpv-2.dll and compile MSVC /MT kira-webview2-sniffer.exe
+        working-directory: apps/android
+        shell: pwsh
+        run: |
+          gradle -Pkirastream.desktopOnly=true :desktop-windows:prepareWindowsNativeResources --no-daemon
+
+      - name: Verify kira-webview2-sniffer.exe static linking via dumpbin /dependents
+        shell: pwsh
+        run: |
+          $exe = "apps/android/desktop-windows/build/windows-native-resources/windows-x64/native/kira-webview2-sniffer.exe"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter "dumpbin.exe" |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+          $deps = (& $dumpbin /dependents $exe) -join "`n"
+          Write-Host $deps
+          foreach ($forbidden in @("WebView2Loader.dll", "VCRUNTIME140", "MSVCP140")) {
+            if ($deps -match $forbidden) {
+              throw "Static linking violation: $exe dynamically depends on $forbidden"
+            }
+          }
+          Write-Host "Static CRT (/MT) + WebView2LoaderStatic.lib verified."
+
+      - name: Ensure Microsoft Edge WebView2 Evergreen Runtime is available
+        shell: pwsh
+        run: |
+          $exe = "apps/android/desktop-windows/build/windows-native-resources/windows-x64/native/kira-webview2-sniffer.exe"
+          $out = (& $exe --check-runtime) | Out-String
+          Write-Host "Initial --check-runtime: $out"
+          if ($out -notmatch '"status":"ok"') {
+            Write-Host "Installing Edge WebView2 Evergreen Runtime bootstrapper..."
+            $bootstrapper = Join-Path $env:RUNNER_TEMP "MicrosoftEdgeWebview2Setup.exe"
+            Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $bootstrapper
+            Start-Process -FilePath $bootstrapper -ArgumentList "/silent", "/install" -Wait
+            $out2 = (& $exe --check-runtime) | Out-String
+            Write-Host "Post-install --check-runtime: $out2"
+            if ($out2 -notmatch '"status":"ok"') {
+              throw "WebView2 Evergreen Runtime still unavailable after install: $out2"
+            }
+          }
+
+      - name: Run real Windows Edge WebView2 local-page E2E and JobObject cleanup tests
+        working-directory: apps/android
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path "desktop-windows/build/windows-native-resources/windows-x64/native/kira-webview2-sniffer.exe").Path
+          gradle -Pkirastream.desktopOnly=true :desktop-windows:test `
+            --tests "*WindowsWebView2RealIntegrationTest*" `
+            "-Dkira.webview2.sniffer.path=$exe" `
+            "-Dkira.runRealWebView2Test=true" `
+            --no-daemon
+
+      - name: Build v1.0.0 Distributable, Portable ZIP, and MSI + Run Trimmed --smoke-check
+        working-directory: apps/android
+        shell: pwsh
+        run: |
+          gradle -Pkirastream.desktopOnly=true `
+            :desktop-windows:createDistributable `
+            :desktop-windows:packageWindowsPortableZip `
+            :desktop-windows:packageMsi `
+            -PKIRASTREAM_VERSION_NAME=1.0.0 `
+            --no-daemon
+
+          $appDir = "desktop-windows/build/compose/binaries/main/app/KiraStream"
+          $appExe = Join-Path $appDir "KiraStream.exe"
+          if (-not (Test-Path $appExe)) { throw "Missing $appExe" }
+
+          # Verify loose replaceable binaries & required licenses exist
+          $foundMpv = Get-ChildItem -Path $appDir -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
+          $foundWv2 = Get-ChildItem -Path $appDir -Recurse -Filter "kira-webview2-sniffer.exe" | Select-Object -First 1
+          $foundLgpl = Get-ChildItem -Path $appDir -Recurse -Filter "LGPL-2.1.txt" | Select-Object -First 1
+          $foundWvLic = Get-ChildItem -Path $appDir -Recurse -Filter "WebView2-SDK-License.txt" | Select-Object -First 1
+          if (-not $foundMpv -or -not $foundWv2 -or -not $foundLgpl -or -not $foundWvLic) {
+            throw "Missing required packaged native/license artifacts under $appDir"
+          }
+
+          # Run headless trimmed-runtime --smoke-check --print-version
+          $smokeOut = (& $appExe --smoke-check --print-version) | Out-String
+          Write-Host $smokeOut
+          if ($LASTEXITCODE -ne 0) { throw "--smoke-check failed with exit=$LASTEXITCODE" }
+          if ($smokeOut -notmatch "KIRA_WINDOWS_SMOKE_PASSED=true") { throw "Smoke check did not pass" }
+          if ($smokeOut -notmatch "KIRA_APP_VERSION=1\.0\.0") { throw "Expected version 1.0.0" }
+
+          Copy-Item "desktop-windows/build/compose/binaries/main/msi/KiraStream-1.0.0.msi" "$env:RUNNER_TEMP/KiraStream-1.0.0.msi" -Force
+
+      - name: Build v1.0.1 MSI and Verify Silent In-Place Upgrade + HKCU Uninstall + Data Preservation
+        working-directory: apps/android
+        shell: pwsh
+        run: |
+          gradle -Pkirastream.desktopOnly=true `
+            :desktop-windows:packageMsi `
+            -PKIRASTREAM_VERSION_NAME=1.0.1 `
+            --no-daemon
+          Copy-Item "desktop-windows/build/compose/binaries/main/msi/KiraStream-1.0.1.msi" "$env:RUNNER_TEMP/KiraStream-1.0.1.msi" -Force
+
+          # 1. Silent install v1.0.0 (per-user)
+          $p1 = Start-Process "msiexec.exe" -ArgumentList "/i", "$env:RUNNER_TEMP\KiraStream-1.0.0.msi", "/qn", "/norestart" -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { throw "msiexec v1.0.0 install failed: $($p1.ExitCode)" }
+
+          # 2. Seed %LOCALAPPDATA%\KiraStream\data\ with baseline files + SHA-256
+          $dataDir = Join-Path $env:LOCALAPPDATA "KiraStream\data"
+          New-Item -ItemType Directory -Force -Path (Join-Path $dataDir "offline\music") | Out-Null
+          $f1 = Join-Path $dataDir "kirastream_library_v1.json"
+          $f2 = Join-Path $dataDir "kira_local.db"
+          $f3 = Join-Path $dataDir "offline\music\sample_track.mp3"
+          [System.IO.File]::WriteAllText($f1, '{"favorites":[101]}', [System.Text.Encoding]::UTF8)
+          [System.IO.File]::WriteAllBytes($f2, [byte[]](1..64))
+          [System.IO.File]::WriteAllBytes($f3, [byte[]](65..128))
+          $hashesBefore = @{}
+          foreach ($f in @($f1, $f2, $f3)) {
+            $hashesBefore[$f] = (Get-FileHash -Path $f -Algorithm SHA256).Hash
+          }
+
+          # 3. Silent upgrade to v1.0.1 with same upgradeUuid
+          $p2 = Start-Process "msiexec.exe" -ArgumentList "/i", "$env:RUNNER_TEMP\KiraStream-1.0.1.msi", "/qn", "/norestart" -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "msiexec v1.0.1 upgrade failed: $($p2.ExitCode)" }
+
+          # 4. Verify single HKCU Uninstall entry with DisplayVersion 1.0.1 and zero HKLM duplicates
+          $hkcuEntries = @(Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -eq "KiraStream" })
+          $hklmEntries = @(Get-ItemProperty "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -eq "KiraStream" })
+          if ($hkcuEntries.Count -ne 1) {
+            throw "Expected exactly 1 HKCU Uninstall entry for KiraStream, found $($hkcuEntries.Count)"
+          }
+          if ($hklmEntries.Count -ne 0) {
+            throw "Expected 0 HKLM Uninstall entries for perUserInstall, found $($hklmEntries.Count)"
+          }
+          if ($hkcuEntries[0].DisplayVersion -ne "1.0.1") {
+            throw "Expected DisplayVersion 1.0.1, found $($hkcuEntries[0].DisplayVersion)"
+          }
+
+          # 5. Run upgraded KiraStream.exe --smoke-check --print-version
+          $installedExe = Join-Path $env:LOCALAPPDATA "KiraStream\KiraStream.exe"
+          if (-not (Test-Path $installedExe)) {
+            $installLoc = $hkcuEntries[0].InstallLocation
+            if ($installLoc) { $installedExe = Join-Path $installLoc "KiraStream.exe" }
+          }
+          if (-not (Test-Path $installedExe)) { throw "Installed KiraStream.exe not found" }
+          $upOut = (& $installedExe --smoke-check --print-version) | Out-String
+          Write-Host $upOut
+          if ($LASTEXITCODE -ne 0 -or $upOut -notmatch "KIRA_APP_VERSION=1\.0\.1") {
+            throw "Upgraded smoke check failed: exit=$LASTEXITCODE"
+          }
+
+          # 6. Verify byte-for-byte SHA-256 preservation of user data
+          foreach ($f in @($f1, $f2, $f3)) {
+            $after = (Get-FileHash -Path $f -Algorithm SHA256).Hash
+            if ($after -ne $hashesBefore[$f]) {
+              throw "User data corrupted across MSI upgrade: $f"
+            }
+          }
+          Write-Host "Silent MSI upgrade v1.0.0 -> v1.0.1, HKCU registry uniqueness, and user data preservation verified."
