@@ -161,22 +161,22 @@ private final class SimMockHttpServer: @unchecked Sendable {
     }
 
     private func writeResponse(cfd: Int32, method: String, resp: Response) {
-        var raw = "HTTP/1.1 \(resp.status) \(resp.reason)\r\n"
-        for (k, v) in resp.headers { raw += "\(k): \(v)\r\n" }
-        if !resp.slowStream && resp.headers.keys.allSatisfy({ $0.lowercased() != "content-length" }) {
-            raw += "Content-Length: \(resp.body.count)\r\n"
-        }
-        raw += "Connection: close\r\n\r\n"
-        _ = sendAll(cfd, Data(raw.utf8))
-        if method == "HEAD" { return }
         if resp.slowStream {
-            // Keep the response pending before headers so cancellation tests deterministically cancel an in-flight request.
+            // Hold before sending response headers so the client's URLSessionDataTask stays strictly in-flight until cancelled.
             for _ in 0..<150 {
                 if lock.withLock({ stopped }) { return }
                 usleep(20_000)
             }
             return
         }
+        var raw = "HTTP/1.1 \(resp.status) \(resp.reason)\r\n"
+        for (k, v) in resp.headers { raw += "\(k): \(v)\r\n" }
+        if resp.headers.keys.allSatisfy({ $0.lowercased() != "content-length" }) {
+            raw += "Content-Length: \(resp.body.count)\r\n"
+        }
+        raw += "Connection: close\r\n\r\n"
+        _ = sendAll(cfd, Data(raw.utf8))
+        if method == "HEAD" { return }
         _ = sendAll(cfd, resp.body)
     }
 
@@ -1236,7 +1236,7 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         }
         errLoader.invalidateAndCancelAll()
 
-        // Slow stream cancel -> AVPlayer item replacement fires didCancel -> onUpstreamTaskCancelled <= 500ms (`V-14.a`)
+        // Slow stream cancel -> releasing AVPlayerItem/AVURLAsset fires resourceLoader(_:didCancel:) -> onUpstreamTaskCancelled <= 500ms (`V-14.a`)
         let slowUrl = try XCTUnwrap(ProgressiveAudioPolicy.rewriteToCustomScheme("http://127.0.0.1:\(audioServer.port)/track_slow.m4a"))
         let slowLoader = ProgressiveAssetResourceLoader(headers: [:], cacheKey: nil, streamCache: nil, uti: "public.mpeg-4-audio")
         let cancelExp = expectation(description: "didCancel triggers onUpstreamTaskCancelled <= 500ms")
@@ -1247,17 +1247,20 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
                 cancelExp.fulfill()
             }
         }
-        let slowAsset = AVURLAsset(url: slowUrl)
-        slowAsset.resourceLoader.setDelegate(slowLoader, queue: slowLoader.loaderQueue)
-        let slowItem = AVPlayerItem(asset: slowAsset)
-        let slowPlayer = AVPlayer(playerItem: slowItem)
-        slowPlayer.play()
+        var slowAsset: AVURLAsset? = AVURLAsset(url: slowUrl)
+        slowAsset?.resourceLoader.setDelegate(slowLoader, queue: slowLoader.loaderQueue)
+        var slowItem: AVPlayerItem? = AVPlayerItem(asset: slowAsset!)
+        var slowPlayer: AVPlayer? = AVPlayer(playerItem: slowItem)
+        slowPlayer?.play()
         let requestArrived = await waitUntil(timeout: 3.0) {
             audioServer.requestCount(pathPrefix: "/track_slow.m4a") >= 1
         }
         XCTAssertTrue(requestArrived, "Expected ProgressiveAssetResourceLoader to initiate upstream request before cancel")
-        slowPlayer.replaceCurrentItem(with: nil)
-        slowAsset.cancelLoading()
+        slowPlayer?.replaceCurrentItem(with: nil)
+        slowAsset?.cancelLoading()
+        slowPlayer = nil
+        slowItem = nil
+        slowAsset = nil
         await fulfillment(of: [cancelExp], timeout: 0.5)
         slowLoader.invalidateAndCancelAll()
     }
