@@ -1,7 +1,12 @@
 package io.github.red060324.kirastream.desktop.shared.port
 
 import androidx.compose.ui.graphics.ImageBitmap
+import io.github.red060324.kirastream.core.domain.port.OfflineDownloadStore
 import io.github.red060324.kirastream.data.rule.CandidateResult
+import io.github.red060324.kirastream.desktop.shared.offline.DesktopAnimeOfflineManager
+import io.github.red060324.kirastream.desktop.shared.proxy.UpstreamAddressValidator
+import io.github.red060324.kirastream.desktop.shared.storage.DesktopStoragePaths
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import java.nio.file.Path
 
@@ -100,7 +105,10 @@ interface DesktopSingleInstancePort {
  */
 sealed interface DesktopSnifferResult {
     data class Candidate(val result: CandidateResult) : DesktopSnifferResult
-    data class RuntimeMissing(val message: String) : DesktopSnifferResult
+    data class RuntimeMissing(
+        val message: String,
+        val downloadUrl: String? = null,
+    ) : DesktopSnifferResult
     data class HelperFailure(val message: String) : DesktopSnifferResult
 }
 
@@ -118,6 +126,8 @@ interface DesktopWebViewSnifferPort {
         pageUrl: String,
         headers: Map<String, String> = emptyMap(),
         timeoutMs: Long = 15_000L,
+        adBlockerEnabled: Boolean = true,
+        useLegacyParser: Boolean = false,
     ): DesktopSnifferResult
 
     /**
@@ -189,6 +199,7 @@ data class DesktopPlatformPorts(
     val tray: DesktopTrayPort? = null,
     val singleInstance: DesktopSingleInstancePort? = null,
     val webViewSniffer: DesktopWebViewSnifferPort? = null,
+    val animeOfflineFactory: ((DesktopStoragePaths, OfflineDownloadStore, UpstreamAddressValidator?, CoroutineScope) -> DesktopAnimeOfflineManager)? = null,
     val defaultApiBaseUrl: String = DEFAULT_DESKTOP_API_BASE_URL,
     val audioOutputDriver: String? = null,
 ) {
