@@ -134,7 +134,10 @@ private final class LocalMockHttpServer: @unchecked Sendable {
     }
 
     private func serve(cfd: Int32) {
-        defer { Darwin.close(cfd) }
+        defer {
+            Darwin.shutdown(cfd, SHUT_WR)
+            Darwin.close(cfd)
+        }
         var acc = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
         let delim = Data([0x0D, 0x0A, 0x0D, 0x0A])

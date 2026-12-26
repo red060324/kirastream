@@ -134,7 +134,14 @@ public final class PinnedHttpBodyReader: @unchecked Sendable {
                 if bytesDelivered >= expected { close() }
                 return Data(out)
             }
-            guard let chunk = try receiveRaw(maxBytes: remaining) else {
+            let chunk: Data?
+            do {
+                chunk = try receiveRaw(maxBytes: remaining)
+            } catch PinnedHttpError.connectionFailed where bytesDelivered < expected {
+                close()
+                throw PinnedHttpError.truncatedBody
+            }
+            guard let chunk else {
                 close()
                 if bytesDelivered < expected {
                     throw PinnedHttpError.truncatedBody
