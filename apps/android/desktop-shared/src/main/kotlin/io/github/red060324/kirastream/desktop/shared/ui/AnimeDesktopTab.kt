@@ -466,13 +466,41 @@ fun AnimeVideoPlayerOverlay(
                 }
             }
             if (state.isResolving || state.player.state == DesktopPlaybackState.LOADING) {
-                CircularProgressIndicator(color = Color.White, modifier = Modifier.testTag("anime_player_loading"))
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(color = Color.White, modifier = Modifier.testTag("anime_player_loading"))
+                    if (state.isResolving) {
+                        Text(
+                            text = "正在解析播放地址...",
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.testTag("anime_player_resolving_hint"),
+                        )
+                    }
+                }
             }
             if (state.errorMessage != null) {
                 Card(modifier = Modifier.padding(16.dp).testTag("anime_player_error")) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(state.errorMessage.orEmpty(), color = MaterialTheme.colorScheme.error)
-                        OutlinedButton(onClick = { controller.exitPlayback() }) { Text("返回") }
+                        if (!state.runtimeMissingDownloadUrl.isNullOrBlank()) {
+                            Text(
+                                text = "官方下载指引：${state.runtimeMissingDownloadUrl}",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.testTag("anime_player_runtime_download_hint"),
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (state.canRetry) {
+                                Button(
+                                    onClick = { controller.retryLastPlayback() },
+                                    modifier = Modifier.testTag("anime_player_retry_button"),
+                                ) { Text("重试") }
+                            }
+                            OutlinedButton(onClick = { controller.exitPlayback() }) { Text("返回") }
+                        }
                     }
                 }
             }

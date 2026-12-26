@@ -42,4 +42,20 @@ class LyricsScrubPolicyTest {
         assertEquals(48f, LyricsScrubPolicy.verticalCenterPaddingDp(80f), 0.01f)
         assertEquals(48f, LyricsScrubPolicy.verticalCenterPaddingDp(0f), 0.01f)
     }
+
+    @Test
+    fun v9a_scrubStage_truthTable_separatesScrollingHairline_fromSettledPill() {
+        // Not scrubbing -> always HIDDEN regardless of scroll state (programmatic auto-scroll never shows overlay)
+        assertEquals(LyricScrubStage.HIDDEN, LyricsScrubPolicy.scrubStage(isScrubbing = false, isDragging = false, isScrollInProgress = false))
+        assertEquals(LyricScrubStage.HIDDEN, LyricsScrubPolicy.scrubStage(isScrubbing = false, isDragging = false, isScrollInProgress = true))
+        assertEquals(LyricScrubStage.HIDDEN, LyricsScrubPolicy.scrubStage(isScrubbing = false, isDragging = true, isScrollInProgress = true))
+
+        // Scrubbing while dragging or flinging -> Stage 1 SCROLLING_HAIRLINE (no shaded pill)
+        assertEquals(LyricScrubStage.SCROLLING_HAIRLINE, LyricsScrubPolicy.scrubStage(isScrubbing = true, isDragging = true, isScrollInProgress = true))
+        assertEquals(LyricScrubStage.SCROLLING_HAIRLINE, LyricsScrubPolicy.scrubStage(isScrubbing = true, isDragging = true, isScrollInProgress = false))
+        assertEquals(LyricScrubStage.SCROLLING_HAIRLINE, LyricsScrubPolicy.scrubStage(isScrubbing = true, isDragging = false, isScrollInProgress = true))
+
+        // Scrubbing settled -> Stage 2 SETTLED_PILL
+        assertEquals(LyricScrubStage.SETTLED_PILL, LyricsScrubPolicy.scrubStage(isScrubbing = true, isDragging = false, isScrollInProgress = false))
+    }
 }

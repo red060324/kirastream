@@ -128,13 +128,10 @@ class PlatformReleaseHelpersTest(unittest.TestCase):
             self.assertTrue(pr.check_protected_environment(pr.REPO, "ios-production"))
 
     def test_target_readiness_on_main_and_synthetic_trees(self):
-        # Current repo: ios and macos ready; windows and web fail-fast
         self.assertTrue(pr.check_target_readiness("ios", REPO_ROOT))
         self.assertTrue(pr.check_target_readiness("macos", REPO_ROOT))
-        with self.assertRaisesRegex(ValueError, "desktop-windows"):
-            pr.check_target_readiness("windows", REPO_ROOT)
-        with self.assertRaisesRegex(ValueError, "apps/web/package.json"):
-            pr.check_target_readiness("web", REPO_ROOT)
+        self.assertTrue(pr.check_target_readiness("windows", REPO_ROOT))
+        self.assertTrue(pr.check_target_readiness("web", REPO_ROOT))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -149,16 +146,23 @@ class PlatformReleaseHelpersTest(unittest.TestCase):
             (root / "apps/android/desktop-macos").mkdir(parents=True)
             (root / "apps/android/desktop-macos/build.gradle.kts").write_text("// macos\n")
             self.assertTrue(pr.check_target_readiness("macos", root))
-            # Windows synthetic ready
+            # Windows missing desktop-windows vs synthetic ready
+            with self.assertRaisesRegex(ValueError, "desktop-windows"):
+                pr.check_target_readiness("windows", root)
             (root / "apps/android/desktop-windows").mkdir(parents=True)
             (root / "apps/android/desktop-windows/build.gradle.kts").write_text("// windows\n")
             self.assertTrue(pr.check_target_readiness("windows", root))
-            # Web missing scripts.build vs ready
-            (root / "apps/web").mkdir(parents=True)
-            (root / "apps/web/package.json").write_text(json.dumps({"name": "@kirastream/web", "scripts": {}}))
-            with self.assertRaisesRegex(ValueError, "scripts.build"):
+            # Web requires a manifest with a non-empty build script.
+            manifest = root / "apps/web/package.json"
+            manifest.parent.mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, r"missing apps/web/package\.json"):
                 pr.check_target_readiness("web", root)
-            (root / "apps/web/package.json").write_text(
+            for scripts in ({}, {"build": "   "}):
+                with self.subTest(scripts=scripts):
+                    manifest.write_text(json.dumps({"name": "@kirastream/web", "scripts": scripts}))
+                    with self.assertRaisesRegex(ValueError, r"scripts\.build"):
+                        pr.check_target_readiness("web", root)
+            manifest.write_text(
                 json.dumps({"name": "@kirastream/web", "scripts": {"build": "vite build"}})
             )
             self.assertTrue(pr.check_target_readiness("web", root))

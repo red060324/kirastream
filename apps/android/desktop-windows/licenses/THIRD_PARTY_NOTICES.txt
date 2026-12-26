@@ -1,0 +1,34 @@
+KiraStream Windows x64 Desktop — Third-Party Software & Corresponding Source Notices
+====================================================================================
+
+KiraStream itself is licensed under the MIT License.
+This Windows x64 distribution bundles the following third-party native components as
+loose, user-replaceable binaries under `<app>/resources/native/` (or `<app>/app/resources/native/`):
+
+1. libmpv-2.dll (LGPL-2.1-or-later, non-GPL build)
+   - Release: zhongfly/mpv-winbuild 2026-12-25-af4a2cd749
+   - Asset: mpv-dev-lgpl-x86_64-20261225-git-af4a2cd749.7z
+   - SHA-256: f50b754efb9a9dbb86e24c203e4a3bb3aee4fc60968061d75882cf8efdc9db79
+   - Build configuration: LGPL build (-Dgpl=false, zero --enable-gpl / --enable-nonfree)
+   - Corresponding Source & Build Recipes:
+     https://github.com/zhongfly/mpv-winbuild/releases/tag/2026-12-25-af4a2cd749
+     https://github.com/mpv-player/mpv
+     https://ffmpeg.org/download.html
+   - License: GNU Lesser General Public License v2.1 or later (see LGPL-2.1.txt)
+   - Replacement instructions: You may replace `native/libmpv-2.dll` inside the installed
+     or portable KiraStream directory with any ABI-compatible x64 `libmpv-2.dll` build,
+     or override its absolute path via `-Dkira.mpv.path=<path-to-libmpv-2.dll>`.
+
+2. Microsoft Edge WebView2 SDK (Static Loader)
+   - NuGet Package: Microsoft.Web.WebView2 1.0.2903.40
+   - SHA-256: ef128016dd1e51c59178c827ed5b8aa3322c57afa8675d930f8109505542ad74
+   - Linked into out-of-process helper `native/kira-webview2-sniffer.exe` via
+     `WebView2LoaderStatic.lib` (MSVC `/MT` static CRT).
+   - License: Microsoft Edge WebView2 SDK License Terms (see WebView2-SDK-License.txt).
+   - Runtime dependency: Uses system-installed Microsoft Edge WebView2 Evergreen Runtime
+     when available; degrades gracefully when absent.
+
+3. JVM & Native Libraries
+   - quickjs-kt (dokar3/quickjs-kt 1.0.0-alpha13): MIT / Apache-2.0
+   - sqlite-jdbc (xerial/sqlite-jdbc 3.49.1.0): Apache-2.0 (SQLite: Public Domain)
+   - JNA & jna-platform (java-native-access/jna 5.15.0): Apache-2.0 / LGPL-2.1-or-later

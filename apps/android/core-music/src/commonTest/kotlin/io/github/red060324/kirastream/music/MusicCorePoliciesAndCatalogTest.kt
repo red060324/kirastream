@@ -341,6 +341,7 @@ class MusicCorePoliciesAndCatalogTest {
             override fun remove(key: String) { m.remove(key) }
         }
         val prefs = MusicPreferences(kv)
+        assertFalse(prefs.isFullScreenCoverEnabled())
         prefs.setPreferredQuality(AudioQuality.FLAC)
         prefs.setPlayMode(PlayMode.SHUFFLE)
         prefs.setActiveScriptId("lx_1")
@@ -360,6 +361,8 @@ class MusicCorePoliciesAndCatalogTest {
             "lx_script:wy:123",
             io.github.red060324.kirastream.music.domain.TrackSourceBinding("lx_1", "ver1", 1000L),
         )
+        prefs.setFullScreenCoverEnabled(true)
+        assertTrue(prefs.isFullScreenCoverEnabled())
 
         val expectedMusicKeys = setOf(
             "music_preferred_quality",
@@ -371,7 +374,9 @@ class MusicCorePoliciesAndCatalogTest {
             "music_script_order_json",
             "music_auto_fallback_enabled",
             "music_track_source_overrides_json",
+            "music_full_screen_cover_enabled",
         )
+        assertEquals(10, expectedMusicKeys.size)
         assertEquals(expectedMusicKeys, writtenKeys)
         assertEquals(MusicPreferences.ALL_KEYS, expectedMusicKeys)
 

@@ -19,6 +19,7 @@ object CrossPlatformTrackMatcher {
 
     const val MAX_DURATION_DIFF_MS: Long = 15_000L
     const val DEFAULT_MAX_CANDIDATES: Int = 3
+    const val UNVERIFIED_DURATION_PENALTY: Int = 16
 
     private val ASCII_VARIANT_TAGS: Set<String> = setOf(
         "dj",
@@ -74,11 +75,12 @@ object CrossPlatformTrackMatcher {
             val candVariants = extractVariantTags(cand.title)
             if ((candVariants - origVariants).isNotEmpty()) continue
 
-            // Duration guard (single-side 0L is allowed)
-            val durationGap = if (origin.durationMs > 0L && cand.durationMs > 0L) {
-                abs(cand.durationMs - origin.durationMs)
-            } else {
-                0L
+            // Duration guard (single-side 0L is allowed, but unverified 0L candidates are explicitly
+            // deprioritized behind verified-duration matches when origin.durationMs > 0L)
+            val durationGap = when {
+                origin.durationMs > 0L && cand.durationMs > 0L -> abs(cand.durationMs - origin.durationMs)
+                origin.durationMs > 0L -> Long.MAX_VALUE
+                else -> 0L
             }
             if (origin.durationMs > 0L && cand.durationMs > 0L && durationGap > MAX_DURATION_DIFF_MS) {
                 continue
@@ -114,11 +116,13 @@ object CrossPlatformTrackMatcher {
                 20 + ratioBonus + if (exactOverlap == origArtists.size && candArtists.size == origArtists.size) 15 else 0
             }
 
-            // Slight bonus for matching title without extra parenthetical tags and closer duration
-            val durationBonus = if (origin.durationMs > 0L && cand.durationMs > 0L) {
-                ((MAX_DURATION_DIFF_MS - durationGap) / 1_000L).toInt().coerceIn(0, 15)
-            } else {
-                0
+            // Bonus for closer verified duration; bounded penalty for unverified 0L when origin has known duration
+            // (strictly smaller than the 40-point exact-vs-substring title gap so wrong songs never outrank exact matches).
+            val durationBonus = when {
+                origin.durationMs > 0L && cand.durationMs > 0L ->
+                    ((MAX_DURATION_DIFF_MS - durationGap) / 1_000L).toInt().coerceIn(0, 15)
+                origin.durationMs > 0L -> -UNVERIFIED_DURATION_PENALTY
+                else -> 0
             }
             matched += Scored(
                 track = cand,

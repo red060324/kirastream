@@ -15,6 +15,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -31,6 +32,7 @@ import io.github.red060324.kirastream.KiraStreamApp
 import io.github.red060324.kirastream.MainActivity
 import io.github.red060324.kirastream.music.domain.AudioTrack
 import io.github.red060324.kirastream.music.domain.ResolvedAudioStream
+import io.github.red060324.kirastream.music.provider.TrialClipPolicy
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
 
@@ -42,6 +44,23 @@ interface MusicPlayerBackend {
         customCacheKey: String?,
         isOfflineLocalFile: Boolean,
         startPositionMs: Long = 0L,
+    )
+
+    fun playMedia(
+        track: AudioTrack,
+        uri: String,
+        headers: Map<String, String>,
+        customCacheKey: String?,
+        isOfflineLocalFile: Boolean,
+        startPositionMs: Long,
+        expectedDurationMs: Long,
+    ) = playMedia(
+        track = track,
+        uri = uri,
+        headers = headers,
+        customCacheKey = customCacheKey,
+        isOfflineLocalFile = isOfflineLocalFile,
+        startPositionMs = startPositionMs,
     )
 
     fun setPlayWhenReady(play: Boolean)
@@ -61,6 +80,13 @@ class KiraMusicService : MediaSessionService() {
     private var exoPlayer: ExoPlayer? = null
     private var forwardingPlayer: QueueForwardingPlayer? = null
     private var mediaSession: MediaSession? = null
+    @Volatile private var trialGatePending: Boolean = false
+    @Volatile private var audioConfirmed: Boolean = false
+    private var activeExpectedDurationMs: Long = 0L
+    private var activeIsOffline: Boolean = false
+    private var activeCustomCacheKey: String? = null
+    private var activeStreamCache: MusicStreamCache? = null
+    private var activePlaybackInstance: Long = -1L
 
     val playerOrNull: ExoPlayer?
         get() = exoPlayer
@@ -125,6 +151,7 @@ class KiraMusicService : MediaSessionService() {
         customCacheKey: String?,
         isOfflineLocalFile: Boolean,
         startPositionMs: Long = 0L,
+        expectedDurationMs: Long = track.durationMs,
     ) {
         val player = exoPlayer ?: return
         val app = application as? KiraStreamApp
@@ -148,7 +175,17 @@ class KiraMusicService : MediaSessionService() {
             expires = controller.expires,
             onHole = if (uri.isEmpty()) controller.resolveMissingBytes() else null,
         )
+        val needsGate = !isOfflineLocalFile && expectedDurationMs >= TrialClipPolicy.MIN_EXPECTED_DURATION_MS
         listener?.let(player::removeListener)
+        trialGatePending = needsGate
+        audioConfirmed = false
+        activeExpectedDurationMs = expectedDurationMs
+        activeIsOffline = isOfflineLocalFile
+        activeCustomCacheKey = customCacheKey
+        activeStreamCache = cache
+        activePlaybackInstance = instance
+        // Explicitly set playWhenReady BEFORE setMediaSource/prepare to clear stale true from prior track/quality switch.
+        player.playWhenReady = !needsGate
         player.setMediaSource(source, startPositionMs.coerceAtLeast(0L))
         val events = object : Player.Listener {
             private fun current() = listener === this && currentInstance() === this@KiraMusicService &&
@@ -160,15 +197,27 @@ class KiraMusicService : MediaSessionService() {
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (!current()) return
-                if (playbackState == Player.STATE_READY && customCacheKey != null &&
-                    player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)) {
-                    cache?.confirmAudio(customCacheKey)
-                }
-                controller.onBackendPlaybackStateChanged(
-                    playbackState == Player.STATE_BUFFERING,
-                    playbackState == Player.STATE_ENDED,
-                    player.duration.coerceAtLeast(0),
+                evaluateMediaReadiness(
+                    controller = controller,
+                    playbackState = playbackState,
+                    actualDurationMs = player.duration,
+                    audioTrackSelected = player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO),
+                    fromTimeline = false,
                 )
+            }
+
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                if (!current()) return
+                val state = player.playbackState
+                if (state == Player.STATE_READY || state == Player.STATE_ENDED) {
+                    evaluateMediaReadiness(
+                        controller = controller,
+                        playbackState = state,
+                        actualDurationMs = player.duration,
+                        audioTrackSelected = player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO),
+                        fromTimeline = true,
+                    )
+                }
             }
 
             override fun onPositionDiscontinuity(
@@ -191,12 +240,76 @@ class KiraMusicService : MediaSessionService() {
         listener = events
         player.addListener(events)
         player.prepare()
-        player.playWhenReady = true
+    }
+
+    internal fun evaluateMediaReadiness(
+        controller: MusicPlaybackController,
+        playbackState: Int,
+        actualDurationMs: Long,
+        audioTrackSelected: Boolean,
+        fromTimeline: Boolean,
+    ) {
+        val player = exoPlayer ?: return
+        val instance = activePlaybackInstance
+        val cache = activeStreamCache
+        val cacheKey = activeCustomCacheKey
+        val normalizedDuration = actualDurationMs.coerceAtLeast(0L)
+
+        if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
+            if (normalizedDuration > 0L) {
+                if (TrialClipPolicy.isSuspectedTrialClip(activeExpectedDurationMs, normalizedDuration, activeIsOffline)) {
+                    if (cacheKey != null) {
+                        cache?.invalidate(cacheKey)
+                    }
+                    stopMedia()
+                    controller.onBackendTrialClipDetected(instance, normalizedDuration)
+                    return
+                }
+                if (!audioConfirmed && cacheKey != null && audioTrackSelected) {
+                    cache?.confirmAudio(cacheKey)
+                    audioConfirmed = true
+                }
+                if (trialGatePending) {
+                    trialGatePending = false
+                    if (controller.acceptsStart(instance)) {
+                        player.playWhenReady = true
+                    }
+                }
+            } else if (playbackState == Player.STATE_READY && trialGatePending) {
+                // C.TIME_UNSET headless/chunked stream: release gate to prevent deadlock,
+                // but defer confirmAudio until onTimelineChanged provides a positive duration.
+                trialGatePending = false
+                if (controller.acceptsStart(instance)) {
+                    player.playWhenReady = true
+                }
+            }
+        }
+
+        if (!fromTimeline) {
+            controller.onBackendPlaybackStateChanged(
+                playbackState == Player.STATE_BUFFERING,
+                playbackState == Player.STATE_ENDED,
+                normalizedDuration,
+            )
+        }
+    }
+
+    fun setPlayWhenReady(play: Boolean) {
+        if (play && trialGatePending) return
+        exoPlayer?.playWhenReady = play
     }
 
     fun stopMedia() {
         listener?.let { exoPlayer?.removeListener(it) }
         listener = null
+        trialGatePending = false
+        audioConfirmed = false
+        activeExpectedDurationMs = 0L
+        activeIsOffline = false
+        activeCustomCacheKey = null
+        activeStreamCache = null
+        activePlaybackInstance = -1L
+        exoPlayer?.playWhenReady = false
         exoPlayer?.stop()
         exoPlayer?.clearMediaItems()
     }
@@ -448,6 +561,26 @@ class ServiceBackedMusicPlayerBackend(
         isOfflineLocalFile: Boolean,
         startPositionMs: Long,
     ) {
+        playMedia(
+            track = track,
+            uri = uri,
+            headers = headers,
+            customCacheKey = customCacheKey,
+            isOfflineLocalFile = isOfflineLocalFile,
+            startPositionMs = startPositionMs,
+            expectedDurationMs = track.durationMs,
+        )
+    }
+
+    override fun playMedia(
+        track: AudioTrack,
+        uri: String,
+        headers: Map<String, String>,
+        customCacheKey: String?,
+        isOfflineLocalFile: Boolean,
+        startPositionMs: Long,
+        expectedDurationMs: Long,
+    ) {
         val controller = (context.applicationContext as KiraStreamApp).musicPlaybackController
         val instance = controller.state.value.instance
         ensureServiceAndRun { service ->
@@ -459,6 +592,7 @@ class ServiceBackedMusicPlayerBackend(
                 customCacheKey = customCacheKey,
                 isOfflineLocalFile = isOfflineLocalFile,
                 startPositionMs = startPositionMs,
+                expectedDurationMs = expectedDurationMs,
             )
         }
     }
@@ -466,7 +600,7 @@ class ServiceBackedMusicPlayerBackend(
     override fun setPlayWhenReady(play: Boolean) {
         val service = KiraMusicService.currentInstance() ?: return
         runOnMain {
-            service.playerOrNull?.playWhenReady = play
+            service.setPlayWhenReady(play)
         }
     }
 

@@ -6,6 +6,7 @@ import io.github.red060324.kirastream.core.domain.port.MediaFocusCoordinator
 import io.github.red060324.kirastream.music.catalog.MusicCatalogService
 import io.github.red060324.kirastream.music.domain.AudioQuality
 import io.github.red060324.kirastream.music.domain.AudioTrack
+import io.github.red060324.kirastream.music.domain.AudioTrackKey
 import io.github.red060324.kirastream.music.domain.LyricsDocument
 import io.github.red060324.kirastream.music.domain.MusicDomainException
 import io.github.red060324.kirastream.music.domain.MusicError
@@ -23,6 +24,7 @@ import io.github.red060324.kirastream.music.port.MusicPreferences
 import io.github.red060324.kirastream.music.provider.AudioResolutionPipeline
 import io.github.red060324.kirastream.music.provider.CrossPlatformTrackMatcher
 import io.github.red060324.kirastream.music.provider.MusicHttpGuard
+import io.github.red060324.kirastream.music.provider.TrialClipPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -144,7 +146,30 @@ class MusicPlaybackController(
     internal var expires: Long? = null
         private set
     @Volatile private var pendingPreference: AudioQuality? = null
+    @Volatile private var currentExpectedDurationMs: Long = 0L
+    @Volatile private var pendingQualitySwitch: PendingQualitySwitch? = null
+    @Volatile private var pendingTrackBinding: PendingTrackBinding? = null
     private var lastSave = 0L
+
+    private data class PendingQualitySwitch(
+        val targetInstance: Long,
+        val originalQuality: AudioQuality,
+        val targetQuality: AudioQuality,
+        val positionMs: Long,
+        val originTrack: AudioTrack,
+        val effectiveTrack: AudioTrack,
+        val pinnedId: String,
+        val pinnedVersion: String?,
+        val manualOverrideScriptId: String?,
+        val fallbackScriptName: String?,
+    )
+
+    private data class PendingTrackBinding(
+        val targetInstance: Long,
+        val trackKey: AudioTrackKey,
+        val scriptId: String,
+        val scriptVersion: String,
+    )
 
     private val restoring = queueStore?.let { store ->
         scope.launch {
@@ -702,6 +727,9 @@ class MusicPlaybackController(
         consecutiveVersionRecoveries = 0
         totalVersionRecoveries = 0
         selection = null
+        currentExpectedDurationMs = 0L
+        pendingQualitySwitch = null
+        pendingTrackBinding = null
         pendingPlayNextCount = 0
         currentAttemptedPairs.clear()
         currentAttemptedCrossTrackKeys.clear()
@@ -812,27 +840,42 @@ class MusicPlaybackController(
             emitNotice("当前为离线 ${cur.activeQuality.shortBadge}，不可切换在线音质")
             return
         }
-        if (targetQuality == cur.activeQuality && cur.error == null) {
+        val existingPending = pendingQualitySwitch
+        val verifiedOriginalQuality = existingPending?.originalQuality ?: cur.activeQuality
+        if (targetQuality == cur.activeQuality && existingPending == null && cur.error == null) {
             return
         }
         if (!prepared || !wantsPlayback || cur.isResolving) return
         val pinnedId = cur.manualOverrideScriptId ?: cur.activeScriptId ?: return
+        val pinnedVersion = cur.scriptVersion
+        val fallbackScriptName = cur.fallbackScriptName
         _state.update { it.copy(isResolving = true, statusNoticeEvent = null) }
         resetPreload()
         resolveJob = scope.launch {
             try {
-                val target = sources.selectPinned(effectiveTrack, targetQuality, pinnedId, cur.scriptVersion)
+                val target = sources.selectPinned(effectiveTrack, targetQuality, pinnedId, pinnedVersion)
                 if (target.quality != targetQuality) throw MusicDomainException(MusicError.UnsupportedQuality(targetQuality))
                 val stream = sources.resolve(effectiveTrack, target, exact = true)
                 if (!isActive || cur.instance != state.value.instance || mediaFocusCoordinator.isExclusiveForegroundActive.value) return@launch
-                val position = backend.currentPositionMs()
-                preferences.setPreferredQuality(stream.quality)
+                val position = backend.currentPositionMs().takeIf { it > 0L } ?: cur.positionMs
                 generation++
+                val nextInstance = generation
                 refreshing = false
                 consecutiveVersionRecoveries = 0
                 totalVersionRecoveries = 0
+                pendingQualitySwitch = PendingQualitySwitch(
+                    targetInstance = nextInstance,
+                    originalQuality = verifiedOriginalQuality,
+                    targetQuality = stream.quality,
+                    positionMs = position,
+                    originTrack = originTrack,
+                    effectiveTrack = effectiveTrack,
+                    pinnedId = pinnedId,
+                    pinnedVersion = pinnedVersion,
+                    manualOverrideScriptId = cur.manualOverrideScriptId,
+                    fallbackScriptName = fallbackScriptName,
+                )
                 start(originTrack, effectiveTrack, stream, target, position, cur.manualOverrideScriptId)
-                emitNotice("已切换至 ${stream.quality.shortBadge}")
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -931,10 +974,114 @@ class MusicPlaybackController(
     internal fun acceptsStart(instance: Long) = state.value.instance == instance &&
         wantsPlayback && !mediaFocusCoordinator.isExclusiveForegroundActive.value
 
+    private fun commitPendingConfirmations(instance: Long) {
+        val binding = pendingTrackBinding
+        if (binding != null && binding.targetInstance == instance) {
+            pendingTrackBinding = null
+            resolutionPipeline.recordTrackBinding(
+                trackKey = binding.trackKey,
+                scriptId = binding.scriptId,
+                scriptVersion = binding.scriptVersion,
+            )
+        }
+        val qualitySwitch = pendingQualitySwitch
+        if (qualitySwitch != null && qualitySwitch.targetInstance == instance) {
+            pendingQualitySwitch = null
+            preferences.setPreferredQuality(qualitySwitch.targetQuality)
+            emitNotice("已切换至 ${qualitySwitch.targetQuality.shortBadge}")
+        }
+    }
+
+    private fun rollbackPendingQualitySwitch(
+        sw: PendingQualitySwitch,
+        noticeMessage: String,
+    ) {
+        pendingQualitySwitch = null
+        val failedSelection = selection
+        if (failedSelection != null) {
+            sources.invalidate(failedSelection.identity)
+        }
+        if (!wantsPlayback) {
+            backend.stopAndClear()
+            prepared = false
+            _state.update {
+                it.copy(
+                    isPlaying = false,
+                    isBuffering = false,
+                    isResolving = false,
+                    activeQuality = sw.originalQuality,
+                )
+            }
+            return
+        }
+        val gen = ++generation
+        resolveJob?.cancel()
+        progressJob?.cancel()
+        prepared = false
+        selection = null
+        expires = null
+        backend.stopAndClear()
+        _state.update {
+            it.copy(
+                instance = gen,
+                isPlaying = false,
+                isResolving = true,
+                isBuffering = false,
+                activeQuality = sw.originalQuality,
+                positionMs = sw.positionMs,
+                error = null,
+            )
+        }
+        resetPreload()
+        resolveJob = scope.launch {
+            try {
+                val restored = sources.selectPinned(
+                    sw.effectiveTrack,
+                    sw.originalQuality,
+                    sw.pinnedId,
+                    sw.pinnedVersion,
+                )
+                if (!isActive || gen != generation) return@launch
+                val stream = sources.resolve(sw.effectiveTrack, restored, exact = true)
+                if (!isActive || gen != generation) return@launch
+                if (mediaFocusCoordinator.isExclusiveForegroundActive.value) {
+                    pause()
+                    return@launch
+                }
+                start(
+                    originTrack = sw.originTrack,
+                    playbackTrack = sw.effectiveTrack,
+                    stream = stream,
+                    source = restored,
+                    position = sw.positionMs,
+                    manualOverrideScriptId = sw.manualOverrideScriptId,
+                    notice = noticeMessage,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isActive && gen == generation) {
+                    fail(safeError((e as? MusicDomainException)?.error))
+                }
+            }
+        }
+    }
+
     fun onBackendIsPlayingChanged(isPlaying: Boolean) {
         if (isPlaying && (!wantsPlayback || mediaFocusCoordinator.isExclusiveForegroundActive.value)) {
             backend.setPlayWhenReady(false)
             return
+        }
+        if (isPlaying) {
+            val cur = state.value
+            val backendDur = backend.currentDurationMs()
+            if (backendDur > 0L && !cur.isOfflinePlayback &&
+                TrialClipPolicy.isSuspectedTrialClip(currentExpectedDurationMs, backendDur, isOffline = false)
+            ) {
+                handleTrialClipDetected(cur.instance, backendDur)
+                return
+            }
+            commitPendingConfirmations(cur.instance)
         }
         _state.update { cur ->
             if (!isPlaying) {
@@ -954,15 +1101,105 @@ class MusicPlaybackController(
         }
     }
 
+    fun onBackendTrialClipDetected(instance: Long, actualDurationMs: Long) {
+        handleTrialClipDetected(instance, actualDurationMs)
+    }
+
+    private fun handleTrialClipDetected(instance: Long, actualDurationMs: Long) {
+        val cur = state.value
+        if (instance != cur.instance || !prepared || cur.isOfflinePlayback || !cur.hasActiveTrack) {
+            return
+        }
+        pendingTrackBinding = null
+        val activeSwitch = pendingQualitySwitch
+        if (activeSwitch != null && activeSwitch.targetInstance == cur.instance) {
+            rollbackPendingQualitySwitch(
+                sw = activeSwitch,
+                noticeMessage = "切换音质失败（疑似试听片段），已保持 ${activeSwitch.originalQuality.shortBadge}",
+            )
+            return
+        }
+
+        val failedSelection = selection
+        val effectiveTrack = cur.effectivePlaybackTrack ?: return
+        if (failedSelection != null) {
+            sources.invalidate(failedSelection.identity)
+            resolutionPipeline.reportStreamFailure(
+                trackKey = effectiveTrack.key,
+                scriptId = failedSelection.ref.id,
+                scriptVersion = failedSelection.ref.version,
+                nonAudio = false,
+            )
+        }
+
+        if (!wantsPlayback) {
+            backend.stopAndClear()
+            prepared = false
+            progressJob?.cancel()
+            _state.update { it.copy(isPlaying = false, isBuffering = false, isResolving = false) }
+            return
+        }
+
+        val trialError = MusicError.NetworkFailure(
+            userMessage = "疑似仅返回试听片段（${formatTrialDuration(actualDurationMs)}），请手动换源",
+        )
+        val failedId = failedSelection?.ref?.id ?: cur.activeScriptId
+        if (cur.currentTrack?.key?.providerId == SourceProviderId.LX_SCRIPT &&
+            cur.manualOverrideScriptId == null &&
+            resolutionPipeline.isAutoFallbackEnabled()
+        ) {
+            val nextAttemptedPairs = currentAttemptedPairs.toMutableSet().apply {
+                if (!failedId.isNullOrBlank()) add(effectiveTrack.key.serialized to failedId)
+            }
+            playAtIndex(
+                queue = cur.queue,
+                index = cur.currentIndex,
+                startPositionMs = cur.positionMs,
+                manualOverrideScriptId = null,
+                resetSleepTimerIfManual = false,
+                forceOnline = true,
+                retry = false,
+                preferred = cur.activeQuality,
+                fallbackTrack = cur.fallbackPlaybackTrack,
+                attemptedPairs = nextAttemptedPairs,
+                attemptedCrossTrackKeys = currentAttemptedCrossTrackKeys.toSet(),
+                crossPlatformCandidates = currentCrossPlatformCandidates,
+                lastError = trialError,
+                queueContextId = cur.queueContextId,
+            )
+            return
+        }
+
+        resolveJob?.cancel()
+        fail(trialError)
+    }
+
+    private fun formatTrialDuration(ms: Long): String {
+        val totalSec = (ms / 1_000L).coerceAtLeast(0L)
+        val min = totalSec / 60L
+        val sec = totalSec % 60L
+        return "${min.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}"
+    }
+
     fun onBackendPlaybackStateChanged(
         isBuffering: Boolean,
         ended: Boolean,
         durationMs: Long,
     ) {
-        _state.update { cur ->
-            cur.copy(
+        val cur = state.value
+        if (durationMs > 0L && !cur.isOfflinePlayback &&
+            TrialClipPolicy.isSuspectedTrialClip(currentExpectedDurationMs, durationMs, isOffline = false)
+        ) {
+            handleTrialClipDetected(cur.instance, durationMs)
+            return
+        }
+        if (!isBuffering && !ended && durationMs > 0L) {
+            commitPendingConfirmations(cur.instance)
+        }
+        _state.update { stateNow ->
+            stateNow.copy(
                 isBuffering = isBuffering,
-                durationMs = if (durationMs > 0L) durationMs else cur.durationMs,
+                durationMs = if (durationMs > 0L) durationMs else stateNow.durationMs,
             )
         }
         if (isBuffering) ensureProgressPoller()
@@ -1047,6 +1284,15 @@ class MusicPlaybackController(
         if (cur.isOfflinePlayback) {
             resolveJob?.cancel()
             fail(MusicError.NetworkFailure(httpCode, "本地音频播放失败"))
+            return
+        }
+
+        val activeSwitch = pendingQualitySwitch
+        if (activeSwitch != null && activeSwitch.targetInstance == cur.instance) {
+            rollbackPendingQualitySwitch(
+                sw = activeSwitch,
+                noticeMessage = "切换音质失败，保持当前音质",
+            )
             return
         }
 
@@ -1161,6 +1407,8 @@ class MusicPlaybackController(
     private fun fail(error: MusicError) {
         wantsPlayback = false
         prepared = false
+        pendingQualitySwitch = null
+        pendingTrackBinding = null
         backend.stopAndClear()
         progressJob?.cancel()
         _state.update {
@@ -1216,6 +1464,9 @@ class MusicPlaybackController(
             consecutiveVersionRecoveries = 0
             totalVersionRecoveries = 0
         }
+        currentExpectedDurationMs = 0L
+        pendingQualitySwitch = null
+        pendingTrackBinding = null
         pendingPreference = if (!retry && manualOverrideScriptId == null && attemptedPairs.isEmpty() && fallbackTrack == null) preferred else null
         selection = null
         expires = null
@@ -1478,7 +1729,8 @@ class MusicPlaybackController(
                             if (track.key.providerId == SourceProviderId.LX_SCRIPT &&
                                 (manualOverrideScriptId != null || triggeredFallback)
                             ) {
-                                resolutionPipeline.recordTrackBinding(
+                                pendingTrackBinding = PendingTrackBinding(
+                                    targetInstance = gen,
                                     trackKey = track.key,
                                     scriptId = candidateSel.ref.id,
                                     scriptVersion = candidateSel.ref.version,
@@ -1654,6 +1906,8 @@ class MusicPlaybackController(
     ) {
         val isCrossPlatform = playbackTrack.key != originTrack.key
         val noticeEvent = notice?.let { NoticeEvent(++noticeSeq, it) }
+        val expectedDuration = TrialClipPolicy.expectedDurationMs(originTrack.durationMs, playbackTrack.durationMs)
+        currentExpectedDurationMs = expectedDuration
         selection = source
         expires = stream.expiresAtEpochMs
         prepared = true
@@ -1679,7 +1933,15 @@ class MusicPlaybackController(
             )
         }
         // Keep mediaId & notification metadata bound to originTrack while customCacheKey isolates playbackTrack bytes.
-        backend.playMedia(originTrack, stream.url, stream.headers, source?.identity, source == null, position)
+        backend.playMedia(
+            track = originTrack,
+            uri = stream.url,
+            headers = stream.headers,
+            customCacheKey = source?.identity,
+            isOfflineLocalFile = source == null,
+            startPositionMs = position,
+            expectedDurationMs = expectedDuration,
+        )
         if (backend.isRunning()) {
             _state.update { it.copy(isBuffering = false) }
             onBackendIsPlayingChanged(true)
@@ -1700,14 +1962,21 @@ class MusicPlaybackController(
 
     private fun samplePosition() {
         if (!prepared || !backend.hasMedia()) return
+        val cur = state.value
         val pos = backend.currentPositionMs().coerceAtLeast(0)
         val dur = backend.currentDurationMs()
+        if (dur > 0L && !cur.isOfflinePlayback &&
+            TrialClipPolicy.isSuspectedTrialClip(currentExpectedDurationMs, dur, isOffline = false)
+        ) {
+            handleTrialClipDetected(cur.instance, dur)
+            return
+        }
         val buffer = backend.bufferedPositionMs()
-        _state.update { cur ->
-            cur.copy(
+        _state.update { stateNow ->
+            stateNow.copy(
                 positionMs = pos,
                 bufferedPositionMs = buffer.coerceAtLeast(pos),
-                durationMs = dur.takeIf { it > 0 } ?: cur.durationMs,
+                durationMs = dur.takeIf { it > 0 } ?: stateNow.durationMs,
             )
         }
     }

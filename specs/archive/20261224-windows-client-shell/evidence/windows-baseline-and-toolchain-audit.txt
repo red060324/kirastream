@@ -1,0 +1,89 @@
+KiraStream Windows Client Shell — Baseline, Bytecode & Toolchain Audit
+Date: 2026-12-24
+Local Host Environment (Substitute): macOS Apple Silicon, OpenJDK 17.0.21.1 (Homebrew), Node v26.0.0, Gradle 9.9.4
+CI Target Environment: Ubuntu (`android-gate`, Gradle 8.10.2) + GitHub Actions `windows-latest` (`windows-2025`/`windows-2022`, Temurin JDK 17, WiX Toolset v3.14, Gradle 8.10.2)
+Note: Local substitute host runs Gradle 9.9.4 whereas `.github/workflows/ci.yml` locks Gradle 8.10.2 (no wrapper checked in). No native Windows host is connected locally; Windows runtime/installer behavior and Gradle 8.10.2 coexistence are explicitly gated on CI/real-device verification.
+
+=== 1. Existing Repository Baseline Gates ===
+1.1 `make agent-check`: EXIT 0
+    Branch: feat/windows-client-shell | Base: origin/main (21b78dc)
+1.2 `make pre-merge`: EXIT 0
+    - compliance_scan.sh: zero violations
+    - go vet + go test -race: all 6 test packages PASS (acfilter, rag, spoiler, repository, service, transport)
+    - npm run typecheck: @kirastream/shared-types, @kirastream/admin, @kirastream/desktop PASS
+    - npm run test: admin (2/2 PASS), desktop (4/4 PASS: calendar.test.ts 2, security.test.ts 2)
+1.3 `bash .agents/skills/kirastream-kmp-architecture/scripts/check_kmp_boundaries.sh`: EXIT 0
+    Note: Script currently scans only `apps/android/core-*`; does not yet guard desktop shared modules against OS-specific imports.
+1.4 `cd apps/android && gradle :core-common:desktopTest :core-anime:desktopTest :core-music:desktopTest --no-daemon`:
+    BUILD SUCCESSFUL in 48s (on local Gradle 9.9.4)
+    Total desktopTest count: 109 tests, 0 failures, 0 errors across 25 test suites:
+      - :core-common: 6 tests (DomainCoreContractsTest)
+      - :core-anime: 78 tests (20 suites covering catalog, Kazumi XPath/API engine, fingerprint,
+        settings, TTL cache, local library, Danmaku/WatchParty WS, rule store, search aliases)
+      - :core-music: 25 tests (4 suites covering 5-platform catalogs, playlist/miniplayer/LRCLIB
+        policies, native QuickJS sandbox, LX compat polyfills, source repo SHA-256 & probe)
+
+=== 2. Code Scale & Capability Gap Comparison ===
+2.1 `apps/desktop` Electron + React 19 seed (Phase 1 only):
+    - electron/main.ts: 65 lines (BrowserWindow + 2 IPC handlers: APP_GET_INFO, SHELL_OPEN_EXTERNAL)
+    - electron/preload.ts: 10 lines
+    - electron/security.ts + security.test.ts: 28 lines
+    - src/App.tsx: 306 lines (calendar, search, anime detail, demo stream button)
+    - src/components/VideoPlayer.tsx: 55 lines (plain HTML5 <video src=...> placeholder; NO WebGL2, NO danmaku, NO HTTP 206 proxy)
+    - src/api/client.ts (37), src/store/useAppStore.ts (35), src/main.tsx (22), src/utils/calendar*.ts (40), src/env.d.ts (8): 142 lines
+    - TOTAL apps/desktop TS/TSX lines: 606 lines
+    - Missing from apps/desktop: Kazumi rule engine/XPath/challenge recovery, danmaku WS/buckets/canvas, watch party, cloud progress sync, 16MB fingerprint, local library/favorites, anime offline, entire music domain (5-platform catalogs, LX QuickJS sandbox, source repo/probe, lyrics, playlists, music offline), domain storage management, Windows tray/SMTC/packaging.
+
+2.2 KMP Shared Core Modules already compiling & tested on JVM `desktop` target (`commonMain` + `jvmCommonMain`):
+    - :core-common: 833 lines
+    - :core-anime: 5,439 lines
+    - :core-music: 6,482 lines
+    - TOTAL reusable KMP core lines on Desktop JVM: 12,754 lines (21.0x existing Electron seed)
+
+2.3 Kazumi WebView Dependency Source Audit (CRITICAL):
+    - `KazumiRule.kt#L20,L110`: `useWebview: Boolean = true` is the default for Kazumi rules.
+    - `KazumiRuleEngine.kt`: only performs `search()` and `fetchChapterRoads()` returning episode page URLs, NOT direct media stream extraction from JS-rendered pages.
+    - `WebViewStreamSniffer.kt#L448-L460`: if `episodePageUrl` is neither a direct media URL nor query-decodable via `decodeVideoSource()`, and `!rule.useWebview` (or no sniffer exists), it returns `CandidateResult.Missing` — there is NO pure-HTTP HTML player-page stream extractor fallback in `:core-anime`.
+    - Consequence: Without a `StreamSnifferPort` (e.g., Windows Edge WebView2), most `useWebview=true` Kazumi community sites can search/list episodes on Desktop but CANNOT resolve playback streams; only direct-stream rules, query-embedded rules, local video files, demo streams, and full 5-platform Music work.
+
+2.4 M3u8LocalRewriter & Offline Storage Audit:
+    - `M3u8LocalRewriter.kt#L51-L78`: rewrites relative segment URIs to remote absolute HTTP URLs into `cacheRootDir/kira_sniffed_playlists/` with 6h auto-eviction — it is NOT an offline HLS segment downloader or local-segment manifest rewriter.
+    - `UrlUtils.kt#L244-L262`: `pathToFileUri` already normalizes Windows `\` and drive letters (`C:/... -> file:///C:/...`).
+    - `MusicOfflineFilePort.jvm.kt#L67-L89`: `atomicMovePartToFinal` already implements 3-step fallback (`ATOMIC_MOVE` -> `REPLACE_EXISTING` -> `delete+renameTo`) resilient to Windows file locks.
+
+=== 3. Parallel Worktree & License Check ===
+- `git worktree list`: `client-macos` (`feat/macos-client-shell`) and `client-ios` (`feat/ios-client-shell`) are both at `21b78dc` with clean trees and no `specs/changes/` yet.
+- Repository `LICENSE` (`LICENSE#L1-L21`): MIT License. Distributing a GPLv3 `libmpv-2.dll` (e.g., default `shinchiro/mpv-winbuild-cmake`) linked in-process via JNA conflicts with MIT redistribution; must use verified LGPL builds (`zhongfly/mpv-winbuild` `mpv-dev-lgpl-x86_64-*.7z` compiled with `-Dgpl=false`, or self-built LGPL CI artifact) or external user-installed mpv.
+- `specs/capabilities/README.md` summary header still cites `5bc5abdf` (v1.5.11), while the actual files under `specs/capabilities/{navigation,playback,resolution,workflow}/spec.md` already contain archived M1/M2/v1.7.0 capabilities.
+
+=== 4. Bytecode & Native Binary Audit of `quickjs-kt-jvm:1.0.0-alpha13` ===
+Inspected local Gradle cache JAR: `io.github.dokar3:quickjs-kt-jvm:1.0.0-alpha13` (`quickjs-jvm.jar`)
+4.1 `jar tvf quickjs-jvm.jar | grep jni/`:
+    - jni/linux_aarch64/libquickjs.so    (933,520 bytes)
+    - jni/linux_x64/libquickjs.so        (968,704 bytes)
+    - jni/macos_aarch64/libquickjs.dylib (817,488 bytes)
+    - jni/macos_x64/libquickjs.dylib     (771,484 bytes)
+    - jni/windows_x64/libquickjs.dll     (828,928 bytes)
+    - MISSING: jni/windows_aarch64/* (NO Windows ARM64 native DLL bundled)
+4.2 `javap -c -v com.dokar.quickjs.Platform_jvmKt`:
+    - Maps `os.arch` ("amd64" | "x86_64") -> "x64"; "aarch64" -> "aarch64".
+    - On `os.name.contains("windows") && arch == "x64"`: loads `/jni/windows_x64/libquickjs.dll`.
+    - On `os.name.contains("windows") && arch != "x64"` (e.g., Windows ARM64 native JDK): throws `IllegalStateException`.
+    - Extracts via `Files.createTempFile("quickjs", null)` + `deleteOnExit()` + `System.load(path)`. On Windows, mapped DLLs stay locked until process exit, so stale `quickjs*.tmp` files may accumulate in `%TEMP%` unless cleaned best-effort on startup.
+
+=== 5. Desktop JVM Dependency & Kotlin 2.1.0 Compatibility Audit ===
+Current repo toolchain: Kotlin 2.1.0, AGP 8.7.3, Ktor 3.1.0, Coroutines 1.10.1, Coil 3.0.4, MaterialKolor 2.0.1, quickjs-kt 1.0.0-alpha13, JDK 17.
+5.1 Compatible with Kotlin 2.1.0 (VERIFIED from Maven `.module`/`.pom`):
+    - `org.jetbrains.compose:compose-gradle-plugin:1.7.3` (`runtime-desktop:1.7.3` & `material3-desktop:1.7.3` require `kotlin-stdlib:1.9.24`) -> COMPATIBLE
+    - `io.coil-kt.coil3:coil-compose-jvm:3.0.4` (`2.0.21`) + `coil-network-okhttp-jvm:3.0.4` -> COMPATIBLE
+    - `com.materialkolor:material-kolor-jvm:2.0.1` (`2.1.0`) -> COMPATIBLE
+    - `org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.10.1` (`2.1.0`) -> COMPATIBLE
+    - `org.xerial:sqlite-jdbc:3.49.1.0` (pure Java + bundled native DLLs, zero kotlin-stdlib lock) -> COMPATIBLE
+    - `net.java.dev.jna:jna-platform:5.19.1` (pure Java 8+, zero kotlin-stdlib lock) -> COMPATIBLE
+    - `uk.co.caprica:vlcj:4.12.1` (pure Java 11+, evaluated alternative) -> COMPATIBLE
+    - JDK 17 `com.sun.net.httpserver.HttpServer` (`jdk.httpserver`, single-threaded unless `setExecutor` configured!) & `java.awt.SystemTray` (`java.desktop`) -> VERIFIED via `javap`
+5.2 INCOMPATIBLE or MISSING (VERIFIED Traps):
+    - `org.jetbrains.compose:1.8.0`: `runtime-desktop:1.8.0` requires `kotlin-stdlib:2.1.10`
+    - `org.openani.mediamp:mediamp-mpv-jvm:0.6.0`: requires `kotlin-stdlib:2.3.10`
+    - `androidx.sqlite:sqlite-bundled-jvm:2.5.0`: requires `kotlin-stdlib:2.1.10`
+    - `io.github.selemba1000:JMTC`: Maven Central search (`g:io.github.selemba1000`) returned `numFound: 0`

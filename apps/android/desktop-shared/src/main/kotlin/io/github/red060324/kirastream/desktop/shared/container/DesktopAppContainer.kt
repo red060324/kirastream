@@ -14,6 +14,7 @@ import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.desktop.shared.media.LibMpvAudioPlayer
 import io.github.red060324.kirastream.desktop.shared.media.LibMpvVideoPlayer
+import io.github.red060324.kirastream.desktop.shared.offline.DesktopAnimeOfflineManager
 import io.github.red060324.kirastream.desktop.shared.playback.DesktopAnimePlaybackController
 import io.github.red060324.kirastream.desktop.shared.playback.DesktopMediaCommandRouter
 import io.github.red060324.kirastream.desktop.shared.playback.DesktopMusicPlaybackController
@@ -22,6 +23,7 @@ import io.github.red060324.kirastream.desktop.shared.port.DesktopPlatformPorts
 import io.github.red060324.kirastream.desktop.shared.port.DesktopVideoPlayerPort
 import io.github.red060324.kirastream.desktop.shared.proxy.DesktopLocalMediaProxy
 import io.github.red060324.kirastream.desktop.shared.proxy.UpstreamAddressValidator
+import io.github.red060324.kirastream.desktop.shared.storage.DesktopCookieStore
 import io.github.red060324.kirastream.desktop.shared.storage.DesktopDomainStorageBinding
 import io.github.red060324.kirastream.desktop.shared.storage.DesktopDomainStorageManager
 import io.github.red060324.kirastream.desktop.shared.storage.DesktopKeyValueStore
@@ -157,8 +159,17 @@ class DesktopAppContainer(
         addressValidator = addressValidatorOverride,
     )
 
+    val cookieStore: DesktopCookieStore = DesktopCookieStore(paths.appDataRoot.resolve("cookies.json"))
+
     val ruleStore: KazumiRuleStore = KazumiRuleStore(database.ruleSnapshotStorage)
-    val ruleEngine: KazumiRuleEngine = KazumiRuleEngine()
+    val ruleEngine: KazumiRuleEngine = KazumiRuleEngine(cookieStore = cookieStore)
+
+    val animeOfflineManager: DesktopAnimeOfflineManager? = ports.animeOfflineFactory?.invoke(
+        paths,
+        database.offlineDownloadStore,
+        addressValidatorOverride,
+        appScope,
+    )
 
     private val musicHttpClient: HttpClient = musicHttpClientOverride ?: MusicHttpGuard.createCookieFreeClient()
     private val ownsMusicHttpClient: Boolean = musicHttpClientOverride == null
@@ -201,7 +212,7 @@ class DesktopAppContainer(
                 registration = AnimeStorageRegistration,
                 catalogTtlCache = animeCatalogTtlCache,
                 imageLoader = animeImageLoader,
-                offlineEngine = null, // Capability by presence: anime offline deferred to Phase 2
+                offlineEngine = animeOfflineManager, // Capability by presence: null on macOS Phase 1, enabled on Windows
                 webViewSniffer = ports.webViewSniffer,
             ),
             MusicDomainId to DesktopDomainStorageBinding(
@@ -244,6 +255,7 @@ class DesktopAppContainer(
         focusCoordinator = focusCoordinator,
         mediaSession = ports.systemMediaSession,
         scope = appScope,
+        cookieStore = cookieStore,
     )
 
     val mediaCommandRouter: DesktopMediaCommandRouter = DesktopMediaCommandRouter(
@@ -345,6 +357,7 @@ class DesktopAppContainer(
             runCatching { musicHttpClient.close() }
         }
         runCatching { ruleEngine.close() }
+        runCatching { animeOfflineManager?.close() }
         runCatching { coilOkHttpClient.dispatcher.executorService.shutdown() }
         runCatching { coilOkHttpClient.connectionPool.evictAll() }
         runCatching { ports.webViewSniffer?.close() }

@@ -8,13 +8,32 @@ internal data class LyricItemSpan(
     val size: Int,
 )
 
+internal enum class LyricScrubStage {
+    HIDDEN,
+    SCROLLING_HAIRLINE,
+    SETTLED_PILL,
+}
+
 /**
- * Pure geometry and state helpers for NetEase-style centered lyrics scrubbing.
+ * Pure geometry and state helpers for NetEase-style two-stage centered lyrics scrubbing.
  */
 internal object LyricsScrubPolicy {
     const val SCRUB_AUTO_DISMISS_MS: Long = 3_000L
+    const val ACTIVE_LINE_SCALE: Float = 1.12f
+    const val FOCUSED_SCRUB_LINE_SCALE: Float = 1.04f
+    const val INACTIVE_LINE_SCALE: Float = 1.0f
     private const val HALF_LINE_ESTIMATE_DP: Float = 28f
     private const val MIN_VERTICAL_PADDING_DP: Float = 48f
+
+    fun scrubStage(
+        isScrubbing: Boolean,
+        isDragging: Boolean,
+        isScrollInProgress: Boolean,
+    ): LyricScrubStage = when {
+        !isScrubbing -> LyricScrubStage.HIDDEN
+        isDragging || isScrollInProgress -> LyricScrubStage.SCROLLING_HAIRLINE
+        else -> LyricScrubStage.SETTLED_PILL
+    }
 
     fun verticalCenterPaddingDp(viewportHeightDp: Float): Float {
         if (viewportHeightDp <= 0f) return MIN_VERTICAL_PADDING_DP

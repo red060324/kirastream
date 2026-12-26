@@ -1,6 +1,14 @@
 package io.github.red060324.kirastream.ui.music
 
 import android.app.Activity
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -64,6 +72,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -87,6 +96,7 @@ import io.github.red060324.kirastream.music.domain.PlayMode
 import io.github.red060324.kirastream.music.offline.MusicOfflineManager
 import io.github.red060324.kirastream.music.port.LxScriptStore
 import io.github.red060324.kirastream.music.port.MusicPlaylistStore
+import io.github.red060324.kirastream.music.port.MusicPreferences
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -100,6 +110,7 @@ fun MusicPlayerScreen(
     catalogService: MusicCatalogService,
     onBack: () -> Unit,
     onOpenSources: () -> Unit,
+    preferences: MusicPreferences? = null,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val favoriteKeys by playlistStore.observeFavoriteTrackKeys().collectAsStateWithLifecycle(initialValue = emptySet())
@@ -107,6 +118,7 @@ fun MusicPlayerScreen(
     val scripts by scriptStore.observeScripts().collectAsStateWithLifecycle(initialValue = emptyList())
     val context = LocalContext.current
     val app = context.applicationContext as? KiraStreamApp
+    val effectivePreferences = preferences ?: app?.musicPreferences
     val offlineItemsFlow = remember(app) {
         app?.offlineDownloadStore?.observeAll(MusicDomainId) ?: kotlinx.coroutines.flow.flowOf(emptyList())
     }
@@ -115,6 +127,9 @@ fun MusicPlayerScreen(
 
     val track = state.currentTrack
     var showLyrics by remember { mutableStateOf(false) }
+    var fullScreenCover by remember(effectivePreferences) {
+        mutableStateOf(effectivePreferences?.isFullScreenCoverEnabled() == true)
+    }
     var showMoreMenu by remember { mutableStateOf(false) }
     var showQualitySheet by remember { mutableStateOf(false) }
     var showSleepTimerSheet by remember { mutableStateOf(false) }
@@ -182,17 +197,53 @@ fun MusicPlayerScreen(
             ),
         )
 
+        val lyricsScrimExtra by animateFloatAsState(
+            targetValue = if (showLyrics) 0.42f else 0f,
+            animationSpec = tween(durationMillis = 240),
+            label = "fullscreen_lyrics_scrim",
+        )
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(bgGradient)
-                .statusBarsPadding()
-                .navigationBarsPadding()
                 .testTag("music_player_screen"),
         ) {
+            if (fullScreenCover) {
+                val coverUrl = track?.coverUrl.orEmpty()
+                if (coverUrl.isNotBlank()) {
+                    MusicCoverImage(
+                        url = coverUrl,
+                        contentDescription = null,
+                        shape = RectangleShape,
+                        showPlaceholder = false,
+                        modifier = Modifier
+                            .matchParentSize()
+                            .testTag("music_player_fullscreen_cover"),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Black.copy(alpha = (0.36f + lyricsScrimExtra).coerceAtMost(0.84f)),
+                                    Color.Black.copy(alpha = (0.20f + lyricsScrimExtra).coerceAtMost(0.76f)),
+                                    Color.Black.copy(alpha = (0.72f + lyricsScrimExtra * 0.4f).coerceAtMost(0.92f)),
+                                    Color.Black.copy(alpha = 0.92f),
+                                ),
+                            ),
+                        )
+                        .testTag("music_player_fullscreen_scrim"),
+                )
+            }
+
             Column(
                 modifier = Modifier
                     .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
                     .padding(vertical = 8.dp),
             ) {
                 // Top Bar: Collapse + Quality Capsule + More Menu
@@ -259,6 +310,16 @@ fun MusicPlayerScreen(
                             onDismissRequest = { showMoreMenu = false },
                         ) {
                             DropdownMenuItem(
+                                text = { Text(if (fullScreenCover) "切换为经典封面" else "切换为全屏封面") },
+                                onClick = {
+                                    val next = !fullScreenCover
+                                    fullScreenCover = next
+                                    effectivePreferences?.setFullScreenCoverEnabled(next)
+                                    showMoreMenu = false
+                                },
+                                modifier = Modifier.testTag("music_player_cover_mode_toggle"),
+                            )
+                            DropdownMenuItem(
                                 text = { Text("换源") },
                                 onClick = {
                                     showMoreMenu = false
@@ -307,54 +368,69 @@ fun MusicPlayerScreen(
                     }
                 }
 
-                // Center stage: Cover <-> Immersive Bilingual Lyrics
+                // Center stage: Cover <-> Immersive Bilingual Lyrics with smooth transition
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(vertical = 8.dp)
-                        .then(
-                            if (!showLyrics) {
-                                Modifier
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AnimatedContent(
+                        targetState = showLyrics,
+                        transitionSpec = {
+                            (fadeIn(tween(durationMillis = 220, delayMillis = 0)) +
+                                scaleIn(initialScale = 0.96f, animationSpec = tween(durationMillis = 220, delayMillis = 0))) togetherWith
+                                (fadeOut(tween(durationMillis = 180)) +
+                                    scaleOut(targetScale = 0.96f, animationSpec = tween(durationMillis = 180)))
+                        },
+                        label = "music_player_cover_lyrics_stage",
+                        modifier = Modifier.fillMaxSize(),
+                    ) { targetShowLyrics ->
+                        if (targetShowLyrics) {
+                            MusicLyricsView(
+                                lyrics = state.lyrics,
+                                isLoading = state.isLyricsLoading,
+                                positionMs = state.positionMs,
+                                onSeekTo = { timeMs ->
+                                    controller.seekTo(timeMs)
+                                    if (!state.isPlaybackActiveOrLoading) {
+                                        controller.resume()
+                                    }
+                                },
+                                onToggleBackToCover = { showLyrics = false },
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
                                     .clickable(
+                                        enabled = !showLyrics,
                                         interactionSource = remember { MutableInteractionSource() },
                                         indication = null,
                                     ) { showLyrics = true }
-                                    .testTag("music_player_cover_stage")
-                            } else {
-                                Modifier
-                            },
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (showLyrics) {
-                        MusicLyricsView(
-                            lyrics = state.lyrics,
-                            isLoading = state.isLyricsLoading,
-                            positionMs = state.positionMs,
-                            onSeekTo = { timeMs ->
-                                controller.seekTo(timeMs)
-                                if (!state.isPlaybackActiveOrLoading) {
-                                    controller.resume()
+                                    .testTag("music_player_cover_stage"),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (!fullScreenCover) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(horizontal = 20.dp)
+                                            .fillMaxWidth(0.82f)
+                                            .aspectRatio(1f)
+                                            .testTag("music_player_classic_cover"),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        MusicCoverImage(
+                                            url = track?.coverUrl.orEmpty(),
+                                            contentDescription = track?.title,
+                                            shape = RoundedCornerShape(22.dp),
+                                            iconSize = 64.dp,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    }
                                 }
-                            },
-                            onToggleBackToCover = { showLyrics = false },
-                        )
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .padding(horizontal = 20.dp)
-                                .fillMaxWidth(0.82f)
-                                .aspectRatio(1f),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            MusicCoverImage(
-                                url = track?.coverUrl.orEmpty(),
-                                contentDescription = track?.title,
-                                shape = RoundedCornerShape(22.dp),
-                                iconSize = 64.dp,
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                            }
                         }
                     }
                 }
@@ -682,6 +758,10 @@ fun MusicPlayerScreen(
                         controller.switchCurrentTrackCandidate(candidate)
                     },
                     onDismiss = { showSourceSwitchSheet = false },
+                    activeScriptId = state.activeScriptId,
+                    manualOverrideScriptId = state.manualOverrideScriptId,
+                    fallbackPlaybackTrack = state.fallbackPlaybackTrack,
+                    hasPlaybackError = state.error != null,
                 )
             }
             if (showQueueSheet) {

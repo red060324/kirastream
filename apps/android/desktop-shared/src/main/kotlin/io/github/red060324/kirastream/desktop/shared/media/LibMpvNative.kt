@@ -193,8 +193,11 @@ object LibMpvLoader {
             val avCfg = avApi?.avcodec_configuration()
 
             val failures = mutableListOf<String>()
-            if (!mpvCfg.contains("-Dgpl=false")) failures += "mpv-configuration missing -Dgpl=false"
+            val hasExplicitNonGpl = mpvCfg.contains("-Dgpl=false") || mpvCfg.contains("--disable-gpl")
+            if (!hasExplicitNonGpl) failures += "mpv-configuration missing -Dgpl=false/--disable-gpl"
             if (mpvCfg.contains("-Dgpl=true")) failures += "mpv-configuration contains -Dgpl=true"
+            if (mpvCfg.contains("--enable-gpl")) failures += "mpv-configuration contains --enable-gpl"
+            if (mpvCfg.contains("--enable-nonfree")) failures += "mpv-configuration contains --enable-nonfree"
             if (avApi != null) {
                 if (avLic == null || !avLic.startsWith("LGPL", ignoreCase = true)) {
                     failures += "avcodec_license is not LGPL: $avLic"

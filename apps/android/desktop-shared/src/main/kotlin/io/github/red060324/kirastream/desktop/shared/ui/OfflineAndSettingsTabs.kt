@@ -37,6 +37,8 @@ import io.github.red060324.kirastream.core.domain.model.DomainStorageUsage
 import io.github.red060324.kirastream.core.domain.model.DownloadState
 import io.github.red060324.kirastream.core.domain.port.ClearCacheResult
 import io.github.red060324.kirastream.desktop.shared.container.DesktopAppContainer
+import io.github.red060324.kirastream.desktop.shared.offline.LocalOfflineAnimeFileResult
+import io.github.red060324.kirastream.domain.model.AnimeDomainId
 import io.github.red060324.kirastream.music.domain.AudioTrack
 import io.github.red060324.kirastream.music.domain.MusicDomainId
 import io.github.red060324.kirastream.music.domain.MusicOfflinePayload
@@ -53,6 +55,10 @@ fun OfflineMusicDesktopTab(
     val items by container.database.offlineDownloadStore
         .observeAll(MusicDomainId)
         .collectAsState(initial = emptyList())
+    val animeItems by container.database.offlineDownloadStore
+        .observeAll(AnimeDomainId)
+        .collectAsState(initial = emptyList())
+    var offlineNotice by remember { mutableStateOf<String?>(null) }
 
     val playableTracks: List<AudioTrack> = remember(items) {
         items.mapNotNull { item ->
@@ -64,7 +70,77 @@ fun OfflineMusicDesktopTab(
         modifier = modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("收藏 · 离线音乐", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+        Text(
+            if (container.animeOfflineManager != null) "收藏 · 离线媒体" else "收藏 · 离线音乐",
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (offlineNotice != null) {
+            Text(
+                offlineNotice.orEmpty(),
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.testTag("offline_recovery_notice"),
+            )
+        }
+        if (container.animeOfflineManager != null && animeItems.isNotEmpty()) {
+            Text("离线番剧（直连单文件）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+            for (animeItem in animeItems) {
+                Card(Modifier.fillMaxWidth().testTag("offline_anime_item_${animeItem.id}")) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("${animeItem.groupTitle} · ${animeItem.title}", fontWeight = FontWeight.Medium)
+                            val st = buildString {
+                                append(animeItem.state.name)
+                                if (animeItem.totalBytes > 0L) {
+                                    append(" · ${formatBytes(animeItem.downloadedBytes)} / ${formatBytes(animeItem.totalBytes)}")
+                                }
+                                if (!animeItem.errorReason.isNullOrBlank()) append(" · ${animeItem.errorReason}")
+                            }
+                            Text(st, style = MaterialTheme.typography.bodySmall)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (animeItem.state == DownloadState.COMPLETED) {
+                                Button(
+                                    onClick = {
+                                        scope.launch {
+                                            when (val res = container.animeOfflineManager.resolveCompletedLocalFile(animeItem.id)) {
+                                                is LocalOfflineAnimeFileResult.Ready -> {
+                                                    offlineNotice = null
+                                                    container.animeController.playLocalFile(
+                                                        title = animeItem.groupTitle,
+                                                        episodeLabel = animeItem.title,
+                                                        filePath = res.filePath,
+                                                    )
+                                                }
+                                                is LocalOfflineAnimeFileResult.MissingOrCorrupted -> {
+                                                    offlineNotice = res.reason
+                                                }
+                                                null -> Unit
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("offline_anime_play_${animeItem.id}"),
+                                ) { Text("离线播放") }
+                            }
+                            if (animeItem.state == DownloadState.PAUSED || animeItem.state == DownloadState.FAILED) {
+                                OutlinedButton(
+                                    onClick = { scope.launch { container.animeOfflineManager.resume(animeItem.id) } },
+                                ) { Text(if (animeItem.state == DownloadState.FAILED) "重试" else "继续") }
+                            }
+                            TextButton(
+                                onClick = { scope.launch { container.animeOfflineManager.remove(animeItem.id) } },
+                            ) { Text("删除") }
+                        }
+                    }
+                }
+            }
+            HorizontalDivider()
+        }
         if (items.isEmpty()) {
             Text(
                 "暂无离线音乐任务，可在音乐页点击单曲下载按钮入队。",

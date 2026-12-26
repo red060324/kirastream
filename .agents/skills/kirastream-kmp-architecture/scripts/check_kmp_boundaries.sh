@@ -73,10 +73,10 @@ done
 if [ -d "apps/android/desktop-shared" ]; then
   # 5. Verify :desktop-shared production sources stay strictly OS-agnostic and never depend on platform shells
   if [ -d "apps/android/desktop-shared/src/main" ]; then
-    FORBIDDEN_DESKTOP_SHARED='^import[[:space:]]+(com\.sun\.jna\.platform\.win32\.|com\.apple\.|android\.|androidx\.(activity|appcompat|core|fragment|lifecycle|media3|navigation|palette|room|sqlite|webkit|work)\.)|libmpv-2\.dll|libmpv\.dylib'
+    FORBIDDEN_DESKTOP_SHARED='^import[[:space:]]+(com\.sun\.jna\.platform\.win32\.|com\.apple\.|android\.|androidx\.(activity|appcompat|core|fragment|lifecycle|media3|navigation|palette|room|sqlite|webkit|work)\.)|libmpv-2\.dll|libmpv\.dylib|kira-webview2-sniffer\.exe'
     matches="$(grep -RInE "$FORBIDDEN_DESKTOP_SHARED" "apps/android/desktop-shared/src/main" 2>/dev/null || true)"
     if [ -n "$matches" ]; then
-      echo "❌ Forbidden OS-specific import or hardcoded native library name in desktop-shared/src/main:"
+      echo "❌ Forbidden OS-specific import or hardcoded native binary name in desktop-shared/src/main:"
       echo "$matches"
       FAIL=1
     fi
@@ -88,6 +88,27 @@ if [ -d "apps/android/desktop-shared" ]; then
       echo "$shell_deps"
       FAIL=1
     fi
+  fi
+fi
+
+# 6. Verify :desktop-windows production sources never register global hijacking media hooks
+if [ -d "apps/android/desktop-windows/src/main" ]; then
+  FORBIDDEN_WIN_HOOKS='\b(RegisterHotKey|SetWindowsHookEx|SetWindowsHookExA|SetWindowsHookExW)\b'
+  matches="$(grep -RInE "$FORBIDDEN_WIN_HOOKS" "apps/android/desktop-windows/src/main" 2>/dev/null || true)"
+  if [ -n "$matches" ]; then
+    echo "❌ Forbidden global hook API in desktop-windows/src/main (must use window-focused keys/tray only):"
+    echo "$matches"
+    FAIL=1
+  fi
+fi
+
+# 7. Verify Android :app never applies org.jetbrains.compose desktop plugin
+if [ -f "apps/android/app/build.gradle.kts" ]; then
+  app_cmp="$(grep -nE 'compose\.multiplatform|org\.jetbrains\.compose' "apps/android/app/build.gradle.kts" || true)"
+  if [ -n "$app_cmp" ]; then
+    echo "❌ Forbidden Compose Multiplatform desktop plugin in Android :app/build.gradle.kts:"
+    echo "$app_cmp"
+    FAIL=1
   fi
 fi
 

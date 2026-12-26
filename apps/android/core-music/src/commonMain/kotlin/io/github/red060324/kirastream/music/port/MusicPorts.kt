@@ -268,7 +268,7 @@ object LxUrlNormalizer {
 
 /**
  * Music domain preferences backed by the shared [KeyValueStore].
- * Strictly restricted to the nine `music_*` keys; never touches any legacy anime/app key.
+ * Strictly restricted to the ten `music_*` keys; never touches any legacy anime/app key.
  * All structured metadata mutations are serialized via [PlatformLock].
  */
 class MusicPreferences(
@@ -358,6 +358,13 @@ class MusicPreferences(
 
     fun setAutoFallbackEnabled(enabled: Boolean) {
         store.putBoolean(KEY_AUTO_FALLBACK_ENABLED, enabled)
+    }
+
+    fun isFullScreenCoverEnabled(): Boolean =
+        store.getBoolean(KEY_FULL_SCREEN_COVER_ENABLED, false)
+
+    fun setFullScreenCoverEnabled(enabled: Boolean) {
+        store.putBoolean(KEY_FULL_SCREEN_COVER_ENABLED, enabled)
     }
 
     fun getScriptPriorityOrder(): List<String> = metaLock.withLock {
@@ -474,6 +481,7 @@ class MusicPreferences(
         const val KEY_SCRIPT_ORDER_JSON: String = "music_script_order_json"
         const val KEY_AUTO_FALLBACK_ENABLED: String = "music_auto_fallback_enabled"
         const val KEY_TRACK_SOURCE_OVERRIDES_JSON: String = "music_track_source_overrides_json"
+        const val KEY_FULL_SCREEN_COVER_ENABLED: String = "music_full_screen_cover_enabled"
 
         const val MAX_TRACK_SOURCE_OVERRIDES: Int = 200
 
@@ -487,6 +495,7 @@ class MusicPreferences(
             KEY_SCRIPT_ORDER_JSON,
             KEY_AUTO_FALLBACK_ENABLED,
             KEY_TRACK_SOURCE_OVERRIDES_JSON,
+            KEY_FULL_SCREEN_COVER_ENABLED,
         )
     }
 }
