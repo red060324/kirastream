@@ -1,5 +1,8 @@
 package io.github.red060324.kirastream.ui.popular
 
+import io.github.red060324.kirastream.diagnostics.Measurement
+import io.github.red060324.kirastream.diagnostics.afterContentDraw
+import io.github.red060324.kirastream.diagnostics.contentResult
 import io.github.red060324.kirastream.ui.designsystem.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -86,9 +89,13 @@ fun PopularScreen(
     onOpenAiSearch: () -> Unit,
     onAnimeClick: (Long) -> Unit,
     showTopSearchRow: Boolean = true,
+    startup: Measurement? = null,
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    androidx.compose.runtime.DisposableEffect(startup) {
+        onDispose { startup?.interrupt() }
+    }
     val gridStates = androidx.compose.runtime.saveable.rememberSaveable(
         saver = androidx.compose.runtime.saveable.listSaver<MutableMap<PopularFeedKey, LazyGridState>, Any>(
             save = { states -> states.flatMap { (key, grid) ->
@@ -298,6 +305,14 @@ fun PopularScreen(
             isRefreshing = state.isRefreshing,
             onRefresh = { viewModel.refresh() },
             modifier = Modifier
+                .afterContentDraw(
+                    startup,
+                    contentResult(
+                        loading = state.items.isEmpty() && (state.isLoading || state.isRefreshing),
+                        hasRows = state.items.isNotEmpty(),
+                        failed = state.items.isEmpty() && state.errorMessage != null,
+                    ),
+                )
                 .weight(1f)
                 .fillMaxWidth(),
         ) {

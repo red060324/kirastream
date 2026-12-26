@@ -3,6 +3,10 @@ package io.github.red060324.kirastream.data.music
 import io.github.red060324.kirastream.core.currentTimeMillis
 import io.github.red060324.kirastream.core.domain.model.DownloadState
 import io.github.red060324.kirastream.core.domain.port.MediaFocusCoordinator
+import io.github.red060324.kirastream.core.metrics.OperationResult
+import io.github.red060324.kirastream.diagnostics.Feature
+import io.github.red060324.kirastream.diagnostics.FeatureTimings
+import io.github.red060324.kirastream.diagnostics.Measurement
 import io.github.red060324.kirastream.music.catalog.MusicCatalogService
 import io.github.red060324.kirastream.music.domain.AudioQuality
 import io.github.red060324.kirastream.music.domain.AudioTrack
@@ -111,6 +115,7 @@ class MusicPlaybackController(
     private val now: () -> Long = ::currentTimeMillis,
     internal val catalogService: MusicCatalogService? = null,
     private val crossPlatformSearchTimeoutMs: Long = DEFAULT_CROSS_PLATFORM_SEARCH_TIMEOUT_MS,
+    private val timings: FeatureTimings? = null,
 ) {
     private val _state = MutableStateFlow(
         MusicPlaybackUiState(
@@ -122,6 +127,7 @@ class MusicPlaybackController(
 
     private val sources = MusicSourceSession(resolutionPipeline, streamCache)
     private var generation = 0L
+    private var startMeasurement: Measurement? = null
     private var noticeSeq = 0L
     private var resolveJob: Job? = null
     private var lyricsJob: Job? = null
@@ -557,6 +563,7 @@ class MusicPlaybackController(
     }
 
     fun pause() {
+        finishStart(OperationResult.INTERRUPTED)
         wantsPlayback = false
         resolveJob?.cancel()
         generation++
@@ -715,6 +722,7 @@ class MusicPlaybackController(
     }
 
     fun clearSession() {
+        finishStart(OperationResult.INTERRUPTED)
         wantsPlayback = false
         generation++
         resolveJob?.cancel()
@@ -858,6 +866,7 @@ class MusicPlaybackController(
                 val stream = sources.resolve(effectiveTrack, target, exact = true)
                 if (!isActive || cur.instance != state.value.instance || mediaFocusCoordinator.isExclusiveForegroundActive.value) return@launch
                 val position = backend.currentPositionMs().takeIf { it > 0L } ?: cur.positionMs
+                finishStart(OperationResult.INTERRUPTED)
                 generation++
                 val nextInstance = generation
                 refreshing = false
@@ -973,6 +982,15 @@ class MusicPlaybackController(
 
     internal fun acceptsStart(instance: Long) = state.value.instance == instance &&
         wantsPlayback && !mediaFocusCoordinator.isExclusiveForegroundActive.value
+
+    internal fun onAudioAdvancing(instance: Long) {
+        if (prepared && instance == generation && acceptsStart(instance)) finishStart(OperationResult.SUCCESS)
+    }
+
+    private fun finishStart(result: OperationResult) {
+        startMeasurement?.finish(result)
+        startMeasurement = null
+    }
 
     private fun commitPendingConfirmations(instance: Long) {
         val binding = pendingTrackBinding
@@ -1164,6 +1182,7 @@ class MusicPlaybackController(
                 attemptedPairs = nextAttemptedPairs,
                 attemptedCrossTrackKeys = currentAttemptedCrossTrackKeys.toSet(),
                 crossPlatformCandidates = currentCrossPlatformCandidates,
+                internalRecovery = true,
                 lastError = trialError,
                 queueContextId = cur.queueContextId,
             )
@@ -1210,6 +1229,7 @@ class MusicPlaybackController(
 
     fun onTrackEnded() {
         if (!wantsPlayback) return
+        finishStart(OperationResult.UNCONFIRMED)
         val cur = _state.value
         // SleepTimer END_OF_TRACK takes precedence even over PlayMode.REPEAT_ONE
         if (SleepTimerPolicy.shouldPauseOnTrackEnd(cur.sleepTimer)) {
@@ -1394,6 +1414,7 @@ class MusicPlaybackController(
                 attemptedPairs = nextAttemptedPairs,
                 attemptedCrossTrackKeys = currentAttemptedCrossTrackKeys.toSet(),
                 crossPlatformCandidates = currentCrossPlatformCandidates,
+                internalRecovery = true,
                 lastError = backendError,
                 queueContextId = cur.queueContextId,
             )
@@ -1405,6 +1426,7 @@ class MusicPlaybackController(
     }
 
     private fun fail(error: MusicError) {
+        finishStart(OperationResult.FAILURE)
         wantsPlayback = false
         prepared = false
         pendingQualitySwitch = null
@@ -1438,6 +1460,7 @@ class MusicPlaybackController(
         preferred: AudioQuality = preferences.getPreferredQuality(),
         recovery: Boolean = false,
         markExpiredRefresh: Boolean = recovery,
+        internalRecovery: Boolean = recovery,
         fallbackTrack: AudioTrack? = null,
         attemptedPairs: Set<Pair<String, String>> = emptySet(),
         attemptedCrossTrackKeys: Set<String> = emptySet(),
@@ -1447,6 +1470,11 @@ class MusicPlaybackController(
         queueContextId: String? = state.value.queueContextId,
     ) {
         val track = queue.getOrNull(index) ?: return
+        // Expired URLs, rejected trial clips and source fallback are still the same queue dispatch.
+        if (!internalRecovery) {
+            finishStart(OperationResult.INTERRUPTED)
+            startMeasurement = timings?.begin(Feature.AUDIO)
+        }
         val prevState = state.value
         val sameOriginTrack = prevState.currentTrack?.key == track.key
         val keepExistingLyrics = sameOriginTrack && prevState.lyrics != null

@@ -3,6 +3,9 @@ package io.github.red060324.kirastream.ui.search
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import io.github.red060324.kirastream.diagnostics.Feature
+import io.github.red060324.kirastream.diagnostics.FeatureTimings
+import io.github.red060324.kirastream.diagnostics.Measurement
 import io.github.red060324.kirastream.domain.model.AnimeSummary
 import io.github.red060324.kirastream.domain.model.CatalogResult
 import io.github.red060324.kirastream.domain.policy.AnimeSearchQuery
@@ -25,21 +28,34 @@ data class SearchUiState(
     val aiHits: List<AiRecommendHit> = emptyList(),
     val errorMessage: String? = null,
     val hasSearched: Boolean = false,
+    val measurement: Measurement? = null,
 )
 
 class SearchViewModel(
     private val catalogRepository: CatalogRepository,
     private val aiRepository: AiRepository,
+    private val timings: FeatureTimings? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SearchUiState())
     val uiState: StateFlow<SearchUiState> = _uiState.asStateFlow()
 
+    private var pending: Measurement? = null
+
+    internal fun leaveSearch() {
+        pending?.interrupt()
+        pending = null
+    }
+
+    override fun onCleared() = leaveSearch()
+
     fun setMode(mode: SearchMode) {
+        if (mode != _uiState.value.mode || _uiState.value.errorMessage != null) leaveSearch()
         _uiState.update { it.copy(mode = mode, errorMessage = null) }
     }
 
     fun onQueryChange(newQuery: String) {
+        if (_uiState.value.errorMessage != null) leaveSearch()
         _uiState.update { it.copy(query = newQuery, errorMessage = null) }
     }
 
@@ -68,15 +84,22 @@ class SearchViewModel(
     fun submitSearch() {
         val current = _uiState.value
         val trimmed = current.query.trim()
+        leaveSearch()
         if (trimmed.isEmpty()) {
             _uiState.update { it.copy(errorMessage = "请输入搜索关键词或自然语言找番描述") }
             return
         }
+        val parsed = if (current.mode == SearchMode.KEYWORD) AnimeSearchQuery.parse(trimmed) else null
+        val submitted = when {
+            parsed == null -> timings?.begin(Feature.AI)
+            parsed.isEmpty -> null
+            else -> timings?.begin(Feature.KEYWORD)
+        }
+        pending = submitted
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, errorMessage = null, hasSearched = true) }
-            when (current.mode) {
-                SearchMode.KEYWORD -> {
-                    val parsed = AnimeSearchQuery.parse(trimmed)
+            _uiState.update { it.copy(isLoading = true, errorMessage = null, hasSearched = true, measurement = null) }
+            when {
+                parsed != null -> {
                     if (parsed.isEmpty) {
                         _uiState.update {
                             it.copy(isLoading = false, errorMessage = "请输入有效的番名或 tag:<标签>")
@@ -85,19 +108,19 @@ class SearchViewModel(
                     }
                     when (val res = catalogRepository.searchAnimes(query = parsed.keyword, tag = parsed.tag)) {
                         is CatalogResult.Success -> _uiState.update {
-                            it.copy(isLoading = false, items = res.data, aiHits = emptyList(), errorMessage = null)
+                            it.copy(isLoading = false, measurement = submitted, items = res.data, aiHits = emptyList(), errorMessage = null)
                         }
                         is CatalogResult.Failure -> _uiState.update {
-                            it.copy(isLoading = false, errorMessage = res.error.message)
+                            it.copy(isLoading = false, measurement = submitted, errorMessage = res.error.message)
                         }
                     }
                 }
-                SearchMode.AI_SEMANTIC -> when (val res = aiRepository.recommend(trimmed, topK = 6)) {
+                else -> when (val res = aiRepository.recommend(trimmed, topK = 6)) {
                     is CatalogResult.Success -> _uiState.update {
-                        it.copy(isLoading = false, aiHits = res.data, items = emptyList(), errorMessage = null)
+                        it.copy(isLoading = false, measurement = submitted, aiHits = res.data, items = emptyList(), errorMessage = null)
                     }
                     is CatalogResult.Failure -> _uiState.update {
-                        it.copy(isLoading = false, errorMessage = res.error.message)
+                        it.copy(isLoading = false, measurement = submitted, errorMessage = res.error.message)
                     }
                 }
             }
@@ -108,11 +131,12 @@ class SearchViewModel(
         fun factory(
             catalogRepository: CatalogRepository,
             aiRepository: AiRepository,
+            timings: FeatureTimings? = null,
         ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    return SearchViewModel(catalogRepository, aiRepository) as T
+                    return SearchViewModel(catalogRepository, aiRepository, timings) as T
                 }
             }
     }

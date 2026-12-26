@@ -65,6 +65,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.red060324.kirastream.data.music.MusicPlaybackController
+import io.github.red060324.kirastream.diagnostics.InterruptOnExit
+import io.github.red060324.kirastream.diagnostics.afterContentDraw
+import io.github.red060324.kirastream.diagnostics.contentResult
 import io.github.red060324.kirastream.music.catalog.MusicCatalogService
 import io.github.red060324.kirastream.music.domain.AudioTrack
 import io.github.red060324.kirastream.music.domain.MusicPlatform
@@ -107,6 +110,7 @@ fun MusicSearchScreen(
         MusicSearchStateHolder(catalogService = catalogService, scope = scope)
     }
     val uiState by stateHolder.uiState.collectAsStateWithLifecycle()
+    InterruptOnExit(stateHolder, stateHolder::leaveSearch)
 
     var playHint by remember { mutableStateOf<String?>(null) }
     var emptySourceDismissed by rememberSaveable { mutableStateOf(false) }
@@ -267,7 +271,14 @@ fun MusicSearchScreen(
                 }
             }
 
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            Box(
+                modifier = Modifier.weight(1f).fillMaxWidth().afterContentDraw(
+                    uiState.measurement,
+                    currentSourceState?.let {
+                        contentResult(uiState.isInitialSearching, it.tracks.isNotEmpty(), it.error != null)
+                    },
+                ),
+            ) {
                 when {
                     uiState.isInitialSearching -> CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
                     currentSourceState == null -> {

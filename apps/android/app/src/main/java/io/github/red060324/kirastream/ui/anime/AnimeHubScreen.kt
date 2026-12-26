@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.github.red060324.kirastream.data.local.LocalWatchRecord
+import io.github.red060324.kirastream.diagnostics.Measurement
 import io.github.red060324.kirastream.ui.calendar.CalendarScreen
 import io.github.red060324.kirastream.ui.calendar.CalendarViewModel
 import io.github.red060324.kirastream.ui.designsystem.LocalPosterScope
@@ -56,6 +57,7 @@ fun AnimeHubScreen(
     onOpenAiSearch: () -> Unit,
     onAnimeClick: (Long) -> Unit,
     modifier: Modifier = Modifier,
+    startup: Measurement? = null,
 ) {
     var activeSubTab by rememberSaveable { mutableStateOf(AnimeSubTab.RECOMMEND) }
 
@@ -100,6 +102,7 @@ fun AnimeHubScreen(
                     AnimeSubTab.RECOMMEND -> {
                         PopularScreen(
                             viewModel = popularViewModel,
+                            startup = startup,
                             installedRulesCount = installedRulesCount,
                             recentHistory = recentHistory,
                             onOpenOnboarding = onOpenOnboarding,

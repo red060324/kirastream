@@ -7,10 +7,14 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.SinglePeriodTimeline
 import androidx.test.core.app.ApplicationProvider
 import io.github.red060324.kirastream.KiraStreamApp
 import io.github.red060324.kirastream.core.KeyValueStore
@@ -19,7 +23,9 @@ import io.github.red060324.kirastream.core.domain.model.DownloadState
 import io.github.red060324.kirastream.core.domain.model.OfflineDownloadItem
 import io.github.red060324.kirastream.core.domain.port.InMemoryMediaFocusCoordinator
 import io.github.red060324.kirastream.core.domain.port.OfflineDownloadStore
+import io.github.red060324.kirastream.core.metrics.OperationResult
 import io.github.red060324.kirastream.data.storage.DynamicLruCacheEvictor
+import io.github.red060324.kirastream.diagnostics.FeatureTimings
 import io.github.red060324.kirastream.music.domain.AudioQuality
 import io.github.red060324.kirastream.music.domain.AudioTrack
 import io.github.red060324.kirastream.music.domain.AudioTrackKey
@@ -668,6 +674,161 @@ class MusicServiceAndControllerTest {
             assertTrue(controller.state.value.statusNotice.orEmpty().contains("离线"))
         } finally {
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun periodAttributionAndServiceTeardownRejectStaleAudioAdvancement() {
+        fun event(item: String, uid: Any? = Unit, window: Int = 0): AnalyticsListener.EventTime {
+            val timeline = SinglePeriodTimeline(
+                1_000_000L, true, false, false, null, MediaItem.Builder().setMediaId(item).build(),
+            )
+            val period = uid?.let { MediaSource.MediaPeriodId(if (it == Unit) timeline.getUidOfPeriod(0) else it) }
+            return AnalyticsListener.EventTime(1L, timeline, window, period, 0L, timeline, 0, period, 0L, 0L)
+        }
+        assertFalse(event("a", null).belongsToAudioItem("a"))
+        assertFalse(event("a", Any()).belongsToAudioItem("a"))
+        assertFalse(event("a", window = 1).belongsToAudioItem("a"))
+        assertFalse(event("old").belongsToAudioItem("a"))
+        assertTrue(event("a").belongsToAudioItem("a"))
+
+        val app = app()
+        val timings = app.featureTimings
+        val controller = app.musicPlaybackController
+        val song = sampleTrack("wy", "sensitive-identifier")
+        val field = KiraMusicService::class.java.getDeclaredField("listener").apply { isAccessible = true }
+        // Stand in for the resolver only. Use the actual service, ExoPlayer media item and installed listener.
+        val prepared = MusicPlaybackController::class.java.getDeclaredField("prepared").apply { isAccessible = true }
+        fun open(service: KiraMusicService): Pair<AnalyticsListener, String> {
+            controller.playQueue(listOf(song))
+            service.playResolvedSource(song, "/fixture.wav", emptyMap(), null, true, 0)
+            prepared.setBoolean(controller, true)
+            val id = service.playerOrNull!!.currentMediaItem!!.mediaId
+            return (field.get(service) as AnalyticsListener) to id
+        }
+        val original = Robolectric.buildService(KiraMusicService::class.java).create()
+        val (stale, oldId) = open(original.get())
+        original.destroy()
+        assertEquals(null, field.get(original.get()))
+        assertEquals(OperationResult.INTERRUPTED, timings.snapshot().single().result)
+        val fresh = Robolectric.buildService(KiraMusicService::class.java).create()
+        try {
+            val (live, id) = open(fresh.get())
+            assertTrue(oldId != id)
+            stale.onAudioPositionAdvancing(event(oldId), 10L)
+            live.onAudioPositionAdvancing(event(oldId), 10L)
+            live.onAudioPositionAdvancing(event(id, null), 10L)
+            live.onAudioPositionAdvancing(event(id, Any()), 10L)
+            assertEquals(1, timings.snapshot().size)
+            live.onAudioPositionAdvancing(event(id), 1_700_000_000_000L)
+            live.onAudioPositionAdvancing(event(id), 1_700_000_000_001L)
+            assertEquals(listOf(OperationResult.SUCCESS, OperationResult.INTERRUPTED), timings.snapshot().map { it.result })
+            assertFalse(timings.snapshot().toString().contains("sensitive-identifier"))
+            fresh.get().stopMedia()
+            assertEquals(null, field.get(fresh.get()))
+        } finally {
+            controller.clearSession()
+            fresh.destroy()
+        }
+    }
+
+    @Test
+    fun audioStartsFollowDispatchThroughRecoveryTrialBackgroundAndAutoNext() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scripts = InMemoryLxScriptStore()
+        scripts.saveScript(sampleScript("a", "A", true), true)
+        scripts.saveScript(sampleScript("b", "B", false), false)
+        val prefs = MusicPreferences(InMemoryKvStore()).apply { setAutoFallbackEnabled(false) }
+        val sandbox = object : JsSandboxPort {
+            override suspend fun validateScript(rawScript: String) = LxScriptValidationResult(LxScriptMetadata("X"), emptyList())
+            override suspend fun resolveMusicUrl(script: LxScriptRecord, track: AudioTrack, quality: AudioQuality) =
+                ResolvedAudioStream("https://example.invalid/${script.id}/${track.key.trackId}.mp3?key=SECRET", quality)
+            override suspend fun evictScript(scriptId: String) = Unit
+            override fun close() = Unit
+        }
+        val provider = LxScriptProvider(scripts, { sandbox }, prefs)
+        val pipeline = DefaultAudioResolutionPipeline(scripts, provider, prefs)
+        val client = HttpClient(MockEngine { respond("", HttpStatusCode.NotFound) })
+        val backend = RecordingBackend()
+        val focus = InMemoryMediaFocusCoordinator()
+        val clock = java.util.concurrent.atomic.AtomicLong(10)
+        val timings = FeatureTimings(clock::get)
+        val controller = MusicPlaybackController(
+            pipeline, MusicLyricsRepository(LrclibClient(client), { null }),
+            MusicOfflineManager(InMemoryOfflineStore(), FakeOfflineFilePort(), provider, client, scope, resolutionPipeline = pipeline),
+            prefs, focus, backend, scope, timings = timings,
+        )
+        val tracks = listOf(sampleTrack("wy", "alpha"), sampleTrack("wy", "beta"))
+        suspend fun loaded(): Long {
+            awaitCondition { !controller.state.value.isResolving }
+            assertEquals(null, controller.state.value.error)
+            return controller.state.value.instance
+        }
+        try {
+            controller.setPlayMode(PlayMode.SEQUENTIAL)
+            controller.playQueue(tracks)
+            val first = loaded()
+            controller.onBackendPlaybackStateChanged(false, false, C.TIME_UNSET)
+            controller.onBackendIsPlayingChanged(true)
+            assertTrue(timings.snapshot().isEmpty())
+            // No UI is attached and playback continues in the background.
+            clock.addAndGet(120)
+            controller.onAudioAdvancing(first)
+            controller.onAudioAdvancing(first)
+            controller.pause()
+            controller.resume()
+            controller.onAudioAdvancing(first)
+            assertEquals(120L, timings.snapshot().single().elapsedMs)
+
+            controller.onTrackEnded()
+            val beforeRetry = loaded()
+            assertEquals(tracks[1], controller.state.value.currentTrack)
+            clock.addAndGet(300)
+            controller.onBackendError(versionChanged = true)
+            val afterRetry = loaded()
+            assertTrue(afterRetry != beforeRetry)
+            controller.onAudioAdvancing(beforeRetry)
+            assertEquals(1, timings.snapshot().size)
+            clock.addAndGet(90)
+            controller.onAudioAdvancing(afterRetry)
+            assertEquals(listOf(390L, 120L), timings.snapshot().map { it.elapsedMs })
+            controller.onBackendTrialClipDetected(afterRetry, 30_000)
+            assertEquals(2, timings.snapshot().size)
+            assertTrue(controller.state.value.error != null)
+
+            controller.playQueue(tracks)
+            val failed = loaded()
+            controller.onBackendTrialClipDetected(failed, 30_000)
+            controller.onAudioAdvancing(failed)
+            assertEquals(OperationResult.FAILURE, timings.snapshot().first().result)
+
+            prefs.setAutoFallbackEnabled(true)
+            controller.playQueue(tracks)
+            val rejected = loaded()
+            clock.addAndGet(44)
+            controller.onBackendTrialClipDetected(rejected, 30_000)
+            val replacement = loaded()
+            assertTrue(rejected != replacement)
+            controller.onAudioAdvancing(rejected)
+            clock.addAndGet(11)
+            controller.onAudioAdvancing(replacement)
+            assertEquals(55L, timings.snapshot().first().elapsedMs)
+            assertEquals(4, timings.snapshot().size)
+
+            controller.playQueue(tracks, 1)
+            loaded()
+            controller.onTrackEnded()
+            assertEquals(OperationResult.UNCONFIRMED, timings.snapshot().first().result)
+            val finalInstance = loaded()
+            controller.onServiceDetached()
+            controller.onAudioAdvancing(finalInstance)
+            assertEquals(OperationResult.INTERRUPTED, timings.snapshot().first().result)
+            assertEquals(6, timings.snapshot().size)
+            assertFalse(timings.snapshot().toString().contains("SECRET"))
+        } finally {
+            controller.clearSession()
+            scope.cancel()
+            client.close()
         }
     }
 

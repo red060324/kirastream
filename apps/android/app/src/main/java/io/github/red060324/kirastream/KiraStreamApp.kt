@@ -63,6 +63,7 @@ import io.github.red060324.kirastream.data.storage.DomainStoragePaths
 import io.github.red060324.kirastream.data.storage.DynamicLruCacheEvictor
 import io.github.red060324.kirastream.data.storage.LegacyCacheCleaner
 import io.github.red060324.kirastream.data.update.AppUpdater
+import io.github.red060324.kirastream.diagnostics.FeatureTimings
 import io.github.red060324.kirastream.domain.model.AnimeDomainId
 import io.github.red060324.kirastream.domain.model.AnimeStorageRegistration
 import io.github.red060324.kirastream.domain.repository.AiRepository
@@ -177,6 +178,7 @@ class AppContainer(
 
 @OptIn(UnstableApi::class)
 class KiraStreamApp : Application(), SingletonImageLoader.Factory {
+    val featureTimings = FeatureTimings()
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -351,6 +353,7 @@ class KiraStreamApp : Application(), SingletonImageLoader.Factory {
 
     val musicPlaybackController: MusicPlaybackController by lazy {
         MusicPlaybackController(
+            timings = featureTimings,
             resolutionPipeline = audioResolutionPipeline,
             lyricsRepository = musicLyricsRepository,
             offlineManager = musicOfflineManager,
