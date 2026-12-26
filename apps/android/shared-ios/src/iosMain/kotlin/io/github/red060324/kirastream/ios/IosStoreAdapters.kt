@@ -24,6 +24,7 @@ import io.github.red060324.kirastream.music.port.MusicPlaylistStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -91,6 +92,33 @@ class IosOfflineDownloadStoreAdapter(
     }
 
     override suspend fun deleteById(id: String) {
+        deleteByIdSync(id)
+    }
+
+    fun loadItemsJson(domainId: String? = null): String {
+        val snapshot = lock.withLock { itemsFlow.value }
+        val filtered = if (domainId.isNullOrBlank()) {
+            snapshot
+        } else {
+            snapshot.filter { it.domainId.value == domainId }
+        }
+        return IosBridgeJson.encodeToString(filtered)
+    }
+
+    fun findItemJsonById(id: String): String? {
+        val found = lock.withLock { itemsFlow.value.firstOrNull { it.id == id } } ?: return null
+        return IosBridgeJson.encodeToString(found)
+    }
+
+    fun upsertItemJson(itemJson: String): Boolean = runCatching {
+        val decoded = IosBridgeJson.decodeFromString<OfflineDownloadItem>(itemJson)
+        lock.withLock {
+            delegate.upsertItemJson(IosBridgeJson.encodeToString(decoded))
+            refreshLocked()
+        }
+    }.isSuccess
+
+    fun deleteByIdSync(id: String) {
         lock.withLock {
             delegate.deleteById(id)
             refreshLocked()
@@ -388,12 +416,21 @@ class IosLxScriptStoreAdapter(
     }
 }
 
+@Serializable
+private data class IosClearCacheOutcomeDto(
+    val status: String = "CLEARED",
+    val freedBytes: Long = 0L,
+    val remainingBytes: Long = 0L,
+    val reason: String = "",
+)
+
 /**
  * Pure-String delegate implemented by Swift (`DomainStorageLayout`) for per-domain storage metrics & cleanup.
  */
 interface IosDomainStorageDelegate {
     fun inspectUsageJson(domainId: String): String
     fun clearTemporaryCache(domainId: String, tierName: String): Long
+    fun clearTemporaryCacheResultJson(domainId: String, tierName: String): String
     fun getStreamQuotaBytes(domainId: String): Long
     fun updateStreamQuotaBytes(domainId: String, maxBytes: Long)
 }
@@ -412,6 +449,26 @@ class IosDomainStoragePortAdapter(
 
     override suspend fun clearTemporaryCache(domainId: DomainId, tier: StorageTier): ClearCacheResult {
         requireTemporaryStorageTier(tier)
+        val rawJson = runCatching {
+            delegate.clearTemporaryCacheResultJson(domainId.value, tier.name)
+        }.getOrDefault("")
+        if (rawJson.isNotBlank()) {
+            val dto = runCatching {
+                IosBridgeJson.decodeFromString<IosClearCacheOutcomeDto>(rawJson)
+            }.getOrNull()
+            if (dto != null) {
+                val freed = dto.freedBytes.coerceAtLeast(0L)
+                return if (dto.status.equals("PARTIAL_FAILURE", ignoreCase = true)) {
+                    ClearCacheResult.PartialFailure(
+                        freedBytes = freed,
+                        remainingBytes = dto.remainingBytes.coerceAtLeast(0L),
+                        reason = dto.reason.ifBlank { "部分缓存文件正在使用中，已跳过" },
+                    )
+                } else {
+                    ClearCacheResult.Cleared(freedBytes = freed)
+                }
+            }
+        }
         val freed = delegate.clearTemporaryCache(domainId.value, tier.name).coerceAtLeast(0L)
         return ClearCacheResult.Cleared(freedBytes = freed)
     }
