@@ -170,6 +170,8 @@ private final class SimMockHttpServer: @unchecked Sendable {
         _ = sendAll(cfd, Data(raw.utf8))
         if method == "HEAD" { return }
         if resp.slowStream {
+            // Pause briefly after headers so slow-stream cancellation tests catch an actively in-flight request.
+            usleep(250_000)
             let chunk = Data(repeating: 0x22, count: 4096)
             for _ in 0..<250 {
                 if !sendAll(cfd, chunk) { return }
@@ -755,7 +757,7 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
                 let m3u8 = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
                 return .init(status: 200, headers: ["Content-Type": "application/vnd.apple.mpegurl"], body: Data(m3u8.utf8))
             case "/challenge?wd=Frieren":
-                let html = "<html><head><title>Just a moment...</title></head><body>Checking your browser</body></html>"
+                let html = "<html><head><title>Just a moment...</title></head><body><button id=\"captcha\">Verify you are human</button></body></html>"
                 return .init(status: 403, headers: ["Content-Type": "text/html; charset=utf-8"], body: Data(html.utf8))
             case "/search?wd=Frieren":
                 let html = """
@@ -844,29 +846,27 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         XCTAssertNil(container.streamSniffer.lastCreatedWebView, "Hidden sniffer WKWebView must deallocate cleanly")
 
         // 3. V-7.a: Typed VerificationRequired detection via IosAppFacade.searchRuleCandidatesResult
-        let challengeRule = KazumiRule(
-            api: "1",
-            type: "anime",
-            name: "ChallengeSite",
-            version: "1.0",
-            useWebview: true,
-            usePost: false,
-            useLegacyParser: false,
-            userAgent: "KiraTestUA/1.0",
-            referer: "",
-            baseURL: "http://127.0.0.1:\(mockServer.port)",
-            searchURL: "http://127.0.0.1:\(mockServer.port)/challenge?wd=@keyword",
-            searchList: "//div[@class='card']",
-            searchName: ".//a[@class='title']",
-            searchResult: ".//a[@class='title']/@href",
-            chapterRoads: "",
-            chapterResult: "//a",
-            searchMode: "xpath",
-            chapterMode: "xpath",
-            searchApiConfig: nil,
-            chapterApiConfig: nil,
-            antiCrawlerConfig: nil
-        )
+        let challengeRuleJson = """
+        {
+          "name": "ChallengeSite",
+          "version": "1.0",
+          "useWebview": true,
+          "usePost": false,
+          "userAgent": "KiraTestUA/1.0",
+          "baseURL": "http://127.0.0.1:\(mockServer.port)",
+          "searchURL": "http://127.0.0.1:\(mockServer.port)/challenge?wd=@keyword",
+          "searchList": "//div[@class='card']",
+          "searchName": ".//a[@class='title']",
+          "searchResult": ".//a[@class='title']/@href",
+          "chapterResult": "//a",
+          "antiCrawlerConfig": {
+            "enabled": true,
+            "captchaDetectType": "2",
+            "captchaDetectValue": "Verify you are human"
+          }
+        }
+        """
+        let challengeRule = try XCTUnwrap(KazumiRuleParser.shared.parseMany(rawInput: challengeRuleJson).first)
         let challengeOutcome = try await container.facade.searchRuleCandidatesResult(rule: challengeRule, keyword: "Frieren")
         XCTAssertEqual(challengeOutcome.status, .verificationRequired)
 
@@ -1233,7 +1233,8 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
             _ = try await errAsset.load(.isPlayable)
             XCTFail("Expected HTTP 403 error from ProgressiveAssetResourceLoader")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("403"), "Expected sanitized HTTP 403 message, got: \(error)")
+            let desc = "\(error) \(error.localizedDescription)"
+            XCTAssertTrue(desc.contains("403"), "Expected sanitized HTTP 403 error detail, got: \(desc)")
         }
         errLoader.invalidateAndCancelAll()
 

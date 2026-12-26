@@ -316,14 +316,16 @@ public final class AnimePlayerController {
         player.defaultRate = selectedSpeed
         player.playImmediately(atRate: selectedSpeed)
         isPlaying = true
-        if case .paused = phase { phase = .playing }
+        phase = .playing
         updateAnimeNowPlayingInfo(isPlaying: true)
     }
 
     public func pause() {
         player.pause()
         isPlaying = false
-        if case .playing = phase { phase = .paused }
+        if isPlayerReady || phase == .playing {
+            phase = .paused
+        }
         persistProgressIfEligible(force: true)
         updateAnimeNowPlayingInfo(isPlaying: false)
     }
