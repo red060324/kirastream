@@ -813,35 +813,24 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
         let container = makeContainer()
         let mp4Bytes = try await makeDecodableMp4Fixture(in: tempRoot)
         let cover = coverImageData()
+        let started = ContinuousClock.now
         let serveDownload = DispatchGroup()
         serveDownload.enter()
         let server = try SimMockHttpServer { request in
             if request.path == "/episode-cover.png" {
                 return .init(headers: ["Content-Type": "image/png"], body: cover)
             }
-            guard serveDownload.wait(timeout: .now() + 15) == .success else {
+            guard request.method == "GET", request.path == "/off_ep1.mp4" else {
+                return .init(status: 404, reason: "Unexpected request")
+            }
+            print("V-10.a MP4 GET at \(started.duration(to: .now))")
+            guard serveDownload.wait(timeout: .now() + 8) == .success else {
                 return .init(status: 504, reason: "Download gate timed out")
             }
             return .mp4(mp4Bytes, for: request)
         }
         defer { server.stop() }
 
-        var animeStates: [String] = []
-        var musicEmissionCount = 0
-        var allOnMain = true
-        let animeHandle = container.facade.watchAnimeOfflineDownloads { items in
-            if !Thread.isMainThread { allOnMain = false }
-            if let s = items.first?.state.name { animeStates.append(s) }
-        }
-        let musicHandle = container.facade.watchMusicOfflineDownloads { items in
-            if !items.isEmpty { musicEmissionCount += 1 }
-        }
-        defer {
-            animeHandle.cancel()
-            musicHandle.cancel()
-        }
-
-        // Enqueue an episode whose episodePageUrl is direct MP4 (zero WebView needed, downloads cleanly!)
         let coverURL = "http://127.0.0.1:\(server.port)/episode-cover.png"
         let req = AnimeOfflineEnqueueRequest(
             bgmId: 10010,
@@ -854,32 +843,49 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
             detailUrl: "",
             episodePageUrl: "http://127.0.0.1:\(server.port)/off_ep1.mp4"
         )
-        // Keep each state observable even when the main-thread collector coalesces changes.
-        let coordinator = container.sniffCoordinator
-        let foreground = Task {
-            try await coordinator.withForegroundPriority {
-                try await Task.sleep(for: .seconds(20))
+        let expectedId = AnimeOfflineManager.itemId(bgmId: req.bgmId, episodeId: req.episodeId)
+        let queued = expectation(description: "The KMP collector sees the queued episode before resolving")
+        var animeStates: [String] = []
+        var musicEmissionCount = 0
+        var allOnMain = true
+        let animeHandle = container.facade.watchAnimeOfflineDownloads { items in
+            if !Thread.isMainThread { allOnMain = false }
+            guard let entry = items.first(where: { $0.id == expectedId }) else { return }
+            let state = entry.state.name
+            if !animeStates.contains(state) {
+                print("V-10.a \(state) at \(started.duration(to: .now))")
+                if state == "QUEUED" { queued.fulfill() }
+                // Acknowledge the state immediately, even if the HTTP request arrives later.
+                if state == "DOWNLOADING" { serveDownload.leave() }
             }
+            animeStates.append(state)
         }
-        defer { foreground.cancel() }
-        let acquired = await waitUntil { coordinator.isForegroundPendingOrActive }
-        XCTAssertTrue(acquired)
-        XCTAssertTrue(container.animeOfflineManager.enqueue(req))
-        let queued = await waitUntil { animeStates.contains("QUEUED") }
-        XCTAssertTrue(queued, "States before foreground release: \(animeStates)")
-        foreground.cancel()
-        _ = try? await foreground.value
-        let downloading = await waitUntil(timeout: 8) {
-            animeStates.contains("DOWNLOADING") && server.requestCount(pathPrefix: "/off_ep1.mp4") > 0
+        let musicHandle = container.facade.watchMusicOfflineDownloads { items in
+            if !items.isEmpty { musicEmissionCount += 1 }
         }
-        serveDownload.leave()
-        XCTAssertTrue(downloading, "States before serving MP4: \(animeStates)")
-        await container.animeOfflineManager.waitUntilIdle()
+        defer {
+            animeHandle.cancel()
+            musicHandle.cancel()
+            if !animeStates.contains("DOWNLOADING") { serveDownload.leave() }
+        }
 
-        let completedVisible = await waitUntil(timeout: 5) {
-            container.animeOfflineDownloads.first?.state == .completed && animeStates.contains("COMPLETED")
+        // Hold the foreground slot only until QUEUED reaches the actual Swift observer.
+        let manager = container.animeOfflineManager
+        let accepted = try await container.sniffCoordinator.withForegroundPriority {
+            let accepted = await MainActor.run { manager.enqueue(req) }
+            if accepted { await self.fulfillment(of: [queued], timeout: 5) }
+            return accepted
         }
-        XCTAssertTrue(completedVisible)
+        guard accepted else { return XCTFail("Failed to enqueue the episode") }
+        await manager.waitUntilIdle()
+        let downloads = server.requests.filter { $0.method == "GET" && $0.path == "/off_ep1.mp4" }
+        XCTAssertFalse(downloads.isEmpty, "Expected a real MP4 request. States: \(animeStates)")
+        let completedVisible = await waitUntil(timeout: 5) {
+            container.animeOfflineDownloads.contains { $0.id == expectedId && $0.state == .completed } &&
+                animeStates.contains("COMPLETED")
+        }
+        let reason = container.animeOfflineDownloads.first?.errorReason ?? "none"
+        XCTAssertTrue(completedVisible, "Observed \(animeStates), MP4 GETs: \(downloads.count), failure: \(reason)")
         XCTAssertTrue(allOnMain)
         let indices = try ["QUEUED", "DOWNLOADING", "COMPLETED"].map { state in
             try XCTUnwrap(animeStates.firstIndex(of: state))
