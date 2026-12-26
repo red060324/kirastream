@@ -13,14 +13,34 @@
 | **Go 云端后端** | `services/api` | `.github/workflows/deploy-backend.yml` | `push main`（路径过滤）或授权 `workflow_dispatch` | 阿里云 ACR 镜像 → 杭州 ECS（按 `main` SHA，不占客户端 Tag） | `ecs-production` | **已上线** |
 | **Android** | `apps/android` (`:app` + `:core-*`) | `.github/workflows/release-android.yml` + `.github/workflows/android-preview.yml` | 签署 `push main` 自动发布或冻结预览手工发布 | `android-vX.Y.Z`（`KiraStream-android-vX.Y.Z.apk`）+ ECS OTA | `android-production` | **已上线**（历史 `v1.5.11`–`v1.8.0` 保留不改） |
 | **iOS** | `apps/ios` + `apps/android/shared-ios` | `.github/workflows/release-ios.yml` | 按需 `workflow_dispatch` | `ios-vX.Y.Z`（`--latest=false`，`KiraStream-ios-vX.Y.Z-unsigned.ipa`） | `ios-production`（档 B 预留） | **档 A 零凭据可打包**；档 B（TestFlight）待配置环境与专项接入 |
-| **macOS** | `apps/android/desktop-macos`（KMP/CMP） | `.github/workflows/release-macos.yml` | 按需 `workflow_dispatch` | `macos-vX.Y.Z`（`--latest=false`，`KiraStream-macos-vX.Y.Z-arm64.dmg`） | `macos-production`（公证预留） | 待 PR #69 合入主干（合入前 `preflight` 自动 fail-fast） |
-| **Windows** | `apps/android/desktop-windows`（KMP/CMP） | `.github/workflows/release-windows.yml` | 按需 `workflow_dispatch` | `windows-vX.Y.Z`（`--latest=false`，`KiraStream-windows-vX.Y.Z-x64.msi`） | `windows-production`（签名预留） | 待 KMP/CMP Windows 模块合入主干（合入前 `preflight` 自动 fail-fast） |
+| **macOS** | `apps/android/desktop-macos`（KMP/CMP） | `.github/workflows/release-macos.yml` | 按需 `workflow_dispatch` | `macos-vX.Y.Z`（`--latest=false`，`KiraStream-macos-vX.Y.Z-arm64.dmg`） | `macos-production`（公证预留） | **已合入主干**（零凭据 `.dmg` 可打包；公证模式待配置环境与专项接入） |
+| **Windows** | `apps/android/desktop-windows`（KMP/CMP） | `.github/workflows/release-windows.yml` | 按需 `workflow_dispatch` | `windows-vX.Y.Z`（`--latest=false`，`KiraStream-windows-vX.Y.Z-x64.msi`） | `windows-production`（签名预留） | 源码已就绪，签名模式仍需专项接入 |
 | **Web 用户端** | `apps/web` | `.github/workflows/release-web.yml` | 按需 `workflow_dispatch` | `web-vX.Y.Z`（`--latest=false`，`KiraStream-web-vX.Y.Z.tar.gz`） | `web-production`（部署预留） | 当前为占位 `README.md`（初始化含 `scripts.build` 的 `package.json` 前自动 fail-fast） |
 
-### 解耦铁律
-1. **CI 门禁互不拖拽**：`.github/workflows/ci.yml` 中 `publish.needs` 严格维持 `[release-plan, pre-merge-gate, android-gate]`，绝不挂入 `ios-gate` 或其他端门禁；单端 Runner 波动、签名超时或源码未就绪绝不阻断其余端与 Go 后端部署。
-2. **独立版本与独立队列**：各端各自维护独立 SemVer 版本号与独立 `concurrency` 队列，互不强制同步跳号。
-3. **不耦合自动交付状态机**：iOS / macOS / Windows / Web 均采用按需 `workflow_dispatch` 手动触发，不侵入 `.agents/scripts/delivery_controller.py` 自动发版状态机。
+### 各端 CI 怎样决定是否运行
+
+| 工作流 | 触发条件和检查内容 | 对交付的影响 |
+|---|---|---|
+| `.github/workflows/ci.yml` | 所有面向 `main` 的 PR 和主干推送都在 Ubuntu 校验发布策略、运行完整的 `make pre-merge`（合规、Go、共享类型与管理后台）和 KMP 边界扫描。仅 Android 或共享构建相关变更执行全部 9 项 Gradle 任务。 | 保留 3 项必需检查。跳过 Gradle 时，边界扫描仍须成功。末尾的 Android `publish` 依赖 `[release-plan, pre-merge-gate, android-gate]`，仍显式传递 6 项具名密钥。 |
+| `.github/workflows/ci-ios.yml` | iOS 源码、共享桥接、Apple 和 Native 源集、共享 Gradle 配置或 iOS 检查规则变更时，在 `macos-15` 上编译、测试并验证 XCFramework。同一 PR 的新提交会取消旧运行。主干推送和手动运行独立排队。 | 受管 PR 命中 iOS 路径时，控制器要求与当前 PR、提交和基线相符的自动检查通过。主干 iOS 失败单独通知维护者，`settled()` 和 Android 发布不等待该结果。 |
+| `ci-windows.yml` | 独立在 `windows-latest` 运行。面向 `main` 的 PR、主干推送和手动运行均可触发。当前没有路径过滤，按 `github.ref` 取消旧运行。 | Windows 检查可能和其他端并行出现，不在 Android 发布依赖中。 |
+
+`.agents/scripts/ci_changes.py` 负责移动端路径分类。PR 按共同祖先至分支提交的差异判定，主干按推送前后的差异判定。iOS 工作流只响应 PR 的 `opened`、`synchronize`、`reopened` 和 `ready_for_review`。修改标签或正文仍会触发主 CI。手动 iOS 运行仅供预检。
+
+| 仅改动下列路径 | Android Gradle | PR 的 iOS 检查 | 主干的 iOS 检查 |
+|---|---|---|---|
+| `apps/android/app/src/**` | 运行 | 跳过 | 跳过 |
+| `apps/android/core-*/src/commonMain/**` 或 `commonTest/**` | 运行 | 跳过 | 异步运行 |
+| `apps/ios/**` 或 `apps/android/shared-ios/src/**` | 跳过 | 运行 | 异步运行 |
+| `apps/android/gradle/**`、`core-*/build.gradle.kts` 或路径分类器本身 | 运行 | 运行 | 异步运行 |
+| 桌面模块的 `build.gradle.kts` | 运行 | 跳过 | 异步运行 |
+| `docs/**`、`specs/**`、服务端、管理后台或桌面壳源码 | 跳过 | 跳过 | 跳过 |
+
+路径命中优先于文档扩展名。例如 `apps/ios/README.md` 仍触发 iOS，`apps/android/app/README.md` 仍触发 Android。Android 发布规则识别为客户端的文件也会执行 Android 构建。差异为空、读取失败或有未登记路径时，主 CI 保守地运行完整 Android 检查。受管 PR 有未登记路径时，先以单独获准的控制文件变更在主干登记，再同步业务分支。
+
+若命中 iOS 且查不到对应运行，仓库对超过 300 个变更文件的 PR 提示拆分，其余等待。已有运行始终校验结果。[GitHub 的路径过滤规则](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#git-diff-comparisons)当前比较前 3,000 个文件，推送超过 1,000 次提交或计算差异超时可能触发全量运行。仓库的 300 文件阈值只决定缺少运行时如何处理。
+
+各端分别维护 SemVer 版本和发布队列。iOS、macOS、Windows、Web 的发布通过各自的 `workflow_dispatch` 发起。后端部署和 Android 发布按[推送交付手册](push-delivery.md)分别核对授权。
 
 ---
 
@@ -82,8 +102,8 @@
 1. **iOS（立即可用档 A 未签名 `.ipa`）**：
    - 在 GitHub Actions 手动运行 `Release iOS IPA`（`mode=unsigned-ipa`, `version=0.1.0`, `build_number=1`, `publish_release=false`）即可下载未签名 `.ipa` + `.sha256` 侧载实测（`apps/ios/project.yml#L31-L32` 已参数化 `MARKETING_VERSION`/`CURRENT_PROJECT_VERSION`；两处 Swift 运行时字符串 `SharedMemoryImageCache.swift#L93` 与 `KiraIOSContainer.swift#L129` 暂保持 `"1.7.0"`，留待后续 iOS 业务迭代改为读取 `Bundle.main`）。
 2. **macOS（KMP/CMP `:desktop-macos`）**：
-   - 待 PR #69（`apps/android/desktop-macos`）合入 `main` 后（已支持在 `apps/android/desktop-macos/build.gradle.kts#L206` 读取 `-PKIRASTREAM_VERSION_NAME`），`Release macOS DMG` 通过 `-Pkirastream.desktopOnly=true` 跳过 `:app` 校验并产出带动态版本号的 arm64 `.dmg`（注意 Compose Desktop / `jpackage` 要求 `MAJOR >= 1`，已在 `preflight` 拦截 `0.x.y`）。
+   - `apps/android/desktop-macos` 已合入主干（支持在 `apps/android/desktop-macos/build.gradle.kts#L206` 读取 `-PKIRASTREAM_VERSION_NAME`），`Release macOS DMG` 通过 `-Pkirastream.desktopOnly=true` 跳过 `:app` 校验并产出带动态版本号的 arm64 `.dmg`（注意 Compose Desktop / `jpackage` 要求 `MAJOR >= 1`，已在 `preflight` 拦截 `0.x.y`）。
 3. **Windows（KMP/CMP `:desktop-windows`）**：
-   - 待 `apps/android/desktop-windows/build.gradle.kts` 合入 `main` 且支持 `-PKIRASTREAM_VERSION_NAME`（`Release Windows MSI` 同样传入 `-Pkirastream.desktopOnly=true` 跳过 `:app` 校验；`jpackage` / Windows MSI 规范要求 `1 <= MAJOR <= 255`，已在 `preflight` 拦截 `0.x.y`，依托 JDK 17 `jpackage` + `windows-latest` WiX）后，即可直接运行 `Release Windows MSI` 产出 x64 `.msi`。
+   - `apps/android/desktop-windows/build.gradle.kts` 已读取 `-PKIRASTREAM_VERSION_NAME`。手动运行 `Release Windows MSI` 时，`unsigned-msi` 模式通过 `-Pkirastream.desktopOnly=true` 跳过 Android 应用配置，在 Windows 上调用 JDK 17 的 `jpackage` 和 WiX 打包。主版本号须满足 `1 <= MAJOR <= 255`。源码就绪检查通过仅说明模块已存在，签名和发布仍需各自的验证与授权。
 4. **Web（`apps/web`）**：
    - 初始化 `apps/web/package.json`（含 `scripts.build` 且输出至 `apps/web/dist`）合入 `main` 后，即可运行 `Release Web Static Package` 产出静态压缩包 `.tar.gz` + `.sha256`。
