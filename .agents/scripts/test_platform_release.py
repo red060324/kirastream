@@ -1,10 +1,12 @@
 """Offline regression tests for multi-platform release workflows, preflight guards, and docs."""
+import hashlib
 import io
 import json
 from pathlib import Path
 import plistlib
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -163,6 +165,21 @@ class PlatformReleaseHelpersTest(unittest.TestCase):
                 json.dumps({"name": "@kirastream/web", "scripts": {"build": "vite build"}})
             )
             self.assertTrue(pr.check_target_readiness("web", root))
+
+    def test_windows_msi_checksum_without_fcntl(self):
+        # A fresh interpreter also exercises imports that the suite has already cached.
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "KiraStream-windows-v1.0.0-x64.msi"
+            artifact.write_bytes(b"abc")
+            result = subprocess.run(
+                [sys.executable, "-B", "-c",
+                 "import runpy, sys; sys.modules['fcntl'] = None; "
+                 "runpy.run_module('platform_release', run_name='__main__')",
+                 "sha256", str(artifact)],
+                cwd=REPO_ROOT / ".agents/scripts", capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(pr.verify_sha256(artifact), hashlib.sha256(b"abc").hexdigest())
 
     def test_sha256_basename_verification_and_ipa_binary_xml_plist(self):
         with tempfile.TemporaryDirectory() as tmp:
