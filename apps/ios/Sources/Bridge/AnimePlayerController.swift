@@ -249,6 +249,10 @@ public final class AnimePlayerController {
             _ = facade.releaseExclusiveForeground(ownerId: previousOwnerId)
         }
 
+        // Immediately pause and detach outgoing item so episode switches never leak stale .readyToPlay state or audio.
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+
         currentPayload = payload
         isPlayerReady = false
         hasPendingResumeSeek = false
@@ -680,7 +684,14 @@ public final class AnimePlayerController {
             if durSec.isFinite && durSec > 0 {
                 durationMs = Int64(durSec * 1000)
             }
-            if let resumeMs = resumeTargetMs, hasPendingResumeSeek {
+            let boundedResumeMs: Int64? = {
+                guard let resumeMs = resumeTargetMs, hasPendingResumeSeek else { return nil }
+                if durationMs > 0 && resumeMs >= max(durationMs - 1_000, 0) {
+                    return nil
+                }
+                return resumeMs
+            }()
+            if let resumeMs = boundedResumeMs {
                 let target = CMTime(value: resumeMs, timescale: 1000)
                 player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
                     Task { @MainActor [weak self] in

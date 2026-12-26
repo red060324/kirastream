@@ -523,6 +523,7 @@ public final class WKWebViewStreamSniffer: NSObject {
               }
             } catch (e) {}
           }
+          window.__kiraScanDom = scanDom;
           if (typeof MutationObserver !== 'undefined') {
             var obs = new MutationObserver(scanDom);
             var startObs = function() {
@@ -568,13 +569,21 @@ extension WKWebViewStreamSniffer: WKNavigationDelegate {
                 if let nonce = activeSessionNonce {
                     handleScriptMessageBody(["nonce": nonce, "kind": "url", "url": unwrapped])
                 }
+                decisionHandler(.cancel)
+                return
             } else if VideoSourceUrlDecoder.isDirectMediaStreamURL(targetUrl) {
                 if let nonce = activeSessionNonce {
                     handleScriptMessageBody(["nonce": nonce, "kind": "url", "url": targetUrl])
                 }
+                decisionHandler(.cancel)
+                return
             }
         }
         decisionHandler(.allow)
+    }
+
+    public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        webView.evaluateJavaScript("window.__kiraScanDom && window.__kiraScanDom();", completionHandler: nil)
     }
 
     public func webView(

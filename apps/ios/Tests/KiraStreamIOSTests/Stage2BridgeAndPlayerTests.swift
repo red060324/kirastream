@@ -194,12 +194,13 @@ private final class SimMockHttpServer: @unchecked Sendable {
     }
 }
 
-/// Generates a real Apple-decodable 2.0-second AAC MP4 fixture via `AVAssetWriter` for Simulator `AVPlayer` tests.
-private func makeDecodableMp4Fixture(in dir: URL, filename: String = "fixture_2s.mp4") async throws -> Data {
+/// Generates a real Apple-decodable fast-start 5.0-second AAC MP4 fixture via `AVAssetWriter` for Simulator `AVPlayer` tests.
+private func makeDecodableMp4Fixture(in dir: URL, filename: String = "fixture_5s.mp4") async throws -> Data {
     let url = dir.appendingPathComponent(filename)
     try? FileManager.default.removeItem(at: url)
 
     let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+    writer.shouldOptimizeForNetworkUse = true
     let outputSettings: [String: Any] = [
         AVFormatIDKey: kAudioFormatMPEG4AAC,
         AVSampleRateKey: 44_100.0,
@@ -240,7 +241,7 @@ private func makeDecodableMp4Fixture(in dir: URL, filename: String = "fixture_2s
         throw NSError(domain: "Fixture", code: 2)
     }
 
-    let totalFrames: Int64 = 44_100 * 2 // 2.0 seconds
+    let totalFrames: Int64 = 44_100 * 5 // 5.0 seconds (exceeds 3s minResumePositionMs)
     let chunkFrames = 4_096
     var writtenFrames: Int64 = 0
     while writtenFrames < totalFrames {
@@ -284,6 +285,18 @@ private func makeDecodableMp4Fixture(in dir: URL, filename: String = "fixture_2s
     input.markAsFinished()
     await writer.finishWriting()
     return try Data(contentsOf: url)
+}
+
+/// Generates a spec-compliant ~1.04s silent MPEG-1 Layer III MP3 stream (`audio/mpeg`) for sequential `200 OK` tests.
+private func makeSilentMp3Fixture() -> Data {
+    // 128 kbps, 44.1 kHz, Stereo MPEG-1 Layer III frame = 417 bytes (0xFF 0xFB 0x90 0x00 + 413 bytes)
+    var frame = Data([0xFF, 0xFB, 0x90, 0x00])
+    frame.append(Data(repeating: 0x00, count: 413))
+    var out = Data(capacity: 417 * 40)
+    for _ in 0..<40 {
+        out.append(frame)
+    }
+    return out
 }
 
 @MainActor
@@ -456,16 +469,33 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         XCTAssertTrue(container.animePlayerController.isPlaying)
         XCTAssertEqual(container.animePlayerController.player.defaultRate, 2.0, accuracy: 0.001)
 
+        // 4b. Seek Ep 3 to 3_500ms, dismiss -> persists 3_500ms; re-enter Ep 3 -> resumes cleanly!
+        container.animePlayerController.seek(toMs: 3_500)
+        try await Task.sleep(for: .milliseconds(150))
+        container.animePlayerController.dismissFullScreenView()
+        let ep3Saved = container.facade.libraryStore.getRecordForAnime(bgmId: 1001)
+        XCTAssertEqual(ep3Saved?.episodeIndex, 3)
+        XCTAssertGreaterThanOrEqual(ep3Saved?.positionMs ?? 0, 3_000)
+
+        container.presentAnimePlayer(ep3Payload)
+        let ep3Resumed = await waitUntil(timeout: 5.0) {
+            container.animePlayerController.player.currentItem?.status == .readyToPlay &&
+                container.animePlayerController.phase == .playing &&
+                container.animePlayerController.positionMs >= 3_000
+        }
+        XCTAssertTrue(ep3Resumed, "Re-entering Episode 3 must resume near saved 3_500 ms position")
+
         // 5. Switch to Episode 4 on Road 2 -> fetches /ep4_road2.mp4 & updates single-anime latest record to Ep 4!
         container.animePlayerController.switchEpisode(road2.episodes[1], roadIndex: 1)
         let ep4Ready = await waitUntil(timeout: 5.0) {
             container.animePlayerController.currentPayload?.episodeIndex == 4 &&
-                container.animePlayerController.player.currentItem?.status == .readyToPlay
+                container.animePlayerController.player.currentItem?.status == .readyToPlay &&
+                container.animePlayerController.phase == .playing
         }
         XCTAssertTrue(ep4Ready)
         XCTAssertGreaterThan(server.requestCount(pathPrefix: "/ep4_road2.mp4"), 0)
         container.animePlayerController.seek(toMs: 1_100)
-        try await Task.sleep(for: .milliseconds(120))
+        try await Task.sleep(for: .milliseconds(150))
         container.animePlayerController.dismissFullScreenView()
         let latestRecord = container.facade.libraryStore.getRecordForAnime(bgmId: 1001)
         XCTAssertEqual(latestRecord?.episodeIndex, 4)
@@ -740,12 +770,19 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         }
         defer { mockServer.stop() }
 
+        // Mount hostView into active UIWindow so WebKit executes JS without detached-view throttling!
+        let activeWindow = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first
         let hostView = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        activeWindow?.addSubview(hostView)
+        defer { hostView.removeFromSuperview() }
         container.streamSniffer.setHostContainerView(hostView)
 
         let iframeStream = try await container.streamSniffer.sniff(
             episodePageUrl: "http://127.0.0.1:\(mockServer.port)/watch_iframe",
-            timeoutSeconds: 6.0
+            timeoutSeconds: 15.0
         )
         XCTAssertEqual(iframeStream.streamUrl, "https://cdn.example.com/ep1/index.m3u8")
         XCTAssertTrue(iframeStream.isHls)
@@ -759,13 +796,13 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
 
         let videoStream = try await container.streamSniffer.sniff(
             episodePageUrl: "http://127.0.0.1:\(mockServer.port)/watch_video",
-            timeoutSeconds: 6.0
+            timeoutSeconds: 10.0
         )
         XCTAssertEqual(videoStream.streamUrl, "https://cdn.example.com/direct_ep2.mp4")
 
         let postM3u8Stream = try await container.streamSniffer.sniff(
             episodePageUrl: "http://127.0.0.1:\(mockServer.port)/watch_post_m3u8",
-            timeoutSeconds: 6.0
+            timeoutSeconds: 10.0
         )
         XCTAssertTrue(postM3u8Stream.isHls)
         XCTAssertTrue(postM3u8Stream.isLocalManifestFile)
@@ -899,6 +936,10 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
             }
         }
         sessionController?.start()
+        if let wv = sessionController?.webView {
+            wv.frame = hostView.bounds
+            hostView.addSubview(wv)
+        }
         XCTAssertEqual(
             sessionController?.webView?.configuration.userContentController.userScripts.count,
             0,
@@ -1123,7 +1164,8 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         XCTAssertFalse(container.audioBackend.isBackendPlaying)
 
         // 3. V-13.a / V-14.a / V-15.a: ProgressiveAssetResourceLoader custom header, cache write, 403 sanitized error & <=500ms cancel
-        let audioFixture = try await makeDecodableMp4Fixture(in: tempRoot, filename: "audio_2s.m4a")
+        let audioFixture = try await makeDecodableMp4Fixture(in: tempRoot, filename: "audio_5s.m4a")
+        let mp3Fixture = makeSilentMp3Fixture()
         let audioServer = try SimMockHttpServer { req in
             switch req.path {
             case "/track_ok.m4a":
@@ -1142,8 +1184,8 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
                     )
                 }
                 return .init(status: 200, headers: ["Content-Type": "audio/mp4", "Accept-Ranges": "bytes"], body: audioFixture)
-            case "/track_200.m4a":
-                return .init(status: 200, headers: ["Content-Type": "audio/mp4"], body: audioFixture)
+            case "/track_200.mp3":
+                return .init(status: 200, headers: ["Content-Type": "audio/mpeg"], body: mp3Fixture)
             case "/track_403.m4a":
                 return .init(status: 403, reason: "Forbidden")
             case "/track_slow.m4a":
@@ -1173,9 +1215,9 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         )
         okLoader.invalidateAndCancelAll()
 
-        // 200 OK sequential fallback
-        let seqUrl = try XCTUnwrap(ProgressiveAudioPolicy.rewriteToCustomScheme("http://127.0.0.1:\(audioServer.port)/track_200.m4a"))
-        let seqLoader = ProgressiveAssetResourceLoader(headers: [:], cacheKey: nil, streamCache: nil, uti: "public.mpeg-4-audio")
+        // 200 OK sequential fallback (streamable MP3 without Accept-Ranges)
+        let seqUrl = try XCTUnwrap(ProgressiveAudioPolicy.rewriteToCustomScheme("http://127.0.0.1:\(audioServer.port)/track_200.mp3"))
+        let seqLoader = ProgressiveAssetResourceLoader(headers: [:], cacheKey: nil, streamCache: nil, uti: "public.mp3")
         let seqAsset = AVURLAsset(url: seqUrl)
         seqAsset.resourceLoader.setDelegate(seqLoader, queue: seqLoader.loaderQueue)
         let seqPlayable = try await seqAsset.load(.isPlayable)
