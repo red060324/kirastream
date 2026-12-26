@@ -1395,12 +1395,18 @@ struct Stage2CoreTests {
                 let part = layout.offlineDir(domainId: "anime").appendingPathComponent(folder).appendingPathComponent("media.mp4.part")
                 let deadline = Date().addingTimeInterval(5)
                 while Date() < deadline {
-                    if let size = try? part.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 {
+                    // URL resource values can retain the zero length observed just after creation.
+                    let size = try? FileManager.default.attributesOfItem(atPath: part.path)[.size] as? NSNumber
+                    if let size, size.int64Value > 0 {
                         return part
                     }
                     try await Task.sleep(for: .milliseconds(10))
                 }
-                throw CocoaError(.fileReadUnknown)
+                let id = AnimeOfflineManager.itemId(bgmId: bgmId, episodeId: episodeId)
+                let state = storeAdapter.findById(id)?.state ?? "missing"
+                throw NSError(domain: "Checkpoint", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "No nonempty checkpoint for \(episodeId) within 5s, state=\(state)"
+                ])
             }
             let bgSuspendId = AnimeOfflineManager.itemId(bgmId: 1008, episodeId: "ep_bgsuspend")
             _ = manager.enqueue(AnimeOfflineEnqueueRequest(bgmId: 1008, animeTitle: "BG", coverUrl: "", episodeId: "ep_bgsuspend", episodeIndex: 1, episodeTitle: "Suspend", ruleName: "r1", detailUrl: "", episodePageUrl: "https://s/ep_bgsuspend"))
