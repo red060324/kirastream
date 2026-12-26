@@ -170,12 +170,10 @@ private final class SimMockHttpServer: @unchecked Sendable {
         _ = sendAll(cfd, Data(raw.utf8))
         if method == "HEAD" { return }
         if resp.slowStream {
-            // Pause briefly after headers so slow-stream cancellation tests catch an actively in-flight request.
-            usleep(250_000)
-            let chunk = Data(repeating: 0x22, count: 4096)
-            for _ in 0..<250 {
-                if !sendAll(cfd, chunk) { return }
-                usleep(25_000)
+            // Keep the response pending before headers so cancellation tests deterministically cancel an in-flight request.
+            for _ in 0..<150 {
+                if lock.withLock({ stopped }) { return }
+                usleep(20_000)
             }
             return
         }
@@ -1238,7 +1236,7 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         }
         errLoader.invalidateAndCancelAll()
 
-        // Slow stream cancel -> onUpstreamTaskCancelled fires <= 500ms (`V-14.a`)
+        // Slow stream cancel -> AVPlayer item replacement fires didCancel -> onUpstreamTaskCancelled <= 500ms (`V-14.a`)
         let slowUrl = try XCTUnwrap(ProgressiveAudioPolicy.rewriteToCustomScheme("http://127.0.0.1:\(audioServer.port)/track_slow.m4a"))
         let slowLoader = ProgressiveAssetResourceLoader(headers: [:], cacheKey: nil, streamCache: nil, uti: "public.mpeg-4-audio")
         let cancelExp = expectation(description: "didCancel triggers onUpstreamTaskCancelled <= 500ms")
@@ -1251,10 +1249,15 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
         }
         let slowAsset = AVURLAsset(url: slowUrl)
         slowAsset.resourceLoader.setDelegate(slowLoader, queue: slowLoader.loaderQueue)
-        let loadTask = Task { _ = try? await slowAsset.load(.isPlayable) }
-        try await Task.sleep(for: .milliseconds(120))
+        let slowItem = AVPlayerItem(asset: slowAsset)
+        let slowPlayer = AVPlayer(playerItem: slowItem)
+        slowPlayer.play()
+        let requestArrived = await waitUntil(timeout: 3.0) {
+            audioServer.requestCount(pathPrefix: "/track_slow.m4a") >= 1
+        }
+        XCTAssertTrue(requestArrived, "Expected ProgressiveAssetResourceLoader to initiate upstream request before cancel")
+        slowPlayer.replaceCurrentItem(with: nil)
         slowAsset.cancelLoading()
-        loadTask.cancel()
         await fulfillment(of: [cancelExp], timeout: 0.5)
         slowLoader.invalidateAndCancelAll()
     }
