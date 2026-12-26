@@ -242,4 +242,59 @@ class PlatformHttpIosTest {
             server.stop()
         }
     }
+
+    @Test
+    fun realDarwinClient_forwardsExplicitCookieHeader_withoutPersistingServerSetCookie(): Unit = runBlocking {
+        val lock = PlatformLock()
+        val receivedRequests = mutableListOf<String>()
+
+        val server = LoopbackHttpServer { req ->
+            lock.withLock { receivedRequests += req }
+            val body = "cookie-passthrough-ok"
+            buildString {
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: text/plain\r\n")
+                append("Set-Cookie: server_tok=must_not_persist; Path=/; HttpOnly\r\n")
+                append("Content-Length: ${body.length}\r\n")
+                append("Connection: close\r\n\r\n")
+                append(body)
+            }
+        }
+        server.start(this)
+        val client = createPlatformHttpClient(
+            followRedirects = false,
+            connectTimeoutMs = 2_000L,
+            socketTimeoutMs = 2_000L,
+        )
+        try {
+            val baseUrl = "http://127.0.0.1:${server.port}"
+
+            // 1. Explicit Cookie header set by caller must arrive verbatim on the wire
+            val first = client.get("$baseUrl/explicit") {
+                header(HttpHeaders.Cookie, "explicit_sid=tok_42; pref=compact")
+            }
+            assertEquals(HttpStatusCode.OK, first.status)
+            assertEquals("cookie-passthrough-ok", first.bodyAsText())
+
+            // 2. Subsequent request without explicit Cookie must carry ZERO Cookie header
+            val second = client.get("$baseUrl/followup")
+            assertEquals(HttpStatusCode.OK, second.status)
+            assertEquals("cookie-passthrough-ok", second.bodyAsText())
+
+            val captured = lock.withLock { receivedRequests.toList() }
+            assertEquals(2, captured.size)
+            val firstCookieLine = captured[0].lines().firstOrNull { it.startsWith("Cookie:", ignoreCase = true) }
+            assertTrue(
+                firstCookieLine != null && firstCookieLine.contains("explicit_sid=tok_42") && firstCookieLine.contains("pref=compact"),
+                "Explicit Cookie header must pass through intact, got: ${captured[0]}",
+            )
+            assertFalse(
+                captured[1].lines().any { it.startsWith("Cookie:", ignoreCase = true) },
+                "Server Set-Cookie must never leak into subsequent request, got: ${captured[1]}",
+            )
+        } finally {
+            client.close()
+            server.stop()
+        }
+    }
 }

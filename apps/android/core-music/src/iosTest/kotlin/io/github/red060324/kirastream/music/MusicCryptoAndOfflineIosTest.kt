@@ -1,14 +1,49 @@
 package io.github.red060324.kirastream.music
 
+import io.github.red060324.kirastream.core.KeyValueStore
+import io.github.red060324.kirastream.core.PlatformLock
+import io.github.red060324.kirastream.core.domain.model.DomainId
+import io.github.red060324.kirastream.core.domain.model.DownloadState
+import io.github.red060324.kirastream.core.domain.model.OfflineDownloadItem
+import io.github.red060324.kirastream.core.domain.port.InMemoryMediaFocusCoordinator
+import io.github.red060324.kirastream.core.domain.port.OfflineDownloadStore
 import io.github.red060324.kirastream.music.domain.AudioQuality
 import io.github.red060324.kirastream.music.domain.AudioTrack
 import io.github.red060324.kirastream.music.domain.AudioTrackKey
+import io.github.red060324.kirastream.music.domain.LxPlatformCapability
+import io.github.red060324.kirastream.music.domain.LxScriptMetadata
 import io.github.red060324.kirastream.music.domain.LxScriptRecord
+import io.github.red060324.kirastream.music.domain.MusicDomainId
+import io.github.red060324.kirastream.music.domain.MusicOfflinePayload
+import io.github.red060324.kirastream.music.domain.PlayMode
+import io.github.red060324.kirastream.music.domain.ResolvedAudioStream
+import io.github.red060324.kirastream.music.domain.SleepTimerPreset
 import io.github.red060324.kirastream.music.domain.SourceProviderId
+import io.github.red060324.kirastream.music.lyrics.LrclibClient
+import io.github.red060324.kirastream.music.lyrics.MusicLyricsRepository
+import io.github.red060324.kirastream.music.offline.MusicOfflineFilePort
+import io.github.red060324.kirastream.music.offline.MusicOfflineManager
 import io.github.red060324.kirastream.music.offline.createPlatformMusicOfflineFilePort
+import io.github.red060324.kirastream.music.playback.MusicPlaybackController
+import io.github.red060324.kirastream.music.playback.MusicPlayerBackend
+import io.github.red060324.kirastream.music.port.JsSandboxPort
+import io.github.red060324.kirastream.music.port.LxScriptStore
+import io.github.red060324.kirastream.music.port.LxScriptValidationResult
+import io.github.red060324.kirastream.music.port.MusicPreferences
 import io.github.red060324.kirastream.music.port.createPlatformMusicCrypto
 import io.github.red060324.kirastream.music.port.needsJniReanchorWorkaround
+import io.github.red060324.kirastream.music.provider.LxScriptProvider
 import io.github.red060324.kirastream.music.provider.QuickJsSandboxAdapter
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -228,8 +263,247 @@ class MusicCryptoAndOfflineIosTest {
             // 3. Active slot MUST still resolve cleanly without JNI re-anchor
             val second = sandbox.resolveMusicUrl(record, track, AudioQuality.Q320K)
             assertEquals("https://cdn.example.com/ios-quickjs-ok.mp3", second.url)
+
+            // 4. V-15.a: Corrupt .js syntax rejected cleanly without polluting active slot
+            assertFailsWith<Throwable> {
+                sandbox.validateScript("const broken = {{{ syntax error ;;;")
+            }
+            val afterCorrupt = sandbox.resolveMusicUrl(record, track, AudioQuality.Q320K)
+            assertEquals("https://cdn.example.com/ios-quickjs-ok.mp3", afterCorrupt.url)
         } finally {
             sandbox.close()
+        }
+    }
+
+    @Test
+    fun musicPlaybackController_iosRegression_qualitySwitch_repeatOneEndOfTrack_dismissPause_andOfflineQuality(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val focus = InMemoryMediaFocusCoordinator()
+            val lock = PlatformLock()
+            var lastStartPos = 0L
+            var lastUri = ""
+            var lastOfflineFlag = false
+            var currentPos = 45_000L
+            var resolveInvocations = 0
+
+            val backend = object : MusicPlayerBackend {
+                override fun playMedia(
+                    track: AudioTrack,
+                    uri: String,
+                    headers: Map<String, String>,
+                    customCacheKey: String?,
+                    isOfflineLocalFile: Boolean,
+                    startPositionMs: Long,
+                ) {
+                    lock.withLock {
+                        lastStartPos = startPositionMs
+                        lastUri = uri
+                        lastOfflineFlag = isOfflineLocalFile
+                        currentPos = startPositionMs
+                    }
+                }
+                override fun setPlayWhenReady(play: Boolean) = Unit
+                override fun seekTo(positionMs: Long) { lock.withLock { currentPos = positionMs } }
+                override fun stopAndClear() = Unit
+                override fun currentPositionMs(): Long = lock.withLock { currentPos }
+                override fun currentDurationMs(): Long = 180_000L
+            }
+
+            val scriptFlow = MutableStateFlow(
+                listOf(
+                    LxScriptRecord(
+                        id = "s_ios",
+                        metadata = LxScriptMetadata("IosRegSource"),
+                        rawScript = "/* @name IosRegSource */",
+                        supportedSources = listOf(
+                            LxPlatformCapability(
+                                "wy",
+                                listOf(AudioQuality.Q128K, AudioQuality.Q320K, AudioQuality.FLAC),
+                            ),
+                        ),
+                        isActive = true,
+                    ),
+                ),
+            )
+            val scriptStore = object : LxScriptStore {
+                override fun observeScripts(): Flow<List<LxScriptRecord>> = scriptFlow
+                override fun observeActiveScript(): Flow<LxScriptRecord?> = scriptFlow.map { it.firstOrNull(LxScriptRecord::isActive) }
+                override suspend fun getScripts(): List<LxScriptRecord> = scriptFlow.value
+                override suspend fun getActiveScript(): LxScriptRecord? = scriptFlow.value.firstOrNull(LxScriptRecord::isActive)
+                override suspend fun getScriptById(id: String): LxScriptRecord? = scriptFlow.value.firstOrNull { it.id == id }
+                override suspend fun saveScript(record: LxScriptRecord, activate: Boolean) = Unit
+                override suspend fun setActiveScript(scriptId: String?) = Unit
+                override suspend fun deleteScript(scriptId: String) = Unit
+            }
+
+            val sandbox = object : JsSandboxPort {
+                override suspend fun validateScript(rawScript: String) =
+                    LxScriptValidationResult(LxScriptMetadata("IosRegSource"), emptyList())
+                override suspend fun resolveMusicUrl(
+                    script: LxScriptRecord,
+                    track: AudioTrack,
+                    quality: AudioQuality,
+                ): ResolvedAudioStream {
+                    lock.withLock { resolveInvocations += 1 }
+                    if (quality == AudioQuality.FLAC) {
+                        throw IllegalStateException("FLAC unavailable for test")
+                    }
+                    return ResolvedAudioStream(
+                        url = "https://cdn.example.com/${track.key.trackId}/${quality.code}.mp3",
+                        quality = quality,
+                    )
+                }
+                override suspend fun evictScript(scriptId: String) = Unit
+                override fun close() = Unit
+            }
+
+            val kv = object : KeyValueStore {
+                private val map = mutableMapOf<String, Any>()
+                override fun getString(key: String, default: String?): String? = lock.withLock { map[key] as? String ?: default }
+                override fun putString(key: String, value: String) { lock.withLock { map[key] = value } }
+                override fun getInt(key: String, default: Int): Int = lock.withLock { map[key] as? Int ?: default }
+                override fun putInt(key: String, value: Int) { lock.withLock { map[key] = value } }
+                override fun getFloat(key: String, default: Float): Float = lock.withLock { map[key] as? Float ?: default }
+                override fun putFloat(key: String, value: Float) { lock.withLock { map[key] = value } }
+                override fun getBoolean(key: String, default: Boolean): Boolean = lock.withLock { map[key] as? Boolean ?: default }
+                override fun putBoolean(key: String, value: Boolean) { lock.withLock { map[key] = value } }
+                override fun remove(key: String) { lock.withLock { map.remove(key) } }
+            }
+
+            val offlineMap = MutableStateFlow<Map<String, OfflineDownloadItem>>(emptyMap())
+            val offlineStore = object : OfflineDownloadStore {
+                override fun observeAll(domainId: DomainId?): Flow<List<OfflineDownloadItem>> =
+                    offlineMap.map { m -> m.values.filter { domainId == null || it.domainId == domainId } }
+                override fun observeByGroup(domainId: DomainId, groupId: String): Flow<List<OfflineDownloadItem>> =
+                    offlineMap.map { m -> m.values.filter { it.domainId == domainId && it.groupId == groupId } }
+                override suspend fun findById(id: String): OfflineDownloadItem? = offlineMap.value[id]
+                override suspend fun findByItemKey(domainId: DomainId, groupId: String, itemKey: String): OfflineDownloadItem? =
+                    offlineMap.value.values.firstOrNull { it.domainId == domainId && it.groupId == groupId && it.itemKey == itemKey }
+                override suspend fun upsert(item: OfflineDownloadItem) { offlineMap.value = offlineMap.value + (item.id to item) }
+                override suspend fun deleteById(id: String) { offlineMap.value = offlineMap.value - id }
+            }
+
+            val tempRoot = "${NSTemporaryDirectory()}kira_ios_ctrl_${NSUUID().UUIDString}"
+            val filePort = createPlatformMusicOfflineFilePort(tempRoot)
+            try {
+                val prefs = MusicPreferences(kv)
+                prefs.setPreferredQuality(AudioQuality.Q128K)
+                val provider = LxScriptProvider(scriptStore, { sandbox }, prefs)
+                val offlineMgr = MusicOfflineManager(
+                    store = offlineStore,
+                    filePort = filePort,
+                    sourceProvider = provider,
+                    httpClient = HttpClient(MockEngine { respond(ByteArray(0), HttpStatusCode.OK) }),
+                    scope = scope,
+                )
+                val lyricsRepo = MusicLyricsRepository(
+                    lrclibClient = LrclibClient(HttpClient(MockEngine { respond("", HttpStatusCode.NotFound) })),
+                    platformLyricsLookup = { null },
+                )
+                val controller = MusicPlaybackController(
+                    sourceProvider = provider,
+                    lyricsRepository = lyricsRepo,
+                    offlineManager = offlineMgr,
+                    preferences = prefs,
+                    mediaFocusCoordinator = focus,
+                    backend = backend,
+                    scope = scope,
+                    pollIntervalMs = 50L,
+                )
+
+                val track = AudioTrack(
+                    key = AudioTrackKey(SourceProviderId.LX_SCRIPT, "wy", "ios_reg_1"),
+                    title = "Reg Track",
+                    artist = "Artist",
+                    durationMs = 180_000L,
+                )
+
+                // 1. Play online at 128k, advance to 45s, switch to 320k preserving progress (V-13.a)
+                controller.playTrack(track, listOf(track))
+                repeat(50) { if (controller.state.value.isPlaying) return@repeat; delay(20L) }
+                assertTrue(controller.state.value.isPlaying)
+                lock.withLock { currentPos = 45_000L }
+
+                controller.switchQuality(AudioQuality.Q320K)
+                repeat(50) { if (controller.state.value.activeQuality == AudioQuality.Q320K && !controller.state.value.isResolving) return@repeat; delay(20L) }
+                assertEquals(AudioQuality.Q320K, controller.state.value.activeQuality)
+                assertEquals(45_000L, lock.withLock { lastStartPos })
+
+                // 2. V-15.a: Online quality switch failure (FLAC) preserves original playing stream!
+                val uriBeforeFail = lock.withLock { lastUri }
+                controller.switchQuality(AudioQuality.FLAC)
+                repeat(50) { if (!controller.state.value.isResolving && (controller.state.value.error != null || controller.state.value.statusNotice != null)) return@repeat; delay(20L) }
+                assertEquals(AudioQuality.Q320K, controller.state.value.activeQuality)
+                assertEquals(uriBeforeFail, lock.withLock { lastUri })
+                assertTrue(controller.state.value.isPlaying)
+
+                // 3. V-13.a: Dismiss mini player while playing -> pause clears dismissedWhilePlaying
+                controller.dismissMiniPlayer()
+                assertTrue(controller.state.value.dismissedWhilePlaying)
+                controller.pause()
+                assertFalse(controller.state.value.dismissedWhilePlaying)
+                controller.resume()
+
+                // 4. V-13.a: REPEAT_ONE + END_OF_TRACK stops cleanly on track completion
+                controller.setPlayMode(PlayMode.REPEAT_ONE)
+                controller.setSleepTimer(SleepTimerPreset.END_OF_TRACK)
+                controller.onBackendPlaybackStateChanged(isBuffering = false, ended = true, durationMs = 180_000L)
+                delay(40L)
+                assertFalse(controller.state.value.isPlaying)
+                assertEquals(SleepTimerPreset.OFF, controller.state.value.sleepTimer.preset)
+
+                // 5. V-15.a: Offline track quality tap performs ZERO network resolve calls
+                filePort.ensureTracksDir()
+                val offBytes = "fake-mp3-data".encodeToByteArray()
+                filePort.truncatePart("off_reg.part")
+                filePort.appendPart("off_reg.part", offBytes, offBytes.size)
+                assertTrue(filePort.atomicMovePartToFinal("off_reg.part", "off_reg.mp3"))
+                val offTrack = AudioTrack(
+                    key = AudioTrackKey(SourceProviderId.LX_SCRIPT, "wy", "ios_off_1"),
+                    title = "Offline Song",
+                    artist = "Artist",
+                    durationMs = 120_000L,
+                )
+                val offPayload = MusicOfflinePayload(
+                    track = offTrack,
+                    quality = AudioQuality.Q320K,
+                    localFilePath = filePort.absoluteFinalPath("off_reg.mp3"),
+                    mimeType = "audio/mpeg",
+                )
+                offlineStore.upsert(
+                    OfflineDownloadItem(
+                        id = "music:ios_off_1",
+                        domainId = MusicDomainId,
+                        groupId = "wy",
+                        groupTitle = "WY",
+                        itemKey = offTrack.key.serialized,
+                        title = offTrack.title,
+                        state = DownloadState.COMPLETED,
+                        downloadedBytes = offBytes.size.toLong(),
+                        totalBytes = offBytes.size.toLong(),
+                        localRef = Json.encodeToString(offPayload),
+                    ),
+                )
+
+                val resolvesBeforeOffline = lock.withLock { resolveInvocations }
+                controller.playTrack(offTrack, listOf(offTrack))
+                repeat(50) { if (controller.state.value.currentTrack?.key == offTrack.key && controller.state.value.isOfflinePlayback) return@repeat; delay(20L) }
+                assertTrue(controller.state.value.isOfflinePlayback)
+                assertTrue(lock.withLock { lastOfflineFlag })
+
+                controller.switchQuality(AudioQuality.FLAC)
+                delay(60L)
+                assertEquals(
+                    resolvesBeforeOffline,
+                    lock.withLock { resolveInvocations },
+                    "Offline quality tap must perform ZERO network resolves",
+                )
+            } finally {
+                NSFileManager.defaultManager.removeItemAtPath(tempRoot, error = null)
+            }
+        } finally {
+            scope.cancel()
         }
     }
 
