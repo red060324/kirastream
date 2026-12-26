@@ -169,6 +169,13 @@ final class DomainStorageLayoutBridge: NSObject, IosDomainStorageDelegate {
         return (try? layout.clearTemporaryCache(domainId: domainId, tier: tier)) ?? 0
     }
 
+    func clearTemporaryCacheResultJson(domainId: String, tierName: String) -> String {
+        guard let tier = StorageTierKind(rawValue: tierName) else {
+            return #"{"status":"CLEARED","freedBytes":0,"remainingBytes":0,"reason":""}"#
+        }
+        return layout.clearTemporaryCacheResultJson(domainId: domainId, tier: tier)
+    }
+
     func getStreamQuotaBytes(domainId: String) -> Int64 {
         layout.getStreamQuotaBytes(domainId: domainId)
     }

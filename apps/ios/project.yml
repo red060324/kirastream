@@ -45,7 +45,11 @@ targets:
       - sdk: libsqlite3.tbd
       - sdk: libxml2.tbd
       - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
       - sdk: MediaPlayer.framework
+      - sdk: WebKit.framework
+      - sdk: Network.framework
+      - sdk: Security.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.red060324.kirastream.ios

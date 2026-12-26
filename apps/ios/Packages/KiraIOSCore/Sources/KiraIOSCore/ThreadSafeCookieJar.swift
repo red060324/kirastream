@@ -1,17 +1,70 @@
 import Foundation
 
-/// Pure-Swift thread-safe Cookie & verified User-Agent store with strict domain/path/expiry scoping.
-/// Zero WKWebView dependency; safe for concurrent access from KMP Darwin/IO threads and Swift UI.
-public final class ThreadSafeCookieJar: @unchecked Sendable {
-    private struct StoredCookie {
-        let name: String
-        let value: String
-        let domain: String      // lowercase, leading dot stripped
-        let hostOnly: Bool
-        let path: String
-        let expiresAt: Date?
+public struct StoredCookie: Equatable, Hashable, Sendable {
+    public let name: String
+    public let value: String
+    public let domain: String      // lowercase, leading dot stripped
+    public let hostOnly: Bool
+    public let path: String
+    public let expiresAt: Date?
+    public let secure: Bool
+    public let httpOnly: Bool
+
+    public init(
+        name: String,
+        value: String,
+        domain: String,
+        hostOnly: Bool,
+        path: String = "/",
+        expiresAt: Date? = nil,
+        secure: Bool = false,
+        httpOnly: Bool = false
+    ) {
+        self.name = name
+        self.value = value
+        self.domain = domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        self.hostOnly = hostOnly
+        self.path = path.hasPrefix("/") ? path : "/"
+        self.expiresAt = expiresAt
+        self.secure = secure
+        self.httpOnly = httpOnly
     }
 
+    /// Serializes as RFC 6265 `Set-Cookie` preserving `hostOnly` (omitting `Domain=` when `hostOnly == true`),
+    /// `Secure`, and `HttpOnly` so `HTTPCookie.cookies(withResponseHeaderFields:for:)` faithfully reconstructs
+    /// all three attributes without widening host-only scope or dropping `HttpOnly`.
+    public func toRfc6265SetCookieHeader() -> String {
+        var parts = ["\(name)=\(value)", "Path=\(path)"]
+        if !hostOnly && !domain.isEmpty {
+            parts.append("Domain=\(domain)")
+        }
+        if let exp = expiresAt {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+            parts.append("Expires=\(formatter.string(from: exp))")
+        }
+        if secure {
+            parts.append("Secure")
+        }
+        if httpOnly {
+            parts.append("HttpOnly")
+        }
+        return parts.joined(separator: "; ")
+    }
+
+    /// Canonical origin URL for feeding into `HTTPCookie.cookies(withResponseHeaderFields:for:)`.
+    public var originURL: URL? {
+        let scheme = secure ? "https" : "http"
+        return URL(string: "\(scheme)://\(domain)\(path)")
+    }
+}
+
+/// Pure-Swift thread-safe Cookie & verified User-Agent store with strict RFC 6265
+/// `hostOnly`, `Secure`, `HttpOnly`, path, and expiry semantics.
+/// Zero WebKit dependency; safe for concurrent access from KMP Darwin/IO threads and Swift UI.
+public final class ThreadSafeCookieJar: @unchecked Sendable {
     private let lock = NSLock()
     private var cookies: [StoredCookie] = []
     private var verifiedUserAgents: [String: String] = [:]
@@ -22,6 +75,7 @@ public final class ThreadSafeCookieJar: @unchecked Sendable {
         guard let url = URL(string: urlString), let rawHost = url.host?.lowercased() else {
             return ""
         }
+        let isHttps = url.scheme?.lowercased() == "https"
         let reqPath = url.path.isEmpty ? "/" : url.path
 
         lock.lock()
@@ -29,6 +83,7 @@ public final class ThreadSafeCookieJar: @unchecked Sendable {
 
         pruneExpiredUnlocked(now: now)
         let matching = cookies.filter { c in
+            (!c.secure || isHttps) &&
             domainMatches(requestHost: rawHost, cookieDomain: c.domain, hostOnly: c.hostOnly) &&
             pathMatches(requestPath: reqPath, cookiePath: c.path)
         }
@@ -49,17 +104,25 @@ public final class ThreadSafeCookieJar: @unchecked Sendable {
             guard let parsed = parseSetCookie(header, requestHost: rawHost, defaultPath: defaultPath, now: now) else {
                 continue
             }
-            cookies.removeAll { existing in
-                existing.name == parsed.name &&
-                existing.domain == parsed.domain &&
-                existing.path == parsed.path
-            }
-            if let exp = parsed.expiresAt, exp <= now {
-                continue
-            }
-            cookies.append(parsed)
+            upsertUnlocked(parsed, now: now)
         }
         pruneExpiredUnlocked(now: now)
+    }
+
+    public func upsertStructuredCookies(_ incoming: [StoredCookie], now: Date = Date()) {
+        lock.lock()
+        defer { lock.unlock() }
+        for cookie in incoming where !cookie.name.isEmpty && !cookie.domain.isEmpty {
+            upsertUnlocked(cookie, now: now)
+        }
+        pruneExpiredUnlocked(now: now)
+    }
+
+    public func allStructuredCookies(now: Date = Date()) -> [StoredCookie] {
+        lock.lock()
+        defer { lock.unlock() }
+        pruneExpiredUnlocked(now: now)
+        return cookies
     }
 
     public func setVerifiedUserAgent(_ userAgent: String, for urlString: String) {
@@ -86,6 +149,19 @@ public final class ThreadSafeCookieJar: @unchecked Sendable {
     }
 
     // MARK: - RFC 6265 helpers
+
+    private func upsertUnlocked(_ parsed: StoredCookie, now: Date) {
+        cookies.removeAll { existing in
+            existing.name == parsed.name &&
+            existing.domain == parsed.domain &&
+            existing.path == parsed.path &&
+            existing.hostOnly == parsed.hostOnly
+        }
+        if let exp = parsed.expiresAt, exp <= now {
+            return
+        }
+        cookies.append(parsed)
+    }
 
     private func pruneExpiredUnlocked(now: Date) {
         cookies.removeAll { cookie in
@@ -137,6 +213,8 @@ public final class ThreadSafeCookieJar: @unchecked Sendable {
         var hostOnly = true
         var path = defaultPath
         var expiresAt: Date?
+        var secure = false
+        var httpOnly = false
 
         for attr in parts.dropFirst() {
             if let attrEq = attr.firstIndex(of: "=") {
@@ -167,6 +245,15 @@ public final class ThreadSafeCookieJar: @unchecked Sendable {
                 default:
                     break
                 }
+            } else {
+                switch attr.lowercased() {
+                case "secure":
+                    secure = true
+                case "httponly":
+                    httpOnly = true
+                default:
+                    break
+                }
             }
         }
 
@@ -176,7 +263,9 @@ public final class ThreadSafeCookieJar: @unchecked Sendable {
             domain: domain,
             hostOnly: hostOnly,
             path: path,
-            expiresAt: expiresAt
+            expiresAt: expiresAt,
+            secure: secure,
+            httpOnly: httpOnly
         )
     }
 
@@ -184,12 +273,13 @@ public final class ThreadSafeCookieJar: @unchecked Sendable {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        for fmt in [
+        for format in [
             "EEE, dd MMM yyyy HH:mm:ss zzz",
-            "EEE, dd-MMM-yyyy HH:mm:ss zzz",
             "EEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE, dd-MMM-yyyy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy",
         ] {
-            formatter.dateFormat = fmt
+            formatter.dateFormat = format
             if let date = formatter.date(from: raw) {
                 return date
             }

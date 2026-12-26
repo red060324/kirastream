@@ -335,7 +335,7 @@ struct AudioTrackRowView: View {
     var body: some View {
         HStack(spacing: 12) {
             Button {
-                container.facade.musicPlaybackController.playTrack(track: track, queue: queue)
+                container.requestMusicPlayback(track: track, queue: queue)
             } label: {
                 HStack(spacing: 12) {
                     DomainCachedImage(urlString: track.coverUrl, domainId: "music", cache: container.imageCache, cornerRadius: 8)

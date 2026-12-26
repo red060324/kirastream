@@ -17,17 +17,27 @@ struct LibraryHubView: View {
                 get: { container.lastMediaDomain },
                 set: { container.lastMediaDomain = $0 }
             )) {
-                Text("番剧收藏").tag(KiraMediaDomain.anime)
+                Text("番剧收藏与离线").tag(KiraMediaDomain.anime)
                 Text("音乐歌单与离线").tag(KiraMediaDomain.music)
             }
             .pickerStyle(.segmented)
             .padding(.horizontal)
             .padding(.vertical, 8)
 
-            if container.lastMediaDomain == .anime {
-                animeLibraryContent
-            } else {
-                musicLibraryContent
+            ScrollViewReader { proxy in
+                Group {
+                    if container.lastMediaDomain == .anime {
+                        animeLibraryContent
+                    } else {
+                        musicLibraryContent
+                    }
+                }
+                .onAppear {
+                    scrollToPendingOfflineIfNeeded(proxy: proxy)
+                }
+                .onChange(of: container.pendingOfflineScrollDomain) { _, _ in
+                    scrollToPendingOfflineIfNeeded(proxy: proxy)
+                }
             }
         }
         .navigationTitle("收藏")
@@ -102,31 +112,129 @@ struct LibraryHubView: View {
         }
     }
 
+    private func scrollToPendingOfflineIfNeeded(proxy: ScrollViewProxy) {
+        guard let target = container.pendingOfflineScrollDomain else { return }
+        let anchorId = target == .anime ? "anime_offline_section" : "music_offline_section"
+        container.pendingOfflineScrollDomain = nil
+        DispatchQueue.main.async {
+            withAnimation {
+                proxy.scrollTo(anchorId, anchor: .top)
+            }
+        }
+    }
+
     @ViewBuilder
     private var animeLibraryContent: some View {
-        if container.animeFavorites.isEmpty {
-            ContentUnavailableView("暂无追番收藏", systemImage: "heart", description: Text("在番剧详情页加入追番后会保存在本地。"))
-        } else {
-            List(container.animeFavorites, id: \.bgmId) { fav in
-                NavigationLink {
-                    AnimeDetailView(container: container, bgmId: fav.bgmId, initialTitle: fav.title)
-                } label: {
-                    HStack(spacing: 12) {
-                        DomainCachedImage(urlString: fav.coverUrl, domainId: "anime", cache: container.imageCache, cornerRadius: 8)
-                            .frame(width: 48, height: 68)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(fav.title).font(.subheadline.weight(.semibold))
-                            Text(fav.status.label)
-                                .font(.caption2)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+        // Dual-section layout: empty favorites MUST NEVER hide offline anime items (`V-17.a`)!
+        List {
+            Section("追番收藏 (\(container.animeFavorites.count))") {
+                if container.animeFavorites.isEmpty {
+                    Text("暂无追番收藏，可在番剧详情页加入追番。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(container.animeFavorites, id: \.bgmId) { fav in
+                        NavigationLink {
+                            AnimeDetailView(container: container, bgmId: fav.bgmId, initialTitle: fav.title)
+                        } label: {
+                            HStack(spacing: 12) {
+                                DomainCachedImage(urlString: fav.coverUrl, domainId: "anime", cache: container.imageCache, cornerRadius: 8)
+                                    .frame(width: 48, height: 68)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(fav.title).font(.subheadline.weight(.semibold))
+                                    Text(fav.status.label)
+                                        .font(.caption2)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                }
+                            }
                         }
                     }
                 }
             }
-            .listStyle(.plain)
+
+            Section("离线番剧 (\(container.animeOfflineDownloads.count))") {
+                if container.animeOfflineDownloads.isEmpty {
+                    Text("暂无离线番剧，可在番剧选集页点击下载图标离线保存。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(container.animeOfflineDownloads, id: \.id) { item in
+                        let payload = AnimeOfflinePayloadModel.fromJsonString(item.localRef)
+                        HStack(spacing: 12) {
+                            DomainCachedImage(urlString: item.coverUrl, domainId: "anime", cache: container.imageCache, cornerRadius: 8)
+                                .frame(width: 44, height: 60)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.groupTitle.isEmpty ? item.title : "\(item.groupTitle) · \(item.title)")
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(2)
+                                Text("\(item.state.name) · \(KiraFormatters.byteCount(item.downloadedBytes)) / \(KiraFormatters.byteCount(item.totalBytes))")
+                                    .font(.caption2)
+                                    .foregroundStyle(item.state == .completed ? .green : .secondary)
+                                if let err = item.errorReason, !err.isEmpty {
+                                    Text(err).font(.caption2).foregroundStyle(.red).lineLimit(2)
+                                }
+                            }
+
+                            Spacer()
+
+                            if item.state == .completed {
+                                Button("播放") {
+                                    let bgmId = payload?.bgmId ?? Int64(item.groupId) ?? 0
+                                    let launch = AnimePlaybackLaunchPayload(
+                                        bgmId: bgmId,
+                                        animeTitle: item.groupTitle.isEmpty ? item.title : item.groupTitle,
+                                        coverUrl: item.coverUrl,
+                                        episodeId: payload?.episodeId ?? item.itemKey,
+                                        episodeIndex: payload?.episodeIndex ?? 0,
+                                        episodeTitle: payload?.episodeTitle ?? item.title,
+                                        ruleName: payload?.ruleName ?? "",
+                                        detailUrl: payload?.detailUrl ?? "",
+                                        roadIndex: 0,
+                                        episodePageUrl: payload?.episodePageUrl ?? "",
+                                        offlineItemId: item.id,
+                                        roads: []
+                                    )
+                                    container.presentAnimePlayer(launch)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            } else if item.state == .downloading || item.state == .resolving || item.state == .queued {
+                                Button("暂停") {
+                                    container.animeOfflineManager.pause(id: item.id)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            } else if item.state == .paused || item.state == .failed {
+                                Button(item.state == .failed ? "重试" : "继续") {
+                                    container.animeOfflineManager.resume(id: item.id)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        .swipeActions {
+                            Button("删除", role: .destructive) {
+                                Task { await container.animeOfflineManager.remove(id: item.id) }
+                            }
+                            if item.state == .completed || item.state == .failed {
+                                Button("重下") {
+                                    Task {
+                                        let ok = await container.animeOfflineManager.redownload(id: item.id)
+                                        container.showToast(ok ? "已重新加入离线队列" : "重下失败，请检查关联规则")
+                                    }
+                                }
+                                .tint(.orange)
+                            }
+                        }
+                    }
+                }
+            }
+            .id("anime_offline_section")
         }
+        .listStyle(.insetGrouped)
     }
 
     @ViewBuilder
@@ -200,6 +308,7 @@ struct LibraryHubView: View {
                     }
                 }
             }
+            .id("music_offline_section")
         }
         .listStyle(.insetGrouped)
     }
@@ -248,7 +357,11 @@ struct MusicPlaylistDetailView: View {
                             }
                         } else if !pl.tracks.isEmpty {
                             Button("播放全部 (\(pl.tracks.count))") {
-                                container.facade.musicPlaybackController.playQueue(queue: pl.tracks, startIndex: 0)
+                                if container.isExclusiveForegroundActive && container.animePlayerController.isPiPActive {
+                                    container.showToast("画中画播放中，请先关闭画中画")
+                                } else {
+                                    container.facade.musicPlaybackController.playQueue(queue: pl.tracks, startIndex: 0)
+                                }
                             }
                         }
                     }
@@ -378,6 +491,7 @@ struct StorageSettingsView: View {
     @State private var musicUsage: DomainStorageUsage?
     @State private var animeUsage: DomainStorageUsage?
     @State private var musicQuotaBytes: Int64 = StreamCacheQuotaPolicy.defaultBytes
+    @State private var animeQuotaBytes: Int64 = StreamCacheQuotaPolicy.defaultBytes
 
     private let quotaOptions: [(String, Int64)] = [
         ("128 MB", 128 * 1024 * 1024),
@@ -405,11 +519,18 @@ struct StorageSettingsView: View {
                         await refreshUsage()
                     }
                 }
+                Button("管理离线音乐") {
+                    container.openOfflineDownloads(domain: .music)
+                }
                 Button("清理音乐临时流缓存") {
                     Task {
-                        _ = try? await container.facade.clearDomainTemporaryCache(domainId: "music", tier: .streamCache)
+                        let result = try? await container.facade.clearDomainTemporaryCache(domainId: "music", tier: .streamCache)
                         await refreshUsage()
-                        container.showToast("已清理音乐流缓存（离线音频与歌单零丢失）")
+                        if let partial = result as? ClearCacheResultPartialFailure {
+                            container.showToast("已释放 \(KiraFormatters.byteCount(partial.freedBytes))，剩余 \(KiraFormatters.byteCount(partial.remainingBytes))（\(partial.reason)）")
+                        } else {
+                            container.showToast("已清理音乐流缓存（离线音频与歌单零丢失）")
+                        }
                     }
                 }
                 Button("清理音乐封面与歌词缓存") {
@@ -424,10 +545,34 @@ struct StorageSettingsView: View {
 
             Section("番剧域存储") {
                 if let u = animeUsage {
-                    // Capability-by-Presence business-agnostic fallback (Stage 1: offlineEngine = null, streamCache = null)
-                    LabeledContent("离线缓存能力", value: "当前平台版本未注册此域离线引擎")
-                    LabeledContent("流缓存能力", value: "当前平台版本未注册此域在线流缓存")
+                    LabeledContent("离线番剧（受保护）", value: "\(KiraFormatters.byteCount(u.offlineBytes)) (\(u.offlineItemCount) 集)")
+                    LabeledContent("在线视频流缓存", value: KiraFormatters.byteCount(u.streamCacheBytes))
                     LabeledContent("番剧目录与封面缓存", value: KiraFormatters.byteCount(u.metaCoverBytes))
+                }
+                Picker("视频流缓存上限", selection: $animeQuotaBytes) {
+                    ForEach(quotaOptions, id: \.1) { label, bytes in
+                        Text(label).tag(bytes)
+                    }
+                }
+                .onChange(of: animeQuotaBytes) { _, newQuota in
+                    Task {
+                        try? await container.facade.updateDomainStreamQuota(domainId: "anime", maxBytes: newQuota)
+                        await refreshUsage()
+                    }
+                }
+                Button("管理离线番剧") {
+                    container.openOfflineDownloads(domain: .anime)
+                }
+                Button("清理番剧临时流缓存") {
+                    Task {
+                        let result = try? await container.facade.clearDomainTemporaryCache(domainId: "anime", tier: .streamCache)
+                        await refreshUsage()
+                        if let partial = result as? ClearCacheResultPartialFailure {
+                            container.showToast("已释放 \(KiraFormatters.byteCount(partial.freedBytes))，剩余 \(KiraFormatters.byteCount(partial.remainingBytes))（\(partial.reason)）")
+                        } else {
+                            container.showToast("已清理番剧视频流缓存（离线番剧与追番零丢失）")
+                        }
+                    }
                 }
                 Button("清理番剧元数据与封面缓存") {
                     Task {
@@ -449,6 +594,9 @@ struct StorageSettingsView: View {
         animeUsage = try? await container.facade.inspectDomainStorageUsage(domainId: "anime")
         if let q = try? await container.facade.getDomainStreamQuota(domainId: "music") {
             musicQuotaBytes = q.int64Value
+        }
+        if let aq = try? await container.facade.getDomainStreamQuota(domainId: "anime") {
+            animeQuotaBytes = aq.int64Value
         }
     }
 }

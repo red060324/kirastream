@@ -16,6 +16,8 @@ public final class AVMusicPlayerBackend: NSObject, MusicPlayerBackend {
     private let streamCache: LruDiskCache?
     private let imageCache: SharedMemoryImageCache?
     private let isExclusiveForegroundActive: () -> Bool
+    private let remoteCommandRouter: MediaRemoteCommandRouter
+    private let ownsRemoteCommandRouter: Bool
 
     private weak var controller: MusicPlaybackController?
     private var activeLoader: ProgressiveAssetResourceLoader?
@@ -36,19 +38,30 @@ public final class AVMusicPlayerBackend: NSObject, MusicPlayerBackend {
     private var currentIsPlaying: Bool = false
     private var artworkTask: Task<Void, Never>?
 
-    /// Exposed for unit-test verification (`V-13.b`).
+    private var _remoteCommandInvocationCount: Int = 0
+    /// Exposed for unit-test verification (`V-13.a` / `V-14.a`).
     public private(set) var lastPlayedURL: URL?
     public private(set) var lastUsedResourceLoader: Bool = false
+    public var remoteCommandInvocationCount: Int { withStateLock { _remoteCommandInvocationCount } }
+    public var isBackendPlaying: Bool { withStateLock { currentIsPlaying } }
 
     public init(
         streamCache: LruDiskCache?,
         imageCache: SharedMemoryImageCache?,
+        remoteCommandRouter: MediaRemoteCommandRouter? = nil,
         isExclusiveForegroundActive: @escaping () -> Bool
     ) {
         self.player = AVPlayer()
         self.streamCache = streamCache
         self.imageCache = imageCache
         self.isExclusiveForegroundActive = isExclusiveForegroundActive
+        if let sharedRouter = remoteCommandRouter {
+            self.remoteCommandRouter = sharedRouter
+            self.ownsRemoteCommandRouter = false
+        } else {
+            self.remoteCommandRouter = MediaRemoteCommandRouter(isExclusiveForegroundActive: isExclusiveForegroundActive)
+            self.ownsRemoteCommandRouter = true
+        }
         super.init()
         configureAudioSession()
         installObservers()
@@ -57,6 +70,11 @@ public final class AVMusicPlayerBackend: NSObject, MusicPlayerBackend {
 
     deinit {
         artworkTask?.cancel()
+        if ownsRemoteCommandRouter {
+            remoteCommandRouter.teardown()
+        } else {
+            remoteCommandRouter.setMusicHandlers(nil)
+        }
         if let token = timeObserverToken {
             player.removeTimeObserver(token)
         }
@@ -170,7 +188,9 @@ public final class AVMusicPlayerBackend: NSObject, MusicPlayerBackend {
             self.activeLoader?.invalidateAndCancelAll()
             self.activeLoader = nil
             self.itemStatusObservation = nil
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            if !self.isExclusiveForegroundActive() {
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            }
         }
     }
 
@@ -228,11 +248,16 @@ public final class AVMusicPlayerBackend: NSObject, MusicPlayerBackend {
     }
 
     public func handleRemotePlayCommand() -> MPRemoteCommandHandlerStatus {
-        if isExclusiveForegroundActive() {
+        guard !isExclusiveForegroundActive() else {
             return .commandFailed
         }
         guard let controller else { return .noActionableNowPlayingItem }
+        recordRemoteInvocation()
         return controller.resume() ? .success : .commandFailed
+    }
+
+    private func recordRemoteInvocation() {
+        withStateLock { _remoteCommandInvocationCount += 1 }
     }
 
     // MARK: - Internal Implementation
@@ -446,42 +471,51 @@ public final class AVMusicPlayerBackend: NSObject, MusicPlayerBackend {
     }
 
     private func installRemoteCommands() {
-        let center = MPRemoteCommandCenter.shared()
-        center.playCommand.isEnabled = true
-        center.playCommand.addTarget { [weak self] _ in
-            self?.handleRemotePlayCommand() ?? .commandFailed
-        }
-        center.pauseCommand.isEnabled = true
-        center.pauseCommand.addTarget { [weak self] _ in
-            self?.controller?.pause()
-            return .success
-        }
-        center.togglePlayPauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            guard let self else { return .commandFailed }
-            if self.isExclusiveForegroundActive() { return .commandFailed }
-            self.controller?.togglePlayPause()
-            return .success
-        }
-        center.nextTrackCommand.isEnabled = true
-        center.nextTrackCommand.addTarget { [weak self] _ in
-            self?.controller?.skipNext(manual: true)
-            return .success
-        }
-        center.previousTrackCommand.isEnabled = true
-        center.previousTrackCommand.addTarget { [weak self] _ in
-            self?.controller?.skipPrevious()
-            return .success
-        }
-        center.changePlaybackPositionCommand.isEnabled = true
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
-            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            self?.controller?.seekTo(positionMs: Int64(posEvent.positionTime * 1000))
-            return .success
-        }
+        let handlers = MediaRemoteCommandHandlers(
+            play: { [weak self] in
+                self?.handleRemotePlayCommand() ?? .commandFailed
+            },
+            pause: { [weak self] in
+                guard let self, !self.isExclusiveForegroundActive() else { return .commandFailed }
+                guard let controller = self.controller else { return .noActionableNowPlayingItem }
+                self.recordRemoteInvocation()
+                controller.pause()
+                return .success
+            },
+            togglePlayPause: { [weak self] in
+                guard let self, !self.isExclusiveForegroundActive() else { return .commandFailed }
+                guard let controller = self.controller else { return .noActionableNowPlayingItem }
+                self.recordRemoteInvocation()
+                controller.togglePlayPause()
+                return .success
+            },
+            nextTrack: { [weak self] in
+                guard let self, !self.isExclusiveForegroundActive() else { return .commandFailed }
+                guard let controller = self.controller else { return .noActionableNowPlayingItem }
+                self.recordRemoteInvocation()
+                controller.skipNext(manual: true)
+                return .success
+            },
+            previousTrack: { [weak self] in
+                guard let self, !self.isExclusiveForegroundActive() else { return .commandFailed }
+                guard let controller = self.controller else { return .noActionableNowPlayingItem }
+                self.recordRemoteInvocation()
+                controller.skipPrevious()
+                return .success
+            },
+            changePlaybackPosition: { [weak self] positionSeconds in
+                guard let self, !self.isExclusiveForegroundActive() else { return .commandFailed }
+                guard let controller = self.controller else { return .noActionableNowPlayingItem }
+                self.recordRemoteInvocation()
+                controller.seekTo(positionMs: Int64(positionSeconds * 1000))
+                return .success
+            }
+        )
+        remoteCommandRouter.setMusicHandlers(handlers)
     }
 
     private func updateNowPlayingMetadata(track: AudioTrack, durationMs: Int64, elapsedMs: Int64, isPlaying: Bool) {
+        guard !isExclusiveForegroundActive() else { return }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artist,
@@ -501,15 +535,28 @@ public final class AVMusicPlayerBackend: NSObject, MusicPlayerBackend {
             guard let img = await imageCache.loadImage(urlString: coverUrl, domainId: "music"),
                   !Task.isCancelled else { return }
             await MainActor.run {
-                guard let self, self.withStateLock({ self.currentTrack?.coverUrl }) == coverUrl else { return }
-                var updated = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? info
-                updated[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = updated
+                self?.applyFetchedArtworkToNowPlaying(img, expectedCoverUrl: coverUrl, fallbackInfo: info)
             }
         }
     }
 
+    /// Applies an asynchronously loaded album artwork to `MPNowPlayingInfoCenter` ONLY if
+    /// exclusive foreground focus is inactive and the same track is still current.
+    @MainActor
+    public func applyFetchedArtworkToNowPlaying(
+        _ image: UIImage,
+        expectedCoverUrl: String,
+        fallbackInfo: [String: Any]? = nil
+    ) {
+        guard !isExclusiveForegroundActive() else { return }
+        guard withStateLock({ currentTrack?.coverUrl }) == expectedCoverUrl else { return }
+        var updated = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? fallbackInfo ?? [:]
+        updated[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = updated
+    }
+
     private func updateNowPlayingPlaybackRate(_ rate: Double) {
+        guard !isExclusiveForegroundActive() else { return }
         guard var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else { return }
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = Double(currentPositionMs()) / 1000.0
@@ -517,6 +564,7 @@ public final class AVMusicPlayerBackend: NSObject, MusicPlayerBackend {
     }
 
     private func updateNowPlayingElapsed(_ elapsedMs: Int64) {
+        guard !isExclusiveForegroundActive() else { return }
         guard var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else { return }
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = Double(elapsedMs) / 1000.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
