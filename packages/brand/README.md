@@ -26,6 +26,6 @@ make sync-icons
 
 同步范围：
 1. **Android**：`apps/android/app/src/main/res/`（`VectorDrawable` Adaptive 三层含 `<monochrome>` + `mdpi~xxxhdpi` 兼容位图）
-2. **Desktop (Electron)**：`apps/desktop/public/favicon.svg`、`apps/desktop/resources/{icon.png,icon.icns,icon.ico}`
+2. **Desktop (KMP/CMP macOS & Windows 导出件)**：`packages/brand/exports/desktop/{icon.png,icon.icns,icon.ico}`
 3. **Admin (Web)**：`apps/admin/public/favicon.svg`
 4. **iOS / Web 预留交付件**：`packages/brand/exports/ios/AppIcon-1024.png`（无 Alpha RGB）、`packages/brand/exports/web/{favicon.svg,apple-touch-icon.png,icon-192.png,icon-512.png}`
