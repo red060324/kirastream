@@ -450,7 +450,7 @@ export function WatchPage() {
         isPlaying: Boolean(videoRef.current && !videoRef.current.paused),
       });
       navigate(`/watch-party/${resp.roomCode}`, {
-        state: { nickname: 'Web房主', initialRoom: resp.room },
+        state: { nickname: 'Web房主' },
       });
     } catch (err) {
       setRoomError(err instanceof Error ? err.message : '创建一起看房间失败');

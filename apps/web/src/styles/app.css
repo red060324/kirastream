@@ -415,6 +415,7 @@ textarea {
   display: flex;
   align-items: flex-end;
   gap: 1px;
+  overflow-x: auto;
   height: 44px;
   padding: 6px;
   background: var(--ks-surface);

@@ -373,6 +373,16 @@ describe('V-10.b: DanmakuTrackScheduler dedup race, backward seek, and 3000-item
 });
 
 describe('V-13.a: WatchPartySyncController echo suppression, 8s self-heal, drift & Autoplay guard', () => {
+  it('preserves the room clock when seeking during playback or pause', () => {
+    const ctrl = new WatchPartySyncController();
+    ctrl.onRemoteSyncApplied(1000, true, 0, false);
+    ctrl.onRemoteSeek(2000, 16_000);
+    expect(ctrl.expectedPositionMs(2750)).toBe(16_750);
+    ctrl.onRemoteSyncApplied(3000, false, 17_000, false);
+    ctrl.onRemoteSeek(4000, 5000);
+    expect(ctrl.expectedPositionMs(4750)).toBe(5000);
+  });
+
   it('suppresses echo until canplay + 400ms settle, self-heals after 8s, calibrates drift > 2.5s, and blocks Autoplay pause echo', () => {
     const ctrl = new WatchPartySyncController();
     // Unattached video in restricted room NEVER broadcasts

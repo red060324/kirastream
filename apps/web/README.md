@@ -72,20 +72,36 @@ location / {
 
 仓库 L1 刚性门禁由 `make pre-merge` + `npm --workspace=@kirastream/web run build` + `apps/admin/Dockerfile` 4 文件隔离 `npm ci --dry-run` 覆盖。如需在真实 Chromium / WebKit 浏览器核验真实 CSS `@media` 视口无横向溢出、真实 MSE/HLS 解码与端到端 WS 闭环，可按以下可复用方案本地执行：
 
-1. **启动纯内存态本地 Go API**（独立端口 `18080`，零外部 DB/Redis 依赖）：
+1. **启动本地 Go API**（仅监听本机端口 `18080`，使用内存存储）：
    ```bash
-   (cd services/api && PORT=18080 go run ./cmd/server)
+   (
+     cd services/api || exit 1
+     unset KIRASTREAM_DATABASE_URL KIRASTREAM_REDIS_URL KIRASTREAM_DATA_DIR
+     export KIRASTREAM_API_ADDR=127.0.0.1:18080
+     export KIRASTREAM_BANGUMI_UA='kirastream/kirastream-desktop/0.1.0 (https://github.com/red060324/kirastream)'
+     if [ "$(uname -s)" = Darwin ]; then
+       # 与根 Makefile 一致，避免 Go 1.22 在新版 macOS 上缺少 LC_UUID。
+       go run -ldflags="-linkmode=external" ./cmd/server
+     else
+       go run ./cmd/server
+     fi
+   )
    ```
-2. **构建并启动 Web Preview**（指向本地 Go API）：
+2. **在另一个终端确认 API 可用并启动 Web Preview**（从仓库根目录运行）：
    ```bash
+   curl -fsS http://127.0.0.1:18080/healthz
    VITE_API_BASE_URL=http://127.0.0.1:18080 npm --workspace=@kirastream/web run build
-   npm --workspace=@kirastream/web run preview -- --port 4175
+   npm --workspace=@kirastream/web run preview -- --host 127.0.0.1 --strictPort
    ```
-3. **准备本地静态视频与 HLS Fixture**（规避中国大陆 `googleapis.com` 演示流超时）：
-   - 准备任意短 MP4 文件（例如 `ffmpeg -f lavfi -i testsrc=duration=5:size=640x360:rate=24 -c:v libx264 -pix_fmt yuv420p sample.mp4`）与 CORS 兼容本地 `.m3u8` + `.ts` 切片。
+   在浏览器中打开 `http://127.0.0.1:4175/`。
+3. **在临时目录生成本地测试视频**。用允许跨域访问的本地静态服务提供清单和全部切片，MP4 直链还需支持 HTTP Range。测试文件无需提交。
+   ```bash
+   ffmpeg -f lavfi -i testsrc=duration=26:size=480x270:rate=20 -c:v libx264 -an -g 40 -pix_fmt yuv420p -movflags +faststart sample.mp4
+   ffmpeg -i sample.mp4 -c copy -an -hls_time 2 -hls_list_size 0 -hls_playlist_type vod -hls_segment_filename 'part-%02d.ts' sample.m3u8
+   ```
 4. **Playwright 验收用例清单**（分别在桌面 `1440x900` 与移动 `390x844` 视口下执行，全程监听 `pageerror` 为 0 且 `document.documentElement.scrollWidth <= window.innerWidth`）：
    - **目录与日历（S-4 / S-6）**：访问 `/` 切换排序/标签并翻页至末尾 -> 切至 `/calendar` 刷新深度链接并切换季度 -> 验证 4 个导航项全部可达、无音乐 Tab、访问 `/unknown-route` 显示 404 页；
    - **详情与搜索/AI（S-7 / S-8）**：进入 `/anime/:bgmId` 核对官方外链与 OP/ED/OST 原生端提示 -> 切至「角色」Tab 验证懒加载 -> 点标签跳转 `/search?q=tag:...` -> 切至「AI 导视」发起自然语言检索；
-   - **放映室与弹幕（S-10 / S-11）**：进入 `/watch/:episodeId`，选择本地 `sample.mp4` 及本地 CORS `.m3u8` 播放（在 Network 面板核验首屏无 `hls-*.js` 加载，加载 `.m3u8` 时才按需请求 `hls-*.js`）-> 发送弹幕核验 Canvas 渲染与 WS 广播无重复 -> 点击 5 秒热力图跳转；
-   - **一起看协作（S-13 / S-14）**：开两个浏览器 Context（模拟双用户），A 用本地 HTTP 测试流建房并复制 `/watch-party/:code`，B 打开分享链接加入 -> 互发聊天、验证远程 `seek`/`play`/`pause` 同步与刷新不毁房，最后显式点击「退出房间」；
+   - **放映室与弹幕（S-10 / S-11）**：进入 `/watch/:episodeId`，播放本地 `sample.mp4` 和允许 CORS 的 `.m3u8`。在 Network 面板确认首屏和原生 HLS 播放均不请求 `hls-*.js`，仅在无原生 HLS 支持时按需加载。发送弹幕，核验 Canvas 渲染与 WS 广播无重复。等 288 个热力图按钮加载后再检查页面宽度，点击第 3 个按钮应跳至 10 秒。
+   - **一起看协作（S-13 / S-14）**：开两个浏览器 Context，A 用本地 HTTP 测试流建房，B 打开 `/watch-party/:code` 分享链接加入。房间查询完成后，确认双方可见的 `video` 均有有效的 `currentSrc` 且 `readyState >= 2`。互发聊天，刷新后确认房间仍在。暂停时跳到第 8 秒，双方应保持暂停。开始播放后跳到第 16 秒，双方应继续播放。再验证暂停同步，最后显式点击「退出房间」。
    - **跨端进度同步（S-16）**：匿名播放后打开 `/sync` 验证仅展示本地记录且 Network 零 `/api/v1/sync/*` 请求 -> 一键生成 `ks_` 高熵 ID 开启云同步 -> 播放暂停后刷新核验云端历史与「继续观看」自动恢复进度 -> 解绑核验本地记录无丢失。

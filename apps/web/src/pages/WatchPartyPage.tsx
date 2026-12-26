@@ -8,6 +8,7 @@ import {
 } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import type {
+  SyncControlAction,
   WatchPartyChatMessage,
   WatchPartyOutboundFrame,
   WatchPartyRoomView,
@@ -24,15 +25,15 @@ const DEFAULT_DEMO_STREAM_URL =
 
 interface WatchPartyRouteState {
   nickname?: string;
-  initialRoom?: WatchPartyRoomView;
 }
 
 type RestrictedReason = 'native_headers' | 'cors_or_decode' | null;
 
 export function WatchPartyPage() {
   const { code: rawCode } = useParams<{ code?: string }>();
-  if (rawCode && rawCode.trim()) {
-    return <WatchPartyRoomScreen roomCode={rawCode.trim().toUpperCase()} />;
+  const roomCode = rawCode?.trim().toUpperCase();
+  if (roomCode) {
+    return <WatchPartyRoomScreen key={roomCode} roomCode={roomCode} />;
   }
   return <WatchPartyLobbyScreen />;
 }
@@ -79,7 +80,7 @@ function WatchPartyLobbyScreen() {
         isPlaying: false,
       });
       navigate(`/watch-party/${encodeURIComponent(resp.roomCode)}`, {
-        state: { nickname: nick, initialRoom: resp.room },
+        state: { nickname: nick },
       });
     } catch (err) {
       setCreateError(err instanceof Error ? err.message : '建房失败，请重试');
@@ -183,11 +184,11 @@ function WatchPartyRoomScreen({ roomCode }: { roomCode: string }) {
   const routeState = (location.state as WatchPartyRouteState | null) ?? null;
   const nickname = routeState?.nickname || '游客';
 
-  const [room, setRoom] = useState<WatchPartyRoomView | null>(routeState?.initialRoom ?? null);
+  // Mount the player and socket together after the lookup, including for the host.
+  const [room, setRoom] = useState<WatchPartyRoomView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(!routeState?.initialRoom);
   const [socketStatus, setSocketStatus] = useState<WatchPartySocketStatus>('connecting');
-  const [members, setMembers] = useState<string[]>(routeState?.initialRoom?.members ?? []);
+  const [members, setMembers] = useState<string[]>([]);
   const [messages, setMessages] = useState<WatchPartyChatMessage[]>([]);
   const [chatInput, setChatInput] = useState('');
   const [copiedMsg, setCopiedMsg] = useState<string | null>(null);
@@ -220,9 +221,13 @@ function WatchPartyRoomScreen({ roomCode }: { roomCode: string }) {
   }, []);
 
   const applyRemoteSyncToVideo = useCallback(
-    (isPlaying: boolean, positionMs: number, didSeek: boolean) => {
+    (action: SyncControlAction, positionMs: number, didSeek = action === 'seek') => {
       const ctrl = syncControllerRef.current;
-      ctrl.onRemoteSyncApplied(Date.now(), isPlaying, positionMs, didSeek);
+      if (action === 'seek') {
+        ctrl.onRemoteSeek(Date.now(), positionMs);
+      } else {
+        ctrl.onRemoteSyncApplied(Date.now(), action === 'play', positionMs, didSeek);
+      }
 
       const video = videoRef.current;
       if (!video || !ctrl.isMediaAttached()) return;
@@ -230,7 +235,7 @@ function WatchPartyRoomScreen({ roomCode }: { roomCode: string }) {
       if (didSeek) {
         video.currentTime = Math.max(0, positionMs) / 1000;
       }
-      if (isPlaying) {
+      if (action === 'play') {
         const playPromise = video.play();
         if (playPromise && typeof playPromise.catch === 'function') {
           void playPromise.catch((err: unknown) => {
@@ -240,7 +245,7 @@ function WatchPartyRoomScreen({ roomCode }: { roomCode: string }) {
             }
           });
         }
-      } else {
+      } else if (action === 'pause') {
         video.pause();
       }
     },
@@ -251,7 +256,6 @@ function WatchPartyRoomScreen({ roomCode }: { roomCode: string }) {
   useEffect(() => {
     let active = true;
     const ac = new AbortController();
-    setLoading(true);
     setLoadError(null);
 
     void apiClient
@@ -260,7 +264,6 @@ function WatchPartyRoomScreen({ roomCode }: { roomCode: string }) {
         if (!active) return;
         setRoom(view);
         setMembers(view.members);
-        setLoading(false);
       })
       .catch((err) => {
         if (!active || ac.signal.aborted) return;
@@ -269,7 +272,6 @@ function WatchPartyRoomScreen({ roomCode }: { roomCode: string }) {
         } else {
           setLoadError(err instanceof Error ? err.message : '加载房间失败');
         }
-        setLoading(false);
       });
 
     return () => {
@@ -345,7 +347,7 @@ function WatchPartyRoomScreen({ roomCode }: { roomCode: string }) {
             setRoom(frame.room);
             setMembers(frame.members ?? frame.room.members);
             setMessages(frame.messages ?? []);
-            applyRemoteSyncToVideo(frame.room.isPlaying, frame.room.positionMs, true);
+            applyRemoteSyncToVideo(frame.room.isPlaying ? 'play' : 'pause', frame.room.positionMs, true);
           } else if (frame.type === 'presence') {
             if (Array.isArray(frame.members)) {
               setMembers(frame.members);
@@ -356,9 +358,7 @@ function WatchPartyRoomScreen({ roomCode }: { roomCode: string }) {
               prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming],
             );
           } else if (frame.type === 'sync' && frame.sync) {
-            const isPlaying = frame.sync.action === 'play';
-            const didSeek = frame.sync.action === 'seek';
-            applyRemoteSyncToVideo(isPlaying, frame.sync.positionMs, didSeek);
+            applyRemoteSyncToVideo(frame.sync.action, frame.sync.positionMs);
           }
         },
       },
@@ -436,7 +436,7 @@ function WatchPartyRoomScreen({ roomCode }: { roomCode: string }) {
     ctrl.onPlaybackReady(Date.now());
   };
 
-  const emitLocalSync = (action: 'play' | 'pause' | 'seek') => {
+  const emitLocalSync = (action: SyncControlAction) => {
     const ctrl = syncControllerRef.current;
     const video = videoRef.current;
     if (!video || !ctrl.shouldBroadcastLocalEvent(Date.now(), action)) {
@@ -485,7 +485,7 @@ function WatchPartyRoomScreen({ roomCode }: { roomCode: string }) {
     }
   };
 
-  if (loading) {
+  if (!room && !loadError) {
     return <div className="ks-empty">正在加入一起看房间 {roomCode}…</div>;
   }
 

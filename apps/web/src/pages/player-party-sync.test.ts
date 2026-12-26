@@ -369,6 +369,47 @@ describe('V-10.b / V-11.a / V-11.b / V-12.a: WatchPage player, HLS teardown, dan
 });
 
 describe('V-13.a / V-14.a / V-14.b / V-15.a: WatchParty end-to-end video wiring, XSS, Autoplay, restricted rooms & teardown', () => {
+  it('keeps the host stream on the visible player after the room lookup completes', async () => {
+    const room: WatchPartyRoomView = {
+      roomCode: 'HOST12',
+      hostName: '房主',
+      title: '一起看房间',
+      episodeId: 1,
+      streamUrl: 'https://cdn.example/episode.mp4',
+      positionMs: 0,
+      isPlaying: false,
+      memberCount: 0,
+      members: [],
+    };
+    const apiClient = new WebApiClient();
+    vi.spyOn(apiClient, 'createWatchPartyRoom').mockResolvedValue({
+      roomCode: room.roomCode,
+      room,
+      deepLink: 'kirastream://watch?room=HOST12',
+      shareUrl: 'https://api.example/join?room=HOST12',
+      shareText: '一起看',
+    });
+    let finishLookup!: (view: WatchPartyRoomView) => void;
+    const lookup = new Promise<WatchPartyRoomView>((resolve) => { finishLookup = resolve; });
+    vi.spyOn(apiClient, 'getWatchPartyRoom').mockReturnValue(lookup);
+    const view = renderWithRouter(['/watch-party'], {
+      apiClient,
+      sessionStorage: makeMemoryStorage('session'),
+      WebSocketCtor: MockDomWebSocket as unknown as typeof WebSocket,
+    });
+
+    fireEvent.change(screen.getByLabelText('视频直链'), { target: { value: room.streamUrl } });
+    fireEvent.click(screen.getByRole('button', { name: '创建房间' }));
+    await screen.findByText(/正在加入一起看房间 HOST12/);
+    finishLookup(room);
+    await screen.findByRole('heading', { name: room.title });
+    const video = view.container.querySelector('video');
+    expect(video?.src).toBe(room.streamUrl);
+    expect(MockDomWebSocket.instances).toHaveLength(1);
+    view.unmount();
+    expect(MockDomWebSocket.instances[0].closed).toBe(true);
+  });
+
   it('handles Web share URL, pure-text chat XSS, echo suppression, Autoplay NotAllowedError, restricted native room vs un-CORS m3u8, and explicit leave', async () => {
     const hlsListeners: Array<(event: string, data: ErrorData) => void> = [];
     const hlsDestroySpy = vi.fn();
@@ -568,13 +609,17 @@ describe('V-13.a / V-14.a / V-14.b / V-15.a: WatchParty end-to-end video wiring,
     const wsEcho = MockDomWebSocket.instances[0];
     wsEcho.emitOpen();
     const videoEcho = viewEcho.container.querySelector('video') as HTMLVideoElement;
-    vi.spyOn(videoEcho, 'play').mockResolvedValue(undefined);
+    const play = vi.spyOn(videoEcho, 'play').mockResolvedValue(undefined);
+    const pause = vi.spyOn(videoEcho, 'pause').mockClear();
 
     // Remote seek received -> advance past initial 900ms suppress window while STILL buffering (no canplay yet)
     wsEcho.emitMessage({
       type: 'sync',
       sync: { action: 'seek', positionMs: 55_000, sender: 'Host' },
     });
+    expect(videoEcho.currentTime).toBe(55);
+    expect(play).not.toHaveBeenCalled();
+    expect(pause).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1_200);
     fireEvent.seeked(videoEcho);
     fireEvent.play(videoEcho);
@@ -588,6 +633,13 @@ describe('V-13.a / V-14.a / V-14.b / V-15.a: WatchParty end-to-end video wiring,
     await vi.advanceTimersByTimeAsync(100);
     fireEvent.play(videoEcho);
     expect(wsEcho.sent.filter((s) => s.includes('"sync"'))).toHaveLength(1);
+    wsEcho.emitMessage({ type: 'sync', sync: { action: 'play', positionMs: 55_000, sender: 'Host' } });
+    wsEcho.emitMessage({ type: 'sync', sync: { action: 'seek', positionMs: 75_000, sender: 'Host' } });
+    expect(videoEcho.currentTime).toBe(75);
+    expect(play).toHaveBeenCalledTimes(1);
+    expect(pause).not.toHaveBeenCalled();
+    wsEcho.emitMessage({ type: 'sync', sync: { action: 'pause', positionMs: 75_000, sender: 'Host' } });
+    expect(pause).toHaveBeenCalledTimes(1);
     viewEcho.unmount();
   });
 

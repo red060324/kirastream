@@ -79,6 +79,11 @@ export class WatchPartySyncController {
     }
   }
 
+  // A seek changes the room clock's position without changing its playback state.
+  onRemoteSeek(nowMs: number, positionMs: number): void {
+    this.onRemoteSyncApplied(nowMs, this.refIsPlaying, positionMs, true);
+  }
+
   onLocalPauseForBackground(nowMs: number, suppressWindowMs = 1_000): void {
     this.suppressUntilMs = Math.max(this.suppressUntilMs, nowMs + suppressWindowMs);
   }
