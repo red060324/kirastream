@@ -1297,7 +1297,7 @@ final class Stage2BridgeAndPlayerTests: XCTestCase {
             slowItem.status == .readyToPlay
         }
         XCTAssertTrue(itemReady, "Expected slow progressive MP3 item to reach .readyToPlay before seek cancel")
-        slowPlayer.seek(to: CMTime(seconds: 300, preferredTimescale: 1000))
+        slowPlayer.seek(to: CMTime(seconds: 300, preferredTimescale: 1000)) { _ in }
         await fulfillment(of: [cancelExp], timeout: 0.5)
         slowPlayer.replaceCurrentItem(with: nil)
         slowLoader.invalidateAndCancelAll()
