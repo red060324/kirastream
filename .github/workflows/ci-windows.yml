@@ -198,28 +198,46 @@ jobs:
           $p2 = Start-Process "msiexec.exe" -ArgumentList "/i", "$env:RUNNER_TEMP\KiraStream-1.0.1.msi", "/qn", "/norestart" -Wait -PassThru
           if ($p2.ExitCode -ne 0) { throw "msiexec v1.0.1 upgrade failed: $($p2.ExitCode)" }
 
-          # 4. Verify single HKCU Uninstall entry with DisplayVersion 1.0.1 and zero HKLM duplicates
-          $hkcuEntries = @(Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
+          # 4. Verify per-user MSI installation & single upgraded 1.0.1 entry (zero per-machine HKLM / S-1-5-18 duplicates)
+          $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $hkcuUninstall = @(Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
             Where-Object { $_.DisplayName -eq "KiraStream" })
-          $hklmEntries = @(Get-ItemProperty "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
+          $msiUserInstallProps = @(Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\$userSid\Products\*\InstallProperties" -ErrorAction SilentlyContinue |
             Where-Object { $_.DisplayName -eq "KiraStream" })
-          if ($hkcuEntries.Count -ne 1) {
-            throw "Expected exactly 1 HKCU Uninstall entry for KiraStream, found $($hkcuEntries.Count)"
+          $hkcuMsiProducts = @(Get-ItemProperty "HKCU:\Software\Microsoft\Installer\Products\*" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProductName -eq "KiraStream" })
+          $hklmUninstall = @(Get-ItemProperty "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -eq "KiraStream" })
+          $systemMsiInstallProps = @(Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Products\*\InstallProperties" -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -eq "KiraStream" })
+
+          Write-Host "MSI registry audit (SID=$userSid): hkcuUninstall=$($hkcuUninstall.Count), msiUserInstallProps=$($msiUserInstallProps.Count), hkcuMsiProducts=$($hkcuMsiProducts.Count), hklmUninstall=$($hklmUninstall.Count), systemMsiInstallProps=$($systemMsiInstallProps.Count)"
+
+          if ($hklmUninstall.Count -ne 0 -or $systemMsiInstallProps.Count -ne 0) {
+            throw "Expected 0 per-machine (HKLM / S-1-5-18) entries for perUserInstall, found hklm=$($hklmUninstall.Count) sys=$($systemMsiInstallProps.Count)"
           }
-          if ($hklmEntries.Count -ne 0) {
-            throw "Expected 0 HKLM Uninstall entries for perUserInstall, found $($hklmEntries.Count)"
+          if ($hkcuMsiProducts.Count -ne 1) {
+            throw "Expected exactly 1 HKCU MSI Product entry for KiraStream after upgrade, found $($hkcuMsiProducts.Count)"
           }
-          if ($hkcuEntries[0].DisplayVersion -ne "1.0.1") {
-            throw "Expected DisplayVersion 1.0.1, found $($hkcuEntries[0].DisplayVersion)"
+          $userEntries = if ($hkcuUninstall.Count -gt 0) { $hkcuUninstall } else { $msiUserInstallProps }
+          if ($userEntries.Count -ne 1) {
+            throw "Expected exactly 1 per-user Uninstall/InstallProperties entry for KiraStream, found $($userEntries.Count)"
           }
+          if ($userEntries[0].DisplayVersion -ne "1.0.1") {
+            throw "Expected DisplayVersion 1.0.1, found $($userEntries[0].DisplayVersion)"
+          }
+          Write-Host "Verified single per-user MSI entry: DisplayName=$($userEntries[0].DisplayName), DisplayVersion=$($userEntries[0].DisplayVersion), InstallLocation=$($userEntries[0].InstallLocation)"
 
           # 5. Run upgraded KiraStream.exe --smoke-check --print-version
           $installedExe = Join-Path $env:LOCALAPPDATA "KiraStream\KiraStream.exe"
           if (-not (Test-Path $installedExe)) {
-            $installLoc = $hkcuEntries[0].InstallLocation
+            $installLoc = $userEntries[0].InstallLocation
             if ($installLoc) { $installedExe = Join-Path $installLoc "KiraStream.exe" }
           }
-          if (-not (Test-Path $installedExe)) { throw "Installed KiraStream.exe not found" }
+          if (-not (Test-Path $installedExe)) { throw "Installed KiraStream.exe not found under $env:LOCALAPPDATA\KiraStream or InstallLocation" }
+          if (Test-Path "C:\Program Files\KiraStream\KiraStream.exe") {
+            throw "Unexpected per-machine install under C:\Program Files\KiraStream"
+          }
           $upSmokeFile = Join-Path $env:RUNNER_TEMP "smoke-v1.0.1.txt"
           Remove-Item $upSmokeFile -ErrorAction SilentlyContinue
           $upProc = Start-Process -FilePath $installedExe -ArgumentList "--smoke-check", "--print-version", "--smoke-out=$upSmokeFile" -Wait -PassThru
