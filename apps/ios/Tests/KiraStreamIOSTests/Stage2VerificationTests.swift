@@ -9,6 +9,42 @@ import XCTest
 @testable import KiraStreamIOS
 
 @MainActor
+extension Stage2TestCase {
+    func activeHost() throws -> UIView {
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+        let window = try XCTUnwrap(windows.first(where: \.isKeyWindow) ?? windows.first { !$0.isHidden })
+        let parent = try XCTUnwrap(window.rootViewController)
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        parent.view.addSubview(host)
+        return host
+    }
+
+    func attach(_ view: AnyView, in host: UIView) throws -> UIHostingController<AnyView> {
+        let parent = try XCTUnwrap(host.window?.rootViewController)
+        let hosting = UIHostingController(rootView: view)
+        parent.addChild(hosting)
+        hosting.view.frame = host.bounds
+        host.addSubview(hosting.view)
+        hosting.didMove(toParent: parent)
+        return hosting
+    }
+
+    func detach(_ hosting: UIHostingController<AnyView>) {
+        hosting.willMove(toParent: nil)
+        hosting.view.removeFromSuperview()
+        hosting.removeFromParent()
+    }
+
+    func findView<T: UIView>(_ type: T.Type, in view: UIView) -> T? {
+        if let result = view as? T { return result }
+        for child in view.subviews {
+            if let result = findView(type, in: child) { return result }
+        }
+        return nil
+    }
+}
+
+@MainActor
 final class Stage2VerificationTests: Stage2TestCase {
     // MARK: - V-7.a, V-8.a, V-8.b, V-9.a: WKWebView Sniffer, CookieMirror, VerificationSheet & Dealloc
 
@@ -66,14 +102,6 @@ final class Stage2VerificationTests: Stage2TestCase {
             XCTAssertFalse(stream.headers["Cookie"]?.contains("cf_host=H99") == true)
         }
         await container.cookieMirror.clearWebKitCookies()
-    }
-
-    private func activeHost() throws -> UIView {
-        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
-        let window = try XCTUnwrap(windows.first(where: \.isKeyWindow) ?? windows.first { !$0.isHidden })
-        let host = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
-        window.addSubview(host)
-        return host
     }
 
     private func mount(_ controller: SiteVerificationSessionController, in host: UIView) throws {
@@ -434,7 +462,6 @@ final class Stage2VerificationTests: Stage2TestCase {
         let container = makeContainer()
         let host = try activeHost()
         defer { host.removeFromSuperview() }
-        let parent = try XCTUnwrap(host.window?.rootViewController)
         let server = try SimMockHttpServer { _ in
             .init(headers: ["Content-Type": "text/html"], body: Data("Waiting for verification".utf8))
         }
@@ -445,28 +472,13 @@ final class Stage2VerificationTests: Stage2TestCase {
             guard case .cancelled = outcome else { return XCTFail("Unexpected verification result") }
             cancellations += 1
         }
-        let hosting = UIHostingController(rootView: AnyView(sheet))
-        parent.addChild(hosting)
-        hosting.view.frame = host.bounds
-        host.addSubview(hosting.view)
-        hosting.didMove(toParent: parent)
-        defer {
-            hosting.willMove(toParent: nil)
-            hosting.view.removeFromSuperview()
-            hosting.removeFromParent()
-        }
-        func findPage(in view: UIView) -> WKWebView? {
-            if let page = view as? WKWebView { return page }
-            for child in view.subviews {
-                if let page = findPage(in: child) { return page }
-            }
-            return nil
-        }
+        let hosting = try attach(AnyView(sheet), in: host)
+        defer { detach(hosting) }
         let mounted = await waitUntil(timeout: 15) {
-            findPage(in: hosting.view) != nil && server.requestCount(pathPrefix: "/visible") > 0
+            self.findView(WKWebView.self, in: hosting.view) != nil && server.requestCount(pathPrefix: "/visible") > 0
         }
         XCTAssertTrue(mounted)
-        weak var page = findPage(in: hosting.view)
+        weak var page = findView(WKWebView.self, in: hosting.view)
         XCTAssertNotNil(page)
         // Remove the view while keeping its parent alive, exercising SwiftUI's onDisappear.
         hosting.rootView = AnyView(EmptyView())

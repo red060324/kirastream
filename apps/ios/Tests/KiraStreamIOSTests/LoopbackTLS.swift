@@ -5,7 +5,15 @@ import Security
 /// The test bundle receives a fresh, untrusted identity at build time. Neither client
 /// receives a custom anchor. Accepting the connection would deliver an ordinary 200 page.
 enum LoopbackTLS {
-    static func start(identityURL: URL) throws -> NWListener {
+    final class ConnectionCount: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+
+        var value: Int { lock.withLock { count } }
+        func record() { lock.withLock { count += 1 } }
+    }
+
+    static func start(identityURL: URL, connections: ConnectionCount? = nil) throws -> NWListener {
         let data = try Data(contentsOf: identityURL)
         let options = [kSecImportExportPassphrase as String: "localhost"]
         var imported: CFArray?
@@ -24,6 +32,7 @@ enum LoopbackTLS {
         let server = try NWListener(using: params)
         let queue = DispatchQueue(label: "kira.tests.loopback.tls")
         server.newConnectionHandler = { connection in
+            connections?.record()
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:

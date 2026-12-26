@@ -6,6 +6,8 @@ import Foundation
 @testable import KiraIOSCore
 import KiraStreamKit
 import MediaPlayer
+import Network
+import SwiftUI
 import UIKit
 import WebKit
 import XCTest
@@ -833,6 +835,21 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
         XCTAssertEqual(merged.count, 1)
         XCTAssertEqual(merged.first?.episodeIndex, 1)
 
+        // An empty favorites section must leave the completed download visible on the same page.
+        XCTAssertTrue(container.animeFavorites.isEmpty)
+        container.openOfflineDownloads(domain: .anime)
+        let host = try activeHost()
+        defer { host.removeFromSuperview() }
+        let libraryPage = try attach(AnyView(NavigationStack { LibraryHubView(container: container) }), in: host)
+        let bothSections = await waitUntil {
+            guard container.pendingOfflineScrollDomain == nil,
+                  let list = self.findView(UICollectionView.self, in: libraryPage.view),
+                  list.numberOfSections >= 2 else { return false }
+            return list.numberOfItems(inSection: 1) > 0
+        }
+        XCTAssertTrue(bothSections, "Empty favorites must not hide the offline section")
+        detach(libraryPage)
+
         // The origin rejects requests while offline and records any accidental fallback.
         server.setOffline(true)
         let downloadRequests = server.requests.count
@@ -1103,9 +1120,28 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
         slowLoader.invalidateAndCancelAll()
     }
 
-    // MARK: - V-16.a, V-17.a, V-18.a: 3-Tier Playlists, Dual-Domain Storage Jump, Empty Favorites + Offline, Zero Auto-Network
+    // MARK: - V-16.a, V-17.a, V-18.a: navigation, playlists, network reload and source management
 
-    func testV16_V17_V18_Playlists_StorageOfflineJump_AndZeroAutoNetworkSources() async throws {
+    func testV16ReloadKeepsMusicPlayingAndEmptyOstSearchIsLocal() async throws {
+        let container = makeContainer()
+        let empty = try await container.facade.searchOstCandidates(rawTitle: " ", fallbackAnimeTitle: "")
+        XCTAssertTrue(empty.isEmpty)
+        let audio = try await makeDecodableMp4Fixture(in: tempRoot, seconds: 30)
+        try await startLocalMusic(container, bytes: audio)
+        let backend = container.audioBackend
+        let previousNetwork = container.facade.networkContainer
+        let before = backend.currentPositionMs()
+        container.reloadNetworkContainer(apiBaseUrl: "https://reloaded.example.com/")
+        XCTAssertFalse(previousNetwork === container.facade.networkContainer)
+        XCTAssertTrue(backend === container.audioBackend)
+        let resumed = await waitUntil {
+            backend.isBackendPlaying && container.playbackState.isPlaying && backend.currentPositionMs() > before + 250
+        }
+        XCTAssertTrue(resumed, "Playback must advance across a network container reload")
+        backend.setPlayWhenReady(play: false)
+    }
+
+    func testV16V17PlaylistsAndStorageOfflineJump() async throws {
         let container = makeContainer()
 
         // 1. V-16.a: 3-tier playlists idempotent import, refresh, fork as custom, unauthorized mutations blocked
@@ -1137,9 +1173,17 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
             syncedAtEpochMs: 2_000
         )
         XCTAssertEqual(imported1.id, imported2.id, "Re-importing same external playlist must be idempotent")
+        XCTAssertEqual(imported2.name, "OST List v2")
+        let refreshed = try await container.facade.musicPlaylistStore.refreshImportedPlaylist(
+            playlistId: imported1.id, name: "OST List v3", coverUrl: "", tracks: [track1], syncedAtEpochMs: 3_000
+        )
+        XCTAssertEqual(refreshed.id, imported1.id)
+        XCTAssertEqual(refreshed.name, "OST List v3")
 
         // Read-only imported playlist rejects direct addTrack (`V-17.a`, verified via PlaylistPolicy & SQLiteLocalStore without non-@Throws SIGABRT)
         XCTAssertTrue(PlaylistPolicy.shared.canAddTrack(playlist: imported1) is PlaylistMutationResultReadOnlyDenied)
+        XCTAssertTrue(PlaylistPolicy.shared.canRemoveTrack(playlist: imported1) is PlaylistMutationResultReadOnlyDenied)
+        XCTAssertTrue(PlaylistPolicy.shared.canRename(playlist: imported1, newName: "New") is PlaylistMutationResultReadOnlyDenied)
         XCTAssertThrowsError(try container.sqliteStore.addTrack(
             playlistId: imported1.id,
             track: StoredAudioTrack(
@@ -1171,10 +1215,51 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
         XCTAssertEqual(container.activeTab, .library)
         XCTAssertEqual(container.lastMediaDomain, .music)
         XCTAssertEqual(container.pendingOfflineScrollDomain, .music)
+    }
 
-        // 3. V-18.a: Source preferences read zero network & defaults populated locally
-        let savedUrl = container.facade.musicPreferences.getSourceRepoUrl()
-        XCTAssertTrue(savedUrl.isEmpty || savedUrl.hasPrefix("https://"))
+    func testV18ShowingSourceSettingsMakesNoRepositoryRequest() async throws {
+        let container = makeContainer()
         XCTAssertFalse(container.facade.musicPreferences.isSourceRepoMirrorEnabled())
+        let identity = try XCTUnwrap(Bundle(for: Stage2BridgeAndPlayerTests.self).url(forResource: "localhost", withExtension: "p12"))
+        let connections = LoopbackTLS.ConnectionCount()
+        let server = try LoopbackTLS.start(identityURL: identity, connections: connections)
+        defer { server.cancel() }
+        let started = await waitUntil { server.port != nil }
+        XCTAssertTrue(started)
+        let port = try XCTUnwrap(server.port)
+        let repo = "https://127.0.0.1:\(port.rawValue)/index.json"
+        container.facade.musicPreferences.setSourceRepoUrl(url: repo)
+        let host = try activeHost()
+        defer { host.removeFromSuperview() }
+        let page = try attach(AnyView(NavigationStack { MusicSourceConfigView(container: container) }), in: host)
+        defer { detach(page) }
+        let appeared = await waitUntil { container.currentRoute == .musicSources }
+        XCTAssertTrue(appeared)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(connections.value, 0)
+        // Positive control. The same client must reach our listener on an explicit check.
+        do {
+            _ = try await container.facade.fetchRecommendedMusicCatalog(repoUrl: repo, useMirror: false)
+            XCTFail("A self-signed repository must not be trusted")
+        } catch {
+            XCTAssertGreaterThan(connections.value, 0)
+        }
+    }
+
+    func testV18ScriptReplacementRejectsLateProbeResults() {
+        let sample = LxPlatformProbeResult(sourceCode: "wy", reachable: true, latencyMs: 12, errorSummary: "")
+        var probes = MusicSourceProbeState()
+        XCTAssertTrue(probes.begin("first"))
+        probes.finish([sample])
+        XCTAssertEqual(probes.results["first"]?.count, 1)
+        XCTAssertTrue(probes.begin("first"))
+        probes.invalidate("first")
+        XCTAssertNil(probes.results["first"])
+        probes.finish([sample])
+        XCTAssertNil(probes.results["first"], "A stale probe must not overwrite the new script's state")
+        XCTAssertTrue(probes.begin("second"))
+        probes.invalidate("first")
+        probes.finish([sample])
+        XCTAssertEqual(probes.results["second"]?.count, 1)
     }
 }
