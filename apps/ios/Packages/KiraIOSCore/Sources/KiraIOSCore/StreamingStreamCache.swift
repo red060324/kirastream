@@ -51,7 +51,6 @@ public final class PinnedStreamCacheReader: @unchecked Sendable {
     private let onRelease: () -> Void
     private let closeLock = NSLock()
     private var closed = false
-    public var onChunkRead: ((Int) -> Void)?
 
     init(
         cacheKey: String,
@@ -82,7 +81,6 @@ public final class PinnedStreamCacheReader: @unchecked Sendable {
             guard let part = try handle.read(upToCount: toRead), !part.isEmpty else {
                 break
             }
-            onChunkRead?(part.count)
             chunks.append(part)
             remaining -= part.count
         }
@@ -99,7 +97,6 @@ public final class PinnedStreamCacheReader: @unchecked Sendable {
             guard let part = try handle.read(upToCount: toRead), !part.isEmpty else {
                 break
             }
-            onChunkRead?(part.count)
             try consumer(part)
             remaining -= Int64(part.count)
         }

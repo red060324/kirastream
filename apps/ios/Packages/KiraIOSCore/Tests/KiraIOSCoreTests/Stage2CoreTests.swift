@@ -624,16 +624,15 @@ struct Stage2CoreTests {
 
             // 5. Open pinned reader on 8 MB file A: verify <= 64 KB per read AND total read == 64 KB (NOT 8 MB!)
             let readerA = try #require(cache.openReader(key: "file_a"))
-            var maxChunkRead = 0
-            var totalChunkRead = 0
-            readerA.onChunkRead = { n in
-                maxChunkRead = max(maxChunkRead, n)
-                totalChunkRead += n
+            var chunks: [Int] = []
+            try readerA.streamRange(offset: 1_048_576, length: 65_536, chunkSize: 131_072) { part in
+                chunks.append(part.count)
+                #expect(part == chunk64k)
             }
-            let readChunks = try readerA.readRange(offset: 1_048_576, length: 65_536, chunkSize: 65_536)
-            #expect(maxChunkRead <= 65_536)
-            #expect(totalChunkRead == 65_536)
-            #expect(readChunks.reduce(0) { $0 + $1.count } == 65_536)
+            #expect(chunks == [65_536])
+            chunks.removeAll()
+            try readerA.streamRange(offset: 0, length: 131_073, chunkSize: 131_072) { chunks.append($0.count) }
+            #expect(chunks == [65_536, 65_536, 1])
 
             // 6. Clear anime stream cache while file A is pinned -> PARTIAL_FAILURE, file B gone, file A intact!
             let partial = try layout.clearTemporaryCacheDetailed(domainId: "anime", tier: .streamCache)
@@ -652,6 +651,44 @@ struct Stage2CoreTests {
             #expect(fullClear.status == "CLEARED")
             #expect(fullClear.remainingBytes == 0)
             #expect(cache.openReader(key: "file_a") == nil)
+        }
+    }
+
+    @Test("V-4.b: a slow reader does not block writes or quota eviction")
+    func concurrentReadAndEviction() async throws {
+        try await withTempDir("kira_quota") { root in
+            let cache = StreamingStreamCache(directoryURL: root, maxBytes: 1_048_576)
+            let block = Data(repeating: 0x62, count: 65_536)
+            for key in ["pinned", "old"] {
+                let writer = try #require(cache.beginWrite(key: key, contentType: "video/mp4"))
+                try #require(writer.append(block) && writer.commit())
+            }
+            let old = root.appendingPathComponent(StreamingStreamCache.hashKey("old") + ".bin")
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: old.path)
+            let reader = try #require(cache.openReader(key: "pinned"))
+            defer { reader.close() }
+            let committed = try await runBlockingOnThread {
+                let done = DispatchSemaphore(value: 0)
+                let ok = Box(false)
+                try reader.streamRange(offset: 0, length: 65_536) { _ in
+                    // A reader still inside its consumer must not hold the cache lock.
+                    Thread.detachNewThread {
+                        defer { done.signal() }
+                        guard let w = cache.beginWrite(key: "new", contentType: "video/mp4"),
+                              w.append(block), w.commit() else { return }
+                        cache.updateQuotaBytes(140_000)
+                        ok.set(true)
+                    }
+                    if done.wait(timeout: .now() + 5) != .success { return }
+                }
+                return ok.get()
+            }
+            try #require(committed)
+            #expect(cache.openReader(key: "old") == nil)
+            let fresh = try #require(cache.openReader(key: "new"))
+            defer { fresh.close() }
+            #expect(try fresh.readRange(offset: 0, length: 65_536) == [block])
+            #expect(try reader.readRange(offset: 0, length: 65_536) == [block])
         }
     }
 

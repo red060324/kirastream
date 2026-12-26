@@ -1180,6 +1180,34 @@ extension RelatedSubject: @retroactive Identifiable {
 
 // MARK: - Shell-Bridged Related OST Preview Sheet (`I-10` / `U-5` + `REV-21`)
 
+struct RelatedOstCandidateLabel: View {
+    let track: AudioTrack
+    let cache: SharedMemoryImageCache
+
+    var body: some View {
+        HStack(spacing: 12) {
+            DomainCachedImage(urlString: track.coverUrl, domainId: "music", cache: cache, cornerRadius: 8)
+                .frame(width: 46, height: 46)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(track.title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(track.displaySubtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Text(track.key.sourceCode.uppercased())
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(.secondary.opacity(0.15), in: Capsule())
+        }
+    }
+}
+
 struct RelatedOstPreviewSheet: View {
     @Bindable var container: KiraIOSContainer
     let subject: RelatedSubject
@@ -1241,27 +1269,7 @@ struct RelatedOstPreviewSheet: View {
                             container.requestMusicPlayback(track: track, queue: candidates)
                             dismiss()
                         } label: {
-                            HStack(spacing: 12) {
-                                // Strictly writes to "music" domain cover cache, zero anime disk pollution!
-                                DomainCachedImage(urlString: track.coverUrl, domainId: "music", cache: container.imageCache, cornerRadius: 8)
-                                    .frame(width: 46, height: 46)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(track.title)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(track.displaySubtitle)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                Text(track.key.sourceCode.uppercased())
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(.secondary.opacity(0.15), in: Capsule())
-                            }
+                            RelatedOstCandidateLabel(track: track, cache: container.imageCache)
                         }
                     }
                     .listStyle(.plain)

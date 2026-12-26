@@ -378,6 +378,14 @@ class Stage2TestCase: XCTestCase {
 
 @MainActor
 final class Stage2BridgeAndPlayerTests: Stage2TestCase {
+    private func coverImageData() -> Data {
+        let size = CGSize(width: 16, height: 16)
+        return UIGraphicsImageRenderer(size: size).pngData { context in
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+    }
+
     private func startLocalMusic(_ container: KiraIOSContainer, bytes: Data, cover: String = "") async throws {
         let media = tempRoot.appendingPathComponent("background.m4a")
         try bytes.write(to: media)
@@ -457,6 +465,13 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
             return false
         }
         XCTAssertTrue(failedReached, "Expected HTTP 500 stream to reach .failed")
+        let attempts = server.requestCount(pathPrefix: "/broken500.mp4")
+        container.animePlayerController.retryCurrent()
+        let retried = await waitUntil(timeout: 8) {
+            guard case .failed(let message) = container.animePlayerController.phase else { return false }
+            return !message.isEmpty && server.requestCount(pathPrefix: "/broken500.mp4") > attempts
+        }
+        XCTAssertTrue(retried, "Retry must make a fresh request and preserve the error when the origin still fails")
         container.animePlayerController.dismissFullScreenView()
         XCTAssertEqual(
             container.facade.libraryStore.getRecordForAnime(bgmId: 1001)?.positionMs,
@@ -671,14 +686,23 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
 
     func testV3_UnsupportedContainerHint_AndSwitchSourceRecovery() async throws {
         let container = makeContainer()
+        let mp4 = try await makeDecodableMp4Fixture(in: tempRoot)
+        let server = try SimMockHttpServer { .mp4(mp4, for: $0) }
+        defer { server.stop() }
+        let fallback = AnimeEpisodeOption(id: "playable", episodeIndex: 1, title: "EP1",
+                                          pageUrl: "http://127.0.0.1:\(server.port)/fallback.mp4")
         for ext in ["flv", "mkv", "webm"] {
+            let unavailable = AnimeEpisodeOption(id: ext, episodeIndex: 1, title: "EP1",
+                                                 pageUrl: "https://cdn.example.com/video.\(ext)")
             let p = AnimePlaybackLaunchPayload(
                 bgmId: 3001,
                 animeTitle: "FmtTest",
                 episodeId: ext,
                 episodeIndex: 1,
                 episodeTitle: "EP1",
-                directStreamUrl: "https://cdn.example.com/video.\(ext)"
+                directStreamUrl: unavailable.pageUrl,
+                roads: [AnimeRoadOption(id: 0, name: "First", episodes: [unavailable]),
+                        AnimeRoadOption(id: 1, name: "Second", episodes: [fallback])]
             )
             container.presentAnimePlayer(p)
             let hitUnsupported = await waitUntil(timeout: 2.0) {
@@ -689,6 +713,14 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
             }
             XCTAssertTrue(hitUnsupported, "Expected unsupportedFormat hint for .\(ext)")
         }
+        container.animePlayerController.switchRoad(to: 1)
+        let recovered = await waitUntil(timeout: 8) {
+            container.animePlayerController.currentPayload?.roadIndex == 1 &&
+                container.animePlayerController.phase == .playing &&
+                container.animePlayerController.player.currentItem?.status == .readyToPlay
+        }
+        XCTAssertTrue(recovered)
+        XCTAssertGreaterThan(server.requestCount(pathPrefix: "/fallback.mp4"), 0)
         container.animePlayerController.dismissFullScreenView()
     }
 
@@ -759,9 +791,13 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
     func testV10_V12_AnimeOfflineFlow_ZeroRuleMerge_PureOfflinePlay_AndCorruption() async throws {
         let container = makeContainer()
         let mp4Bytes = try await makeDecodableMp4Fixture(in: tempRoot)
+        let cover = coverImageData()
         let serveDownload = DispatchGroup()
         serveDownload.enter()
         let server = try SimMockHttpServer { request in
+            if request.path == "/episode-cover.png" {
+                return .init(headers: ["Content-Type": "image/png"], body: cover)
+            }
             guard serveDownload.wait(timeout: .now() + 15) == .success else {
                 return .init(status: 504, reason: "Download gate timed out")
             }
@@ -785,10 +821,11 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
         }
 
         // Enqueue an episode whose episodePageUrl is direct MP4 (zero WebView needed, downloads cleanly!)
+        let coverURL = "http://127.0.0.1:\(server.port)/episode-cover.png"
         let req = AnimeOfflineEnqueueRequest(
             bgmId: 10010,
             animeTitle: "OfflineAnime",
-            coverUrl: "",
+            coverUrl: coverURL,
             episodeId: "ep_1",
             episodeIndex: 1,
             episodeTitle: "第 1 话",
@@ -837,17 +874,18 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
 
         // An empty favorites section must leave the completed download visible on the same page.
         XCTAssertTrue(container.animeFavorites.isEmpty)
+        XCTAssertEqual(server.requestCount(pathPrefix: "/episode-cover.png"), 0)
         container.openOfflineDownloads(domain: .anime)
         let host = try activeHost()
         defer { host.removeFromSuperview() }
         let libraryPage = try attach(AnyView(NavigationStack { LibraryHubView(container: container) }), in: host)
-        let bothSections = await waitUntil {
-            guard container.pendingOfflineScrollDomain == nil,
-                  let list = self.findView(UICollectionView.self, in: libraryPage.view),
-                  list.numberOfSections >= 2 else { return false }
-            return list.numberOfItems(inSection: 1) > 0
+        // Only the actual episode row requests this cover. A placeholder is also a list row.
+        let episodeVisible = await waitUntil(timeout: 8) {
+            container.pendingOfflineScrollDomain == nil &&
+                server.requestCount(pathPrefix: "/episode-cover.png") > 0 &&
+                container.imageCache.cachedImage(urlString: coverURL, domainId: "anime") != nil
         }
-        XCTAssertTrue(bothSections, "Empty favorites must not hide the offline section")
+        XCTAssertTrue(episodeVisible, "Empty favorites must not hide the completed episode")
         detach(libraryPage)
 
         // The origin rejects requests while offline and records any accidental fallback.
@@ -1121,6 +1159,33 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
     }
 
     // MARK: - V-16.a, V-17.a, V-18.a: navigation, playlists, network reload and source management
+
+    func testV16OstCandidateUsesOnlyTheMusicDiskCache() async throws {
+        let container = makeContainer()
+        let cover = coverImageData()
+        let server = try SimMockHttpServer { _ in
+            .init(headers: ["Content-Type": "image/png"], body: cover)
+        }
+        defer { server.stop() }
+        let track = AudioTrack(
+            key: AudioTrackKey(providerId: "lx_script", sourceCode: "wy", trackId: "ost"),
+            title: "Opening", artist: "Local", album: "OST", coverUrl: "http://127.0.0.1:\(server.port)/ost.png",
+            durationMs: 120_000, extra: [:]
+        )
+        let host = try activeHost()
+        defer { host.removeFromSuperview() }
+        let page = try attach(AnyView(RelatedOstCandidateLabel(track: track, cache: container.imageCache)), in: host)
+        defer { detach(page) }
+        let shown = await waitUntil(timeout: 8) {
+            server.requestCount(pathPrefix: "/ost.png") > 0 &&
+                container.storageLayout.inspectUsage(domainId: "music").metaCoverBytes > 0
+        }
+        XCTAssertTrue(shown)
+        XCTAssertEqual(container.storageLayout.inspectUsage(domainId: "anime").metaCoverBytes, 0)
+        container.imageCache.clearMemory()
+        XCTAssertNotNil(container.imageCache.cachedImage(urlString: track.coverUrl, domainId: "music"))
+        XCTAssertNil(container.imageCache.cachedImage(urlString: track.coverUrl, domainId: "anime"))
+    }
 
     func testV16ReloadKeepsMusicPlayingAndEmptyOstSearchIsLocal() async throws {
         let container = makeContainer()
