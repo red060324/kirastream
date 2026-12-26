@@ -78,9 +78,10 @@ branch-clean: ## 默认预览，指定 BRANCH、TIP 和 APPLY=1 执行
 release-check: ## 只读核验最新正式 APK、校验和、签名与线上 OTA
 	@python3 -B .agents/scripts/release.py check
 
-test-lifecycle: test-delivery ## 在临时仓库回归分支清理、发版、多端预检和 OTA
+test-lifecycle: test-delivery ## 在临时仓库回归分支清理、发版、多端预检、CI 拆端和 OTA
 	@python3 -B .agents/scripts/test_lifecycle.py
 	@python3 -B .agents/scripts/test_platform_release.py
+	@python3 -B .agents/scripts/test_ci_split.py
 	@python3 -B .agents/scripts/test_local_branch_cleanup.py
 
 .PHONY: test-delivery

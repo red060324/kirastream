@@ -1,16 +1,51 @@
 """Run on trusted main only. GitHub is the durable record, signal payloads are hints."""
+from http.client import HTTPException
 import json
 import os
 import re
 import subprocess
 from urllib.parse import quote
 
+import ci_changes
 import delivery as d
 from delivery import require
 from delivery_api import Api
 import release
 
 GATE = "KiraStream delivery authorization"
+IOS_WORKFLOW = "ci-ios.yml"
+IOS_WORKFLOW_PATH = ".github/workflows/" + IOS_WORKFLOW
+NON_RETRYABLE_PREFIXES = (
+    "存在未登记路径",
+    "PR 变更超过 300 文件",
+    "PR 删除了 .github/workflows/ci-ios.yml",
+)
+
+
+def _sanitize_path(path):
+    return re.sub(r"[^\w./-]", "?", str(path))[:80]
+
+
+def _tree_has_file(sha, rel_path):
+    # Only a successful, empty listing proves absence. cat-file -e cannot
+    # distinguish a missing path from an unreadable commit.
+    return bool(d.git("ls-tree", "--name-only", "-z", sha, "--", rel_path))
+
+
+def _job_failure_details(jobs, sha, expected_names):
+    details = []
+    for name in expected_names:
+        matches = [j for j in jobs if j.get("name") == name]
+        if not matches:
+            details.append(f"{name} 缺失")
+        for job in matches:
+            reason = ("同名重复" if len(matches) > 1 else
+                      "提交不匹配" if job.get("head_sha") != sha else
+                      "未完成" if job.get("status") != "completed" else
+                      job.get("conclusion") or "无结果")
+            if reason != "success":
+                details.append(f"{name} #{job.get('id', '?')} {reason}")
+    return details
 
 
 def managed(body, block):
@@ -60,7 +95,13 @@ def run_state(run):
     return "通过" if run["conclusion"] == "success" else "失败"
 
 
-def pr_ready(api, pr):
+def pr_ready(api, pr, changed=None):
+    if not changed:
+        return "缺少变更路径差异，拒绝合入"
+    info = ci_changes.classify(changed)
+    if info["unknown_paths"]:
+        shown = "、".join(_sanitize_path(p) for p in info["unknown_paths"][:5])
+        return f"存在未登记路径（须先单独合入 --control PR 登记至主干 ci_changes.py 后再同步本分支）：{shown}"
     sha = pr["head"]["sha"]
     run = latest_run(api, "ci.yml", sha, "pull_request")
     if not run or run["head_branch"] != pr["head"]["ref"]:
@@ -78,21 +119,39 @@ def pr_ready(api, pr):
     if run_state(run) == "等待":
         return "等待 PR 检查"
     jobs = api.pages(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs")
-    if run_state(run) != "通过" or not d.check_jobs(jobs,sha):
-        details = []
-        for name in d.JOBS:
-            matches = [j for j in jobs if j.get("name") == name]
-            if not matches:
-                details.append(f"{name} 缺失")
-            for job in matches:
-                reason = ("同名重复" if len(matches) > 1 else
-                          "提交不匹配" if job.get("head_sha") != sha else
-                          "未完成" if job.get("status") != "completed" else
-                          job.get("conclusion") or "无结果")
-                if reason != "success":
-                    details.append(f"{name} #{job.get('id', '?')} {reason}")
+    if run_state(run) != "通过" or not d.check_jobs(jobs, sha):
+        details = _job_failure_details(jobs, sha, d.JOBS)
         return (f"PR 检查失败（运行 {run['id']}，第 {run['run_attempt']} 次，{run['conclusion']}）"
                 + "、".join(details))
+    if info["ios_pr"]:
+        try:
+            has_workflow = _tree_has_file(sha, IOS_WORKFLOW_PATH)
+        except (subprocess.CalledProcessError, OSError):
+            return "无法核对 PR 提交树中的 iOS 工作流，拒绝合入"
+        if not has_workflow:
+            if d.check_named_jobs(jobs, sha, (d.IOS_JOB,)):
+                return ""
+            return "PR 删除了 .github/workflows/ci-ios.yml 且 ci.yml 未通过 iOS Native Gate，拒绝合入"
+        ios_run = latest_run(api, IOS_WORKFLOW, sha, "pull_request")
+        if not ios_run:
+            if len(changed) > 300:
+                return ("PR 变更超过 300 文件且未找到对应的 ci-ios.yml 运行，"
+                        "请按仓库规则拆分为不超过 300 文件的 PR 后重新推送（手动运行无法替代受管 PR 门禁）")
+            return "等待 iOS Native CI 检查"
+        ios_valid = any(p["number"] == pr["number"] and p["head"]["sha"] == sha
+                        and p["base"]["sha"] == pr["base"]["sha"] for p in ios_run["pull_requests"])
+        ios_title = f"PR {pr['number']} {sha} {pr['base']['sha']}"
+        if (ios_run["head_branch"] != pr["head"]["ref"]
+                or ios_run["display_title"] != ios_title
+                or not ios_valid or ios_run["created_at"] < pr["created_at"]):
+            return "等待当前 PR 和基线的 iOS 检查"
+        if run_state(ios_run) == "等待":
+            return "等待 iOS Native CI 检查"
+        ios_jobs = api.pages(f"actions/runs/{ios_run['id']}/attempts/{ios_run['run_attempt']}/jobs", "jobs")
+        if run_state(ios_run) != "通过" or not d.check_named_jobs(ios_jobs, sha, (d.IOS_JOB,)):
+            details = _job_failure_details(ios_jobs, sha, (d.IOS_JOB,))
+            return (f"iOS Native CI 检查失败（运行 {ios_run['id']}，第 {ios_run['run_attempt']} 次，{ios_run['conclusion']}）"
+                    + "、".join(details))
     return ""
 
 
@@ -116,8 +175,13 @@ class Controller:
         else:
             path = "issues"
             records = self.api.pages("issues?state=all&creator="+quote(self.bot))
-        if any(x["user"]["login"] == self.bot and marker in (x.get("body") or "") for x in records):
-            return
+        for record in records:
+            # Deleted users may leave comments without an author.
+            if not isinstance(record, dict) or not isinstance(record.get("user"), dict):
+                continue
+            body = record.get("body")
+            if record["user"].get("login") == self.bot and isinstance(body, str) and marker in body:
+                return
         link = f"https://github.com/{self.repo}/actions?query=sha%3A{sha}"
         payload = dict(body=f"{marker}\n@{self.maintainer} {state} · [{sha[:9]} 的检查记录]({link})")
         if not number:
@@ -238,10 +302,13 @@ class Controller:
             return stop("未获有效合并授权，核对主干并重新签署")
         if not self.call("branches/main")["protected"]:
             return stop("主干保护未开启")
-        result = pr_ready(self.api, pr)
+        result = pr_ready(self.api, pr, changed)
         if result:
             if not result.startswith("等待"):
-                stop(result+"，请修复后推送或重跑完整检查")
+                if result.startswith(NON_RETRYABLE_PREFIXES):
+                    stop(result)
+                else:
+                    stop(result+"，请修复后推送或重跑完整检查")
             return
         if not settled and not replacement_allowed(self.base,sha):
             return stop("前一单未完成，核对主干交付状态")
@@ -257,7 +324,7 @@ class Controller:
                 or fresh["body"] != body or fresh["mergeable"] is False
                 or self.call("commits/main")["sha"] != self.base
                 or [x["name"] for x in fresh["labels"] if x["name"].startswith("release:")] != [label]
-                or pr_ready(self.api,fresh)):
+                or pr_ready(self.api, fresh, changed)):
             return stop("合入条件已变化，等待重新校验")
         try:
             d.preview(data,self.repo,self.signers,sha)
@@ -275,6 +342,61 @@ class Controller:
                 raise
         return True
 
+    def check_async_ios_main(self):
+        try:
+            res = self.call(f"actions/workflows/{IOS_WORKFLOW}/runs?event=push&branch=main&per_page=20")
+            if not isinstance(res, dict) or not isinstance(res.get("workflow_runs"), list):
+                raise ValueError("unexpected workflow_runs payload")
+            runs = []
+            for run in res["workflow_runs"]:
+                require(isinstance(run, dict), "unexpected workflow run")
+                repo = run.get("head_repository")
+                if (run.get("path") != IOS_WORKFLOW_PATH or run.get("event") != "push"
+                        or run.get("head_branch") != "main" or run.get("status") != "completed"
+                        or not isinstance(repo, dict) or repo.get("full_name") != self.repo):
+                    continue
+                require(isinstance(run.get("head_sha"), str) and all(
+                    type(run.get(field)) is int and run[field] > 0 for field in ("id", "run_attempt")
+                ), "invalid iOS run identity")
+                runs.append(run)
+            if not runs:
+                return
+            ancestors = [s for s in d.git("rev-list", "--first-parent", "-n", "100", self.base).splitlines() if s]
+            rank = {sha: idx for idx, sha in enumerate(ancestors)}
+            latest_by_sha = {}
+            for run in runs:
+                head_sha = run.get("head_sha")
+                if head_sha not in rank:
+                    continue
+                key = (run["id"], run["run_attempt"])
+                prev = latest_by_sha.get(head_sha)
+                if prev is None or key > (prev["id"], prev["run_attempt"]):
+                    latest_by_sha[head_sha] = run
+            if not latest_by_sha:
+                return
+            newest_sha = min(latest_by_sha, key=lambda s: rank[s])
+            latest = latest_by_sha[newest_sha]
+            attempt = latest["run_attempt"]
+            jobs = self.api.pages(f"actions/runs/{latest['id']}/attempts/{attempt}/jobs", "jobs")
+            require(isinstance(jobs, list) and all(isinstance(job, dict) for job in jobs),
+                    "unexpected iOS jobs payload")
+            if latest.get("conclusion") == "success" and d.check_named_jobs(jobs, newest_sha, (d.IOS_JOB,)):
+                return
+            pr = release.merged_pr(newest_sha)
+            target = None
+            if pr is not None:
+                require(isinstance(pr, dict) and type(pr.get("number")) is int and pr["number"] > 0,
+                        "invalid iOS alert target")
+                target = pr["number"]
+            conclusion = latest.get("conclusion") or "无结果"
+            self.notify(
+                target,
+                newest_sha,
+                f"主干异步 iOS CI 失败（运行 {latest['id']}，第 {attempt} 次，结论 {conclusion}，不阻塞主干交付与 Android 发版）",
+            )
+        except (RuntimeError, ValueError, subprocess.CalledProcessError, OSError, HTTPException) as exc:
+            print("::warning::async main iOS CI check skipped:", type(exc).__name__)
+
     def run(self):
         require(re.fullmatch("[a-f0-9]{40}",os.getenv("DELIVERY_BOOTSTRAP","")), "缺少启用基线")
         try:
@@ -282,6 +404,7 @@ class Controller:
         except Exception:
             self.notify(None,self.base,"主干状态核验失败，请核对发布、部署及修复许可")
             raise
+        self.check_async_ios_main()
         errors = []
         existing = json.loads(os.environ["DELIVERY_EXISTING"])
         require(isinstance(existing,dict), "启用前分支快照无效")

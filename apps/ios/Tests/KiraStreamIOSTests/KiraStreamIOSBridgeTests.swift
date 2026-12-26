@@ -7,7 +7,7 @@ import UIKit
 import XCTest
 @testable import KiraStreamIOS
 
-/// macOS 15 Xcode Simulator XCTest suite executed by CI `ios-gate`.
+/// macOS 15 Xcode Simulator XCTest suite executed by `.github/workflows/ci-ios.yml` (`ios-gate`).
 /// Verifies Swift <-> KMP (`KiraStreamKit.xcframework`) runtime contracts, AVPlayer/AudioSession
 /// policies, dual-domain SharedMemoryImageCache isolation, and Info.plist background audio mode.
 @MainActor

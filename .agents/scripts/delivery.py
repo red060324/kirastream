@@ -15,6 +15,7 @@ import release
 
 JOBS = ("Validate release policy and workflow tools", "PRE_MERGE Gate (Compliance + Go + TypeScript)",
         "Android Native Gate (JVM Unit Tests + Debug/Release APK)")
+IOS_JOB = "iOS Native Gate (KMP XCFramework + Simulator Tests + SwiftUI)"
 PREFIX = "Kira-Delivery: "
 ECS = ("deploy/docker-compose.ecs.yml", ".github/workflows/deploy-backend.yml")
 START, END = "<!-- delivery:v1 -->", "<!-- /delivery -->"
@@ -35,11 +36,16 @@ def needs_ecs(paths):
     return any(p in ECS or p.startswith("services/api/") for p in paths)
 
 
-def check_jobs(jobs, sha):
-    required = [j for j in jobs if j.get("name") in JOBS]
-    return (sorted(j["name"] for j in required) == sorted(JOBS)
+def check_named_jobs(jobs, sha, expected_names):
+    expected = tuple(expected_names)
+    required = [j for j in jobs if j.get("name") in expected]
+    return (sorted(j["name"] for j in required) == sorted(expected)
             and all(j.get("head_sha") == sha and j.get("status") == "completed"
                     and j.get("conclusion") == "success" for j in required))
+
+
+def check_jobs(jobs, sha):
+    return check_named_jobs(jobs, sha, JOBS)
 
 
 def git(*args):

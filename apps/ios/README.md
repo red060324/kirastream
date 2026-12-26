@@ -16,7 +16,7 @@
 
 ## Stage 1 vs Stage 2 Scope
 
-- **Stage 1 (Implemented)**: KMP `iosMain` native crypto/zlib/offline/HTTP/HTML, concurrency-hardened `MusicPlaybackController`, `:shared-ios` XCFramework, 4-Tab shell, 4-Tab Anime Detail + OST preview, complete Music playback/offline/playlists/LX sources, and `macos-15` CI `ios-gate`.
+- **Stage 1 (Implemented)**: KMP `iosMain` native crypto/zlib/offline/HTTP/HTML, concurrency-hardened `MusicPlaybackController`, `:shared-ios` XCFramework, 4-Tab shell, 4-Tab Anime Detail + OST preview, complete Music playback/offline/playlists/LX sources, and standalone `macos-15` CI `.github/workflows/ci-ios.yml` (`ios-gate`).
 - **Stage 2 (Planned in a separate Spec)**: Anime video playback (`AVPlayerLayer` + PiP), controlled `127.0.0.1` loopback HLS proxy, anime offline downloads, and `WKWebView` hidden stream sniffing / interactive challenge verification page.
 
 ## Build & Verification Commands
@@ -38,7 +38,7 @@ cd apps/ios/Packages/KiraIOSCore && swift test --enable-swift-testing --disable-
   -Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/usr/lib
 ```
 
-### Full Xcode / macOS 15 CI (`ios-gate`)
+### Full Xcode / macOS 15 CI (`.github/workflows/ci-ios.yml` `ios-gate`)
 ```bash
 # 1. Run KMP iOS simulator unit tests & assemble static XCFramework (requires Gradle 8.10.2 + Xcode)
 cd apps/android && gradle \
