@@ -1044,7 +1044,7 @@ class M3BilibiliAndMultiProviderTest {
         assertEquals(1, lrclibCalls)
         assertTrue(doc.lines.any { it.text.contains("Muteki") })
 
-        // 3. MusicPreferences remains strictly 9 keys
-        assertEquals(9, MusicPreferences.ALL_KEYS.size)
+        // 3. MusicPreferences remains strictly 10 music_* keys (zero Bilibili/legacy key additions)
+        assertEquals(10, MusicPreferences.ALL_KEYS.size)
     }
 }
