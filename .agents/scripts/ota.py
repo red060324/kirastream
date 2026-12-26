@@ -1,6 +1,5 @@
 """Runs on ECS with Python 3.6. Never execute notes as shell code."""
 import base64
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -110,6 +109,9 @@ def apply(new, text):
 
 
 if __name__ == "__main__":
+    # Only the ECS entry point needs this POSIX lock. Windows packaging imports version().
+    import fcntl
+
     with open("/var/lock/kirastream-ota.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         apply(os.environ["APP_VERSION"], base64.b64decode(os.environ["NOTES64"]).decode("utf-8"))
