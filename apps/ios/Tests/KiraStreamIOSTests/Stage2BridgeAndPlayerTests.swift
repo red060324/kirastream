@@ -356,13 +356,16 @@ class Stage2TestCase: XCTestCase {
     }
 
     func makeContainer() -> KiraIOSContainer {
-        KiraIOSContainer(
+        let container = KiraIOSContainer(
             appSupportRoot: tempRoot.appendingPathComponent("Support", isDirectory: true),
             cachesRoot: tempRoot.appendingPathComponent("Caches", isDirectory: true),
             userDefaultsSuiteName: "kira.stage2.test.\(UUID().uuidString)",
             defaultApiBaseUrl: "https://api.example.com/",
             proxyAddressValidator: SimLoopbackValidator()
         )
+        let store = container.sqliteStore
+        addTeardownBlock { store.close() }
+        return container
     }
 
     func waitUntil(timeout: TimeInterval = 5.0, _ predicate: @escaping @MainActor () -> Bool) async -> Bool {
@@ -538,9 +541,11 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
         // cannot reach 20s within the 7s assertion window, even at the maximum 2x rate.
         let controller = container.animePlayerController
         controller.pause()
+        controller.seek(toMs: 4_000)
         controller.seek(toMs: 20_000)
         let positioned = await waitUntil { abs(CMTimeGetSeconds(controller.player.currentTime()) - 20) < 0.5 }
         XCTAssertTrue(positioned)
+        XCTAssertFalse(controller.isPlaying)
         controller.dismissFullScreenView()
         let ep3Saved = try XCTUnwrap(container.facade.libraryStore.getRecordForAnime(bgmId: 1001))
         XCTAssertEqual(ep3Saved.episodeIndex, 3)
@@ -564,8 +569,10 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
         }
         XCTAssertTrue(ep4Ready)
         XCTAssertGreaterThan(server.requestCount(pathPrefix: "/ep4_road2.mp4"), 0)
-        container.animePlayerController.seek(toMs: 1_100)
-        try await Task.sleep(for: .milliseconds(150))
+        controller.pause()
+        controller.seek(toMs: 1_100)
+        let positionedOnRoad2 = await waitUntil { abs(CMTimeGetSeconds(controller.player.currentTime()) - 1.1) < 0.25 }
+        XCTAssertTrue(positionedOnRoad2)
         container.animePlayerController.dismissFullScreenView()
         let latestRecord = container.facade.libraryStore.getRecordForAnime(bgmId: 1001)
         XCTAssertEqual(latestRecord?.episodeIndex, 4)
@@ -707,7 +714,7 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
             container.presentAnimePlayer(p)
             let hitUnsupported = await waitUntil(timeout: 2.0) {
                 if case .unsupportedFormat(let msg) = container.animePlayerController.phase {
-                    return msg.contains("切换")
+                    return msg.contains("切换") && msg.lowercased().contains(ext)
                 }
                 return false
             }
@@ -744,8 +751,16 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
             directStreamUrl: "http://127.0.0.1:\(server.port)/rebind.mp4"
         )
         container.presentAnimePlayer(p)
-        let registered = await waitUntil(timeout: 8) { container.animePlayerController.currentProxyMediaId != nil }
+        let controller = container.animePlayerController
+        let registered = await waitUntil(timeout: 8) {
+            controller.currentProxyMediaId != nil && controller.phase == .playing
+        }
         XCTAssertTrue(registered)
+        let originalItem = try XCTUnwrap(controller.player.currentItem)
+        controller.pause()
+        controller.seek(toMs: 1_500)
+        let pausedAtTarget = await waitUntil { abs(CMTimeGetSeconds(controller.player.currentTime()) - 1.5) < 0.25 }
+        XCTAssertTrue(pausedAtTarget)
 
         let tokenBefore = container.proxyServer.sessionToken
         container.proxyServer.listener.close()
@@ -757,6 +772,12 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
         XCTAssertEqual(container.proxyServer.sessionToken, tokenBefore)
         XCTAssertEqual(container.animePlayerController.lastRebuiltProxyURL?.port, Int(container.proxyServer.port))
         XCTAssertNotEqual(container.proxyServer.port, 0)
+        let resumedPaused = await waitUntil(timeout: 8) {
+            controller.player.currentItem !== originalItem && controller.player.currentItem?.status == .readyToPlay &&
+                controller.phase == .paused && abs(CMTimeGetSeconds(controller.player.currentTime()) - 1.5) < 0.25
+        }
+        XCTAssertTrue(resumedPaused, "Rebinding must preserve the paused position on a new item in the same session")
+        XCTAssertFalse(controller.isPlaying)
         container.animePlayerController.dismissFullScreenView()
 
         // V-5.c: StreamingStreamCache pinned file A + unpinned file B -> Kotlin ClearCacheResultPartialFailure!
@@ -1287,11 +1308,11 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
         XCTAssertFalse(container.facade.musicPreferences.isSourceRepoMirrorEnabled())
         let identity = try XCTUnwrap(Bundle(for: Stage2BridgeAndPlayerTests.self).url(forResource: "localhost", withExtension: "p12"))
         let connections = LoopbackTLS.ConnectionCount()
-        let server = try LoopbackTLS.start(identityURL: identity, connections: connections)
+        let server = try await LoopbackTLS.start(identityURL: identity, connections: connections)
         defer { server.cancel() }
-        let started = await waitUntil { server.port != nil }
+        let started = await waitUntil { LoopbackTLS.readyPort(server) != nil }
         XCTAssertTrue(started)
-        let port = try XCTUnwrap(server.port)
+        let port = try XCTUnwrap(LoopbackTLS.readyPort(server))
         let repo = "https://127.0.0.1:\(port.rawValue)/index.json"
         container.facade.musicPreferences.setSourceRepoUrl(url: repo)
         let host = try activeHost()
@@ -1308,6 +1329,7 @@ final class Stage2BridgeAndPlayerTests: Stage2TestCase {
             XCTFail("A self-signed repository must not be trusted")
         } catch {
             XCTAssertGreaterThan(connections.value, 0)
+            XCTAssertEqual(connections.requestCount, 0)
         }
     }
 

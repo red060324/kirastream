@@ -389,6 +389,8 @@ struct SiteVerificationSheet: View {
                         keyword: keyword
                     ) { outcome in
                         onOutcome(outcome)
+                        // The cancel button or interactive dismissal already removes the sheet.
+                        if case .cancelled = outcome { return }
                         dismiss()
                     }
                     controller = session

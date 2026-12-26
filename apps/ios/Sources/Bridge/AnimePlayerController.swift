@@ -160,6 +160,7 @@ public final class AnimePlayerController {
     private var endObserver: NSObjectProtocol?
     private var isPlayerReady: Bool = false
     private var hasPendingResumeSeek: Bool = false
+    private var seekGeneration: UInt64 = 0
     private var lastPersistedProgressEpochMs: Int64 = 0
 
     private let pipDelegateProxy = PiPDelegateProxy()
@@ -354,13 +355,19 @@ public final class AnimePlayerController {
     }
 
     public func seek(toMs targetMs: Int64) {
+        guard let item = player.currentItem, item.status == .readyToPlay else { return }
+        seekGeneration &+= 1
+        let generation = seekGeneration
         let clamped = max(targetMs, 0)
         positionMs = clamped
         let cmTime = CMTime(value: clamped, timescale: 1000)
-        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.persistProgressIfEligible(force: true)
-                self?.updateAnimeNowPlayingInfo(isPlaying: self?.isPlaying ?? false)
+        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] finished in
+            Task { @MainActor [weak self, weak item] in
+                guard finished, let self, let item, self.player.currentItem === item,
+                      self.seekGeneration == generation else { return }
+                self.hasPendingResumeSeek = false
+                self.persistProgressIfEligible(force: true)
+                self.updateAnimeNowPlayingInfo(isPlaying: self.isPlaying)
             }
         }
     }
@@ -428,7 +435,7 @@ public final class AnimePlayerController {
         }
         let rebuiltURL = proxyServer.url(forMediaId: mediaId, fileExtension: ext)
         lastRebuiltProxyURL = rebuiltURL
-        let resumeAt = positionMs
+        let resumeAt = currentPositionMs() ?? positionMs
         let shouldContinue = isPlaying
         attachPlayerItem(
             url: rebuiltURL,
@@ -640,8 +647,9 @@ public final class AnimePlayerController {
             let status = observed.status
             let duration = observed.duration
             let error = observed.error
-            Task { @MainActor [weak self] in
-                self?.handleItemStatusChanged(
+            Task { @MainActor [weak self, weak observed] in
+                guard let self, let observed, self.player.currentItem === observed else { return }
+                self.handleItemStatusChanged(
                     status: status,
                     duration: duration,
                     error: error,
@@ -656,9 +664,10 @@ public final class AnimePlayerController {
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item,
             queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.activeSessionId == sessionId else { return }
+        ) { [weak self, weak item] _ in
+            Task { @MainActor [weak self, weak item] in
+                guard let self, let item, self.player.currentItem === item,
+                      self.activeSessionId == sessionId else { return }
                 self.isPlaying = false
                 self.phase = .paused
                 self.persistProgressIfEligible(force: true)
@@ -693,15 +702,20 @@ public final class AnimePlayerController {
                 }
                 return resumeMs
             }()
-            if let resumeMs = boundedResumeMs {
+            if let resumeMs = boundedResumeMs, let item = player.currentItem {
+                seekGeneration &+= 1
+                let generation = seekGeneration
                 let target = CMTime(value: resumeMs, timescale: 1000)
-                player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.activeSessionId == sessionId else { return }
-                        if finished {
-                            self.positionMs = resumeMs
-                            self.hasPendingResumeSeek = false
+                player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] finished in
+                    Task { @MainActor [weak self, weak item] in
+                        guard let self, let item, self.player.currentItem === item,
+                              self.activeSessionId == sessionId, self.seekGeneration == generation else { return }
+                        guard finished else {
+                            self.phase = .failed("无法恢复播放进度，请重试或切换线路")
+                            return
                         }
+                        self.positionMs = self.currentPositionMs() ?? resumeMs
+                        self.hasPendingResumeSeek = false
                         if autoPlay {
                             self.play()
                         } else {
@@ -744,13 +758,10 @@ public final class AnimePlayerController {
 
     private func installPeriodicTimeObserver() {
         let interval = CMTime(value: 500, timescale: 1000)
-        timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+        timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.currentPayload != nil else { return }
-                let sec = CMTimeGetSeconds(time)
-                if sec.isFinite && sec >= 0 {
-                    self.positionMs = Int64(sec * 1000)
-                }
+                guard let self, self.currentPayload != nil, let position = self.currentPositionMs() else { return }
+                self.positionMs = position
                 if let dur = self.player.currentItem?.duration {
                     let durSec = CMTimeGetSeconds(dur)
                     if durSec.isFinite && durSec > 0 {
@@ -763,6 +774,7 @@ public final class AnimePlayerController {
     }
 
     private func clearItemObservers() {
+        seekGeneration &+= 1
         itemStatusObservation = nil
         timeControlObservation = nil
         if let obs = endObserver {
@@ -771,12 +783,21 @@ public final class AnimePlayerController {
         }
     }
 
+    // Scheduled time callbacks can describe the previous item or the moment before a seek.
+    // Sample the current item again when saving, including an immediate dismissal while paused.
+    private func currentPositionMs() -> Int64? {
+        guard let item = player.currentItem, item.status == .readyToPlay else { return nil }
+        let time = CMTimeConvertScale(player.currentTime(), timescale: 1000, method: .default)
+        guard time.isNumeric, time.value >= 0 else { return nil }
+        return time.value
+    }
+
     private func persistProgressIfEligible(force: Bool) {
-        guard let payload = currentPayload else { return }
+        guard let payload = currentPayload, let position = currentPositionMs() else { return }
         guard AnimePlaybackPolicy.shouldPersistWatchProgress(
             isPlayerReady: isPlayerReady,
             hasPendingResumeSeek: hasPendingResumeSeek,
-            positionMs: positionMs
+            positionMs: position
         ) else {
             return
         }
@@ -785,13 +806,14 @@ public final class AnimePlayerController {
             return
         }
         lastPersistedProgressEpochMs = nowMs
+        positionMs = position
         facade.libraryStore.recordWatchProgress(
             bgmId: payload.bgmId,
             title: payload.animeTitle,
             coverUrl: payload.coverUrl,
             episodeIndex: Int32(payload.episodeIndex),
             episodeTitle: payload.episodeTitle,
-            positionMs: positionMs,
+            positionMs: position,
             durationMs: durationMs,
             ruleName: payload.ruleName,
             detailUrl: payload.detailUrl,

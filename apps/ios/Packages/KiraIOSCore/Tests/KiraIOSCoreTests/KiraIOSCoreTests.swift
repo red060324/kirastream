@@ -238,6 +238,15 @@ struct KiraIOSCoreTests {
             #expect(group.wait(timeout: .now() + 20) == .success)
             #expect(errors.isEmpty)
             #expect(try store.loadAllOfflineItems().count == 1 + 16 * 25)
+
+            store.close()
+            store.close()
+            #expect(throws: SQLiteLocalStoreError.openFailed("Database closed")) {
+                try store.loadAllOfflineItems()
+            }
+            let reopened = try SQLiteLocalStore(path: dbPath)
+            defer { reopened.close() }
+            #expect(try reopened.loadAllOfflineItems().count == 1 + 16 * 25)
         }
     }
 

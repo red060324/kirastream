@@ -44,6 +44,43 @@ extension Stage2TestCase {
     }
 }
 
+/// Keep transient SwiftUI values and strong page references out of the awaiting test.
+@MainActor
+private final class VerificationSheetMount {
+    private var hosting: UIHostingController<AnyView>?
+    private(set) weak var page: WKWebView?
+    private(set) var cancellations = 0
+
+    func mount(in host: UIView, using test: Stage2TestCase, container: KiraIOSContainer, rule: KazumiRule) throws {
+        try autoreleasepool {
+            let sheet = SiteVerificationSheet(container: container, rule: rule, keyword: "Frieren") { [weak self] outcome in
+                guard case .cancelled = outcome else { return XCTFail("Unexpected verification result") }
+                self?.cancellations += 1
+            }
+            hosting = try test.attach(AnyView(sheet), in: host)
+        }
+    }
+
+    func hasVisiblePage(using test: Stage2TestCase) -> Bool {
+        autoreleasepool {
+            guard let hosting else { return false }
+            page = test.findView(WKWebView.self, in: hosting.view)
+            return page?.window != nil
+        }
+    }
+
+    func removeSheet() {
+        autoreleasepool { hosting?.rootView = AnyView(EmptyView()) }
+    }
+
+    func unmount(using test: Stage2TestCase) {
+        autoreleasepool {
+            if let hosting { test.detach(hosting) }
+            hosting = nil
+        }
+    }
+}
+
 @MainActor
 final class Stage2VerificationTests: Stage2TestCase {
     // MARK: - V-7.a, V-8.a, V-8.b, V-9.a: WKWebView Sniffer, CookieMirror, VerificationSheet & Dealloc
@@ -467,33 +504,30 @@ final class Stage2VerificationTests: Stage2TestCase {
         }
         defer { server.stop() }
         let site = try rule(origin: "http://127.0.0.1:\(server.port)", path: "visible", post: true)
-        var cancellations = 0
-        let sheet = SiteVerificationSheet(container: container, rule: site, keyword: "Frieren") { outcome in
-            guard case .cancelled = outcome else { return XCTFail("Unexpected verification result") }
-            cancellations += 1
-        }
-        let hosting = try attach(AnyView(sheet), in: host)
-        defer { detach(hosting) }
+        let sheet = VerificationSheetMount()
+        try sheet.mount(in: host, using: self, container: container, rule: site)
+        defer { sheet.unmount(using: self) }
         let mounted = await waitUntil(timeout: 15) {
-            self.findView(WKWebView.self, in: hosting.view) != nil && server.requestCount(pathPrefix: "/visible") > 0
+            sheet.hasVisiblePage(using: self) && server.requestCount(pathPrefix: "/visible") > 0
         }
-        XCTAssertTrue(mounted)
-        weak var page = findView(WKWebView.self, in: hosting.view)
-        XCTAssertNotNil(page)
+        XCTAssertTrue(mounted, "Expected a visible WebView that requested the verification page")
+        XCTAssertEqual(sheet.cancellations, 0)
         // Remove the view while keeping its parent alive, exercising SwiftUI's onDisappear.
-        hosting.rootView = AnyView(EmptyView())
-        let released = await waitUntil(timeout: 10) { cancellations == 1 && page == nil }
-        XCTAssertTrue(released)
-        XCTAssertEqual(cancellations, 1)
+        sheet.removeSheet()
+        let released = await waitUntil(timeout: 10) { sheet.cancellations == 1 && sheet.page == nil }
+        XCTAssertTrue(released, "Expected onDisappear to cancel the session and release its WebView")
+        XCTAssertEqual(sheet.cancellations, 1)
+        XCTAssertNil(sheet.page)
     }
 
     func testV9BothWebViewsRejectUntrustedLoopbackTLS() async throws {
         let identity = try XCTUnwrap(Bundle(for: Stage2VerificationTests.self).url(forResource: "localhost", withExtension: "p12"))
-        let server = try LoopbackTLS.start(identityURL: identity)
+        let connections = LoopbackTLS.ConnectionCount()
+        let server = try await LoopbackTLS.start(identityURL: identity, connections: connections)
         defer { server.cancel() }
-        let started = await waitUntil { server.port != nil }
+        let started = await waitUntil { LoopbackTLS.readyPort(server) != nil }
         XCTAssertTrue(started)
-        let port = try XCTUnwrap(server.port)
+        let port = try XCTUnwrap(LoopbackTLS.readyPort(server))
         let container = makeContainer()
         let host = try activeHost()
         defer { host.removeFromSuperview() }
@@ -512,6 +546,9 @@ final class Stage2VerificationTests: Stage2TestCase {
         XCTAssertTrue(failed)
         XCTAssertTrue(session.loadErrorMessage?.hasPrefix("页面加载失败") == true, session.loadErrorMessage ?? "Unexpected TLS success")
         XCTAssertEqual(session.harvestCommitCount, 0)
+        let visibleConnections = connections.value
+        XCTAssertGreaterThan(visibleConnections, 0, "The visible WebView must reach the TLS endpoint")
+        XCTAssertEqual(connections.requestCount, 0)
         session.cancelAndTeardown()
         do {
             _ = try await container.streamSniffer.sniff(episodePageUrl: origin + "/watch")
@@ -519,5 +556,7 @@ final class Stage2VerificationTests: Stage2TestCase {
         } catch StreamSniffError.navigationFailed {
             XCTAssertNil(container.streamSniffer.activeSessionNonce)
         }
+        XCTAssertGreaterThan(connections.value, visibleConnections, "The hidden WebView must establish its own connection")
+        XCTAssertEqual(connections.requestCount, 0)
     }
 }

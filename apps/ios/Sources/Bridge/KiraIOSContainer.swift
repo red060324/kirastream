@@ -179,8 +179,8 @@ public final class KiraIOSContainer {
         )
         self.facade = facade
 
-        focusLookup = {
-            facade.isExclusiveForegroundActiveNow()
+        focusLookup = { [weak facade] in
+            facade?.isExclusiveForegroundActiveNow() ?? false
         }
         backend.attach(controller: facade.musicPlaybackController)
 
@@ -278,6 +278,7 @@ public final class KiraIOSContainer {
             proxy.stop()
             router.teardown()
             facade.close()
+            store.close()
         }
 
         subscribeWatchers()

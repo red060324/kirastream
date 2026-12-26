@@ -29,12 +29,15 @@ final class KiraStreamIOSBridgeTests: XCTestCase {
     }
 
     private func makeIsolatedContainer() -> KiraIOSContainer {
-        KiraIOSContainer(
+        let container = KiraIOSContainer(
             appSupportRoot: tempRoot.appendingPathComponent("Support", isDirectory: true),
             cachesRoot: tempRoot.appendingPathComponent("Caches", isDirectory: true),
             userDefaultsSuiteName: "kira.test.\(UUID().uuidString)",
             defaultApiBaseUrl: "https://api.example.com/"
         )
+        let store = container.sqliteStore
+        addTeardownBlock { store.close() }
+        return container
     }
 
     // MARK: - V-2.a: FlowWatcher main-thread dispatch, cancellation, & reverse store reactivity
