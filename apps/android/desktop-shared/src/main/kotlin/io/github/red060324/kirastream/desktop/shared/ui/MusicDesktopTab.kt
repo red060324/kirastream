@@ -440,6 +440,7 @@ fun MusicMiniControlBar(
                     val subtitle = when {
                         state.isResolving -> "正在解析音源..."
                         state.errorMessage != null -> state.errorMessage.orEmpty()
+                        state.statusNotice != null -> state.statusNotice.orEmpty()
                         track != null -> track.displaySubtitle
                         else -> "在音乐或收藏页点击曲目即可开始播放"
                     }
@@ -477,6 +478,13 @@ fun MusicMiniControlBar(
                         enabled = track != null,
                         modifier = Modifier.testTag("mini_bar_download"),
                     ) { Text("下载") }
+
+                    if (track != null && state.player.state != DesktopPlaybackState.PLAYING) {
+                        TextButton(
+                            onClick = { controller.clearSession() },
+                            modifier = Modifier.testTag("mini_bar_close"),
+                        ) { Text("×") }
+                    }
 
                     Spacer(Modifier.width(8.dp))
                     Text("音量", style = MaterialTheme.typography.bodySmall)

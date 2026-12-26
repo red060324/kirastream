@@ -128,11 +128,10 @@ class PlatformReleaseHelpersTest(unittest.TestCase):
             self.assertTrue(pr.check_protected_environment(pr.REPO, "ios-production"))
 
     def test_target_readiness_on_main_and_synthetic_trees(self):
-        # Current repo: ios and macos ready; windows and web fail-fast
+        # Current repo: ios, macos, and windows ready; web fail-fast
         self.assertTrue(pr.check_target_readiness("ios", REPO_ROOT))
         self.assertTrue(pr.check_target_readiness("macos", REPO_ROOT))
-        with self.assertRaisesRegex(ValueError, "desktop-windows"):
-            pr.check_target_readiness("windows", REPO_ROOT)
+        self.assertTrue(pr.check_target_readiness("windows", REPO_ROOT))
         with self.assertRaisesRegex(ValueError, "apps/web/package.json"):
             pr.check_target_readiness("web", REPO_ROOT)
 
@@ -149,7 +148,9 @@ class PlatformReleaseHelpersTest(unittest.TestCase):
             (root / "apps/android/desktop-macos").mkdir(parents=True)
             (root / "apps/android/desktop-macos/build.gradle.kts").write_text("// macos\n")
             self.assertTrue(pr.check_target_readiness("macos", root))
-            # Windows synthetic ready
+            # Windows missing desktop-windows vs synthetic ready
+            with self.assertRaisesRegex(ValueError, "desktop-windows"):
+                pr.check_target_readiness("windows", root)
             (root / "apps/android/desktop-windows").mkdir(parents=True)
             (root / "apps/android/desktop-windows/build.gradle.kts").write_text("// windows\n")
             self.assertTrue(pr.check_target_readiness("windows", root))

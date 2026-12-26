@@ -350,6 +350,42 @@ class MusicPaginationAndMatcherTest {
     }
 
     @Test
+    fun v2b_crossPlatformTrackMatcher_deprioritizesZeroDuration_withoutWrongSongInversion() {
+        // Sample A: 15s boundary verified match (durationBonus = 0) MUST outrank unverified 0L Migu candidate
+        val origin = track("wy", "25642946", "落叶归根", "王力宏", durationMs = 313_000L)
+        val rankedA = CrossPlatformTrackMatcher.rankCandidates(
+            origin,
+            listOf(
+                track("mg", "6005970TAYX", "落叶归根", "王力宏", durationMs = 0L),
+                track("kw", "271353", "落叶归根", "王力宏", durationMs = 298_000L), // 15s boundary, bonus = 0
+            ),
+        )
+        assertEquals(listOf("kw:271353", "mg:6005970TAYX"), rankedA.map { "${it.key.sourceCode}:${it.key.trackId}" })
+
+        // Sample B: Exact Migu 0L match MUST NOT be outranked by a substring wrong song with verified duration
+        val sunnyOrigin = track("wy", "186016", "晴天", "周杰伦", durationMs = 269_000L)
+        val rankedB = CrossPlatformTrackMatcher.rankCandidates(
+            sunnyOrigin,
+            listOf(
+                track("tx", "wrong_sub", "晴天娃娃", "周杰伦 / 某人", durationMs = 255_000L),
+                track("mg", "exact_mg", "晴天", "周杰伦", durationMs = 0L),
+            ),
+        )
+        assertEquals(listOf("mg:exact_mg", "tx:wrong_sub"), rankedB.map { "${it.key.sourceCode}:${it.key.trackId}" })
+
+        // Sample C: Unverified 0L candidate is retained behind verified candidate when under cap
+        val rankedC = CrossPlatformTrackMatcher.rankCandidates(
+            origin,
+            listOf(
+                track("mg", "6005970TAYX", "落叶归根", "王力宏", durationMs = 0L),
+                track("tx", "003qRkRB0VMFkU", "落叶归根", "王力宏", durationMs = 313_000L),
+            ),
+        )
+        assertEquals(2, rankedC.size)
+        assertEquals(listOf("tx:003qRkRB0VMFkU", "mg:6005970TAYX"), rankedC.map { "${it.key.sourceCode}:${it.key.trackId}" })
+    }
+
+    @Test
     fun v11a_canPlayTrack_dualModeGating_andEmptyPlatformScriptGuard() = runBlocking {
         val kv = object : KeyValueStore {
             private val map = mutableMapOf<String, Any>()
