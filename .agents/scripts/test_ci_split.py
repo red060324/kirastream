@@ -792,9 +792,12 @@ class CiChangesAndWorkflowTest(unittest.TestCase):
         raw = (WORKFLOWS / "delivery.yml").read_text(encoding="utf-8")
         tree = parse_yaml_subset(raw)
         self.assertNotIn("concurrency", tree, "delivery.yml concurrency must be job-level, not top-level")
-        workflows = ((tree.get("on") or {}).get("workflow_run") or {}).get("workflows") or []
+        triggers = tree["on"]
+        self.assertIn("workflow_dispatch", triggers)
+        self.assertTrue(any(item.get("cron") for item in triggers.get("schedule") or []))
+        self.assertEqual(triggers["workflow_run"]["types"], ["completed"])
         self.assertEqual(
-            workflows,
+            triggers["workflow_run"]["workflows"],
             ["Delivery signal", "KiraStream CI", "KiraStream iOS CI", "Deploy Backend to ECS"],
         )
         coord = (tree.get("jobs") or {}).get("coordinate") or {}
@@ -803,6 +806,9 @@ class CiChangesAndWorkflowTest(unittest.TestCase):
             {"group": "trusted-delivery", "cancel-in-progress": "false"},
         )
         expr = coord.get("if") or ""
+        # A completed run can expose run-name as name. Both push workflows
+        # use the same title for a given SHA, but have distinct file paths.
+        main_title = "Main " + "a" * 40
         base_ctx = {
             "github.repository": "red060324/kirastream",
             "github.ref": "refs/heads/main",
@@ -810,21 +816,29 @@ class CiChangesAndWorkflowTest(unittest.TestCase):
             "github.event_name": "workflow_run",
             "github.event.workflow_run.head_repository.full_name": "red060324/kirastream",
             "github.event.workflow_run.event": "push",
-            "github.event.workflow_run.name": "KiraStream CI",
+            "github.event.workflow_run.name": main_title,
+            "github.event.workflow_run.path": ".github/workflows/ci.yml",
             "github.event.workflow_run.conclusion": "success",
         }
+        ios = {"github.event.workflow_run.path": ".github/workflows/ci-ios.yml"}
         cases = [
             ("schedule_main", {"github.event_name": "schedule"}, True),
             ("dispatch_main", {"github.event_name": "workflow_dispatch"}, True),
-            ("signal_push", {"github.event.workflow_run.name": "Delivery signal"}, True),
-            ("ci_push_success", {"github.event.workflow_run.name": "KiraStream CI", "github.event.workflow_run.conclusion": "success"}, True),
-            ("ci_pr_success", {"github.event.workflow_run.name": "KiraStream CI", "github.event.workflow_run.event": "pull_request"}, True),
-            ("ecs_push_success", {"github.event.workflow_run.name": "Deploy Backend to ECS"}, True),
-            ("ios_pr_success", {"github.event.workflow_run.name": "KiraStream iOS CI", "github.event.workflow_run.event": "pull_request", "github.event.workflow_run.conclusion": "success"}, True),
-            ("ios_pr_failure", {"github.event.workflow_run.name": "KiraStream iOS CI", "github.event.workflow_run.event": "pull_request", "github.event.workflow_run.conclusion": "failure"}, True),
-            ("ios_push_failure", {"github.event.workflow_run.name": "KiraStream iOS CI", "github.event.workflow_run.event": "push", "github.event.workflow_run.conclusion": "failure"}, True),
-            ("ios_push_success_skipped", {"github.event.workflow_run.name": "KiraStream iOS CI", "github.event.workflow_run.event": "push", "github.event.workflow_run.conclusion": "success"}, False),
-            ("ios_workflow_dispatch_skipped", {"github.event.workflow_run.name": "KiraStream iOS CI", "github.event.workflow_run.event": "workflow_dispatch", "github.event.workflow_run.conclusion": "failure"}, False),
+            ("signal_push", {"github.event.workflow_run.name": "Delivery signal",
+                             "github.event.workflow_run.path": ".github/workflows/delivery-signal.yml"}, True),
+            ("ci_push_success", {}, True),
+            ("ci_pr_success", {"github.event.workflow_run.event": "pull_request"}, True),
+            ("ecs_push_success", {"github.event.workflow_run.name": "Deploy Backend to ECS",
+                                  "github.event.workflow_run.path": ".github/workflows/deploy-backend.yml"}, True),
+            ("ios_pr_success", {**ios, "github.event.workflow_run.event": "pull_request"}, True),
+            ("ios_pr_failure", {**ios, "github.event.workflow_run.event": "pull_request",
+                                "github.event.workflow_run.conclusion": "failure"}, True),
+            ("ios_push_failure", {**ios, "github.event.workflow_run.conclusion": "failure"}, True),
+            ("ios_push_cancelled", {**ios, "github.event.workflow_run.conclusion": "cancelled"}, True),
+            ("ios_push_dynamic_name_skipped", ios, False),
+            ("ios_push_static_name_skipped", {**ios, "github.event.workflow_run.name": "KiraStream iOS CI"}, False),
+            ("ios_workflow_dispatch_skipped", {**ios, "github.event.workflow_run.event": "workflow_dispatch",
+                                               "github.event.workflow_run.conclusion": "failure"}, False),
             ("fork_rejected", {"github.event.workflow_run.head_repository.full_name": "attacker/kirastream"}, False),
             ("mode_off_rejected", {"vars.DELIVERY_MODE": "off"}, False),
             ("non_main_rejected", {"github.ref": "refs/heads/feat/x"}, False),

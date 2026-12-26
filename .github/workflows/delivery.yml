@@ -10,6 +10,7 @@ permissions:
   contents: read
 jobs:
   coordinate:
+    # Both CI workflows can report "Main <sha>" as workflow_run.name.
     if: >-
       github.repository == 'red060324/kirastream' && github.ref == 'refs/heads/main' &&
       (vars.DELIVERY_MODE == 'observe' || vars.DELIVERY_MODE == 'merge') &&
@@ -17,7 +18,7 @@ jobs:
         (github.event.workflow_run.head_repository.full_name == github.repository &&
          (github.event.workflow_run.event == 'pull_request' ||
           (github.event.workflow_run.event == 'push' &&
-           (github.event.workflow_run.name != 'KiraStream iOS CI' ||
+           (github.event.workflow_run.path != '.github/workflows/ci-ios.yml' ||
             github.event.workflow_run.conclusion != 'success')))))
     concurrency:
       group: trusted-delivery
