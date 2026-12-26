@@ -205,6 +205,8 @@ public final class DomainStorageLayout: @unchecked Sendable {
     private let fm = FileManager.default
     private let lock = NSLock()
     private var streamCaches: [String: LruDiskCache] = [:]
+    private var streamingCaches: [String: StreamingStreamCache] = [:]
+    private var streamingDomainIds: Set<String> = ["anime"]
     private var quotaBytesByDomain: [String: Int64] = [:]
     private let quotaStoreRead: (String) -> Int64?
     private let quotaStoreWrite: (String, Int64) -> Void
@@ -297,8 +299,32 @@ public final class DomainStorageLayout: @unchecked Sendable {
         return cache
     }
 
+    public func streamingStreamCache(domainId: String) -> StreamingStreamCache {
+        let key = sanitizeDomain(domainId)
+        lock.lock()
+        defer { lock.unlock() }
+        streamingDomainIds.insert(key)
+        if let existing = streamingCaches[key] {
+            return existing
+        }
+        let quota = quotaBytesByDomain[key]
+            ?? quotaStoreRead(key).map(StreamCacheQuotaPolicy.clamp)
+            ?? StreamCacheQuotaPolicy.defaultBytes
+        quotaBytesByDomain[key] = quota
+        let cache = StreamingStreamCache(directoryURL: streamCacheDir(domainId: key), maxBytes: quota)
+        streamingCaches[key] = cache
+        return cache
+    }
+
     public func getStreamQuotaBytes(domainId: String) -> Int64 {
-        streamCache(domainId: domainId).currentQuotaBytes()
+        let key = sanitizeDomain(domainId)
+        lock.lock()
+        let isStreaming = streamingDomainIds.contains(key)
+        lock.unlock()
+        if isStreaming {
+            return streamingStreamCache(domainId: key).currentQuotaBytes()
+        }
+        return streamCache(domainId: key).currentQuotaBytes()
     }
 
     public func updateStreamQuotaBytes(domainId: String, maxBytes: Int64) {
@@ -306,10 +332,13 @@ public final class DomainStorageLayout: @unchecked Sendable {
         let clamped = StreamCacheQuotaPolicy.clamp(maxBytes)
         lock.lock()
         quotaBytesByDomain[key] = clamped
+        let isStreaming = streamingDomainIds.contains(key)
         let cache = streamCaches[key]
         lock.unlock()
         quotaStoreWrite(key, clamped)
-        if let cache {
+        if isStreaming {
+            streamingStreamCache(domainId: key).updateQuotaBytes(clamped)
+        } else if let cache {
             cache.updateQuotaBytes(clamped)
         } else {
             streamCache(domainId: key).updateQuotaBytes(clamped)
@@ -343,11 +372,23 @@ public final class DomainStorageLayout: @unchecked Sendable {
 
     @discardableResult
     public func clearTemporaryCache(domainId: String, tier: StorageTierKind) throws -> Int64 {
+        try clearTemporaryCacheDetailed(domainId: domainId, tier: tier).freedBytes
+    }
+
+    public func clearTemporaryCacheDetailed(domainId: String, tier: StorageTierKind) throws -> ClearCacheOutcome {
         switch tier {
         case .userLibrary, .offlineMedia:
             throw DomainStorageError.protectedTier(tier)
         case .streamCache:
-            return streamCache(domainId: domainId).clearAll()
+            let key = sanitizeDomain(domainId)
+            lock.lock()
+            let isStreaming = streamingDomainIds.contains(key)
+            lock.unlock()
+            if isStreaming {
+                return streamingStreamCache(domainId: key).clearAllDetailed()
+            }
+            let freed = streamCache(domainId: key).clearAll()
+            return ClearCacheOutcome(status: "CLEARED", freedBytes: freed)
         case .metaCoverCache:
             let key = sanitizeDomain(domainId)
             let metaRoot = cachesRoot
@@ -361,8 +402,15 @@ public final class DomainStorageLayout: @unchecked Sendable {
             }
             try? fm.createDirectory(at: metaCoverDir(domainId: key), withIntermediateDirectories: true)
             let after = directorySize(metaRoot)
-            return max(before - after, 0)
+            return ClearCacheOutcome(status: "CLEARED", freedBytes: max(before - after, 0))
         }
+    }
+
+    public func clearTemporaryCacheResultJson(domainId: String, tier: StorageTierKind) -> String {
+        guard let outcome = try? clearTemporaryCacheDetailed(domainId: domainId, tier: tier) else {
+            return ClearCacheOutcome(status: "CLEARED", freedBytes: 0).toJsonString()
+        }
+        return outcome.toJsonString()
     }
 
     public func ensureBaseDirectories() {
