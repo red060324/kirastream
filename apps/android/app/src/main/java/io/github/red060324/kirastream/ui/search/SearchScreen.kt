@@ -1,5 +1,8 @@
 package io.github.red060324.kirastream.ui.search
 
+import io.github.red060324.kirastream.core.metrics.OperationResult
+import io.github.red060324.kirastream.diagnostics.InterruptOnExit
+import io.github.red060324.kirastream.diagnostics.afterContentDraw
 import io.github.red060324.kirastream.ui.designsystem.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -99,6 +102,7 @@ fun SearchScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    InterruptOnExit(viewModel, viewModel::leaveSearch)
     var promptBatchIndex by remember { mutableIntStateOf(0) }
     val batchCount = (AI_INSPIRATION_PROMPTS.size / AI_VISIBLE_PROMPT_COUNT).coerceAtLeast(1)
     val visiblePrompts = remember(promptBatchIndex) {
@@ -257,7 +261,10 @@ fun SearchScreen(
                 }
             }
             state.errorMessage != null -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    modifier = Modifier.fillMaxSize().afterContentDraw(state.measurement, OperationResult.FAILURE),
+                    contentAlignment = Alignment.Center,
+                ) {
                     KiraStateView(
                         icon = Icons.Default.Search,
                         title = "检索遇到问题",
@@ -269,6 +276,7 @@ fun SearchScreen(
             }
             state.mode == SearchMode.AI_SEMANTIC && state.aiHits.isNotEmpty() -> {
                 LazyColumn(
+                    modifier = Modifier.afterContentDraw(state.measurement),
                     contentPadding = PaddingValues(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -282,6 +290,7 @@ fun SearchScreen(
             }
             state.mode == SearchMode.KEYWORD && state.items.isNotEmpty() -> {
                 LazyVerticalGrid(
+                    modifier = Modifier.afterContentDraw(state.measurement),
                     columns = GridCells.Fixed(3),
                     contentPadding = PaddingValues(bottom = 24.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -300,7 +309,10 @@ fun SearchScreen(
                 }
             }
             state.hasSearched -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    modifier = Modifier.fillMaxSize().afterContentDraw(state.measurement, OperationResult.EMPTY),
+                    contentAlignment = Alignment.Center,
+                ) {
                     KiraStateView(
                         icon = Icons.Default.Search,
                         title = "未找到匹配番剧",

@@ -11,7 +11,11 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.test.platform.app.InstrumentationRegistry
+import io.github.red060324.kirastream.core.metrics.OperationResult
+import io.github.red060324.kirastream.diagnostics.Feature
+import io.github.red060324.kirastream.diagnostics.FeatureTimings
 import io.github.red060324.kirastream.music.domain.AudioTrack
 import io.github.red060324.kirastream.music.domain.AudioTrackKey
 import io.github.red060324.kirastream.music.domain.SourceProviderId
@@ -167,6 +171,21 @@ class M3BilibiliFmp4PlaybackTest {
             extra = mapOf("bvid" to "BV1avdfmp4"),
         )
 
+        val timings = FeatureTimings()
+        fun observe(player: ExoPlayer, expectedId: String): CountDownLatch {
+            val advancement = CountDownLatch(1)
+            val sample = timings.begin(Feature.AUDIO)!!
+            player.addAnalyticsListener(object : AnalyticsListener {
+                override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
+                    if (!eventTime.belongsToAudioItem(expectedId)) return
+                    sample.finish(OperationResult.SUCCESS)
+                    player.removeAnalyticsListener(this)
+                    advancement.countDown()
+                }
+            })
+            return advancement
+        }
+
         val mainHandler = Handler(Looper.getMainLooper())
         val exceptions = CopyOnWriteArrayList<PlaybackException>()
         var playerRef: ExoPlayer? = null
@@ -176,10 +195,12 @@ class M3BilibiliFmp4PlaybackTest {
                 val readyLatch = CountDownLatch(1)
                 val seekReadyLatch = CountDownLatch(1)
                 val seeking = AtomicBoolean(false)
+                lateinit var advanced: CountDownLatch
 
                 mainHandler.post {
                     val player = ExoPlayer.Builder(appContext).build()
                     playerRef = player
+                    advanced = observe(player, "avd-fmp4-1")
                     player.addListener(object : Player.Listener {
                         override fun onPlaybackStateChanged(playbackState: Int) {
                             if (playbackState == Player.STATE_READY) {
@@ -219,6 +240,7 @@ class M3BilibiliFmp4PlaybackTest {
 
                 assertTrue("fMP4 timed out waiting for STATE_READY", readyLatch.await(15, TimeUnit.SECONDS))
                 assertTrue("Unexpected PlaybackException on fMP4: $exceptions", exceptions.isEmpty())
+                assertTrue("Matching audio period on fMP4", advanced.await(5, TimeUnit.SECONDS))
 
                 var audioSelected = false
                 var durationMs = 0L
@@ -264,10 +286,12 @@ class M3BilibiliFmp4PlaybackTest {
 
             // Part 2: Local offline .m4a via KiraMusicService.buildMediaSource(..., isOfflineLocalFile = true)
             val offlineReadyLatch = CountDownLatch(1)
+            lateinit var localAdvanced: CountDownLatch
             mainHandler.post {
                 val p = playerRef!!
                 p.stop()
                 p.clearMediaItems()
+                localAdvanced = observe(p, "avd-offline-m4a")
                 p.addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         if (playbackState == Player.STATE_READY) {
@@ -299,6 +323,9 @@ class M3BilibiliFmp4PlaybackTest {
             assertTrue("Local .m4a timed out waiting for STATE_READY", offlineReadyLatch.await(15, TimeUnit.SECONDS))
             assertTrue("Unexpected PlaybackException on local .m4a: $exceptions", exceptions.isEmpty())
 
+            assertTrue("Matching audio period offline", localAdvanced.await(5, TimeUnit.SECONDS))
+            assertEquals(2, timings.snapshot().size)
+            android.util.Log.i("KiraStreamTest", "Local audio callbacks, newest first: ${timings.snapshot()}")
             var offlineAudioSelected = false
             var offlineDuration = 0L
             val offlineCheck = CountDownLatch(1)

@@ -58,6 +58,11 @@ import io.github.red060324.kirastream.data.remote.WatchPartyClient
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.data.update.AppUpdater
+import io.github.red060324.kirastream.diagnostics.ActivityStart
+import io.github.red060324.kirastream.diagnostics.Feature
+import io.github.red060324.kirastream.diagnostics.FeatureTimings
+import io.github.red060324.kirastream.diagnostics.afterContentDraw
+import io.github.red060324.kirastream.diagnostics.rememberPageTimings
 import io.github.red060324.kirastream.domain.model.AnimeDomainId
 import io.github.red060324.kirastream.domain.repository.AiRepository
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
@@ -121,6 +126,7 @@ fun KiraNavGraph(
     onConsumeWatchRoomCode: () -> Unit = {},
     pendingMusicRestoreSeq: Long = 0L,
     onConsumeMusicRestore: () -> Unit = {},
+    activityStart: ActivityStart? = null,
     onApiBaseUrlChanged: () -> Unit,
 ) {
     val navController = rememberNavController()
@@ -209,9 +215,18 @@ fun KiraNavGraph(
         measuredMiniPlayerHeight
     }
 
+    val firstOpen = remember(activityStart) {
+        activityStart?.let {
+            app?.featureTimings?.firstOpen(it.startedMs, it.launcher, it.restored, startDestination == "onboarding")
+        }
+    }
+    val pages = rememberPageTimings(navController, app?.featureTimings, firstOpen)
+
     val launchPlayback: (PlaybackLaunchPayload) -> Unit = { payload ->
-        val sessionId = PlaybackSessionStore.put(payload)
-        navController.navigate("player/$sessionId")
+        pages.navigate(Feature.VIDEO) {
+            val sessionId = PlaybackSessionStore.put(payload)
+            navController.navigate("player/$sessionId")
+        }
     }
 
     fun selectTopLevelTab(
@@ -237,6 +252,14 @@ fun KiraNavGraph(
             }
             launchSingleTop = true
             restoreState = true
+        }
+    }
+
+    fun onTabClick(route: String, feature: Feature) {
+        if (navController.currentDestination?.route == route) {
+            selectTopLevelTab(route)
+        } else {
+            pages.navigate(feature) { selectTopLevelTab(route) }
         }
     }
 
@@ -283,7 +306,7 @@ fun KiraNavGraph(
                 ) {
                     NavigationBarItem(
                         selected = currentRoute == "anime",
-                        onClick = { selectTopLevelTab("anime") },
+                        onClick = { onTabClick("anime", Feature.TAB_ANIME) },
                         icon = {
                             Icon(
                                 if (currentRoute == "anime") Icons.Filled.Movie else Icons.Outlined.Movie,
@@ -295,7 +318,7 @@ fun KiraNavGraph(
                     )
                     NavigationBarItem(
                         selected = currentRoute == "music",
-                        onClick = { selectTopLevelTab("music") },
+                        onClick = { onTabClick("music", Feature.TAB_MUSIC) },
                         icon = {
                             Icon(
                                 if (currentRoute == "music") Icons.Filled.LibraryMusic else Icons.Outlined.LibraryMusic,
@@ -307,7 +330,7 @@ fun KiraNavGraph(
                     )
                     NavigationBarItem(
                         selected = currentRoute == "library",
-                        onClick = { selectTopLevelTab("library") },
+                        onClick = { onTabClick("library", Feature.TAB_LIBRARY) },
                         icon = {
                             Icon(
                                 if (currentRoute == "library") Icons.Filled.CollectionsBookmark else Icons.Outlined.CollectionsBookmark,
@@ -319,7 +342,7 @@ fun KiraNavGraph(
                     )
                     NavigationBarItem(
                         selected = currentRoute == "profile",
-                        onClick = { selectTopLevelTab("profile") },
+                        onClick = { onTabClick("profile", Feature.TAB_PROFILE) },
                         icon = {
                             Icon(
                                 if (currentRoute == "profile") Icons.Filled.Person else Icons.Outlined.Person,
@@ -338,7 +361,7 @@ fun KiraNavGraph(
             .windowInsetsPadding(ScaffoldDefaults.contentWindowInsets.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
             .padding(bottom = effectiveBarHeight)
         val posters = remember { PosterSession() }
-        fun openDetail(id: Long) {
+        fun openDetail(id: Long) = pages.navigate(Feature.DETAIL) {
             val source = posters.take(id)
             navController.navigate("detail/$id")
             navController.currentBackStackEntry?.savedStateHandle?.set("posterSource", source)
@@ -355,8 +378,9 @@ fun KiraNavGraph(
                         navController = navController,
                         startDestination = startDestination,
                     ) {
-                        composable("onboarding") {
+                        composable("onboarding") { entry ->
                             RuleOnboardingScreen(
+                                startup = pages.forEntry(entry, Feature.INTRO),
                                 settingsStore = settingsStore,
                                 ruleStore = ruleStore,
                                 ruleEngine = ruleEngine,
@@ -375,7 +399,7 @@ fun KiraNavGraph(
                                 },
                             )
                         }
-                        composable("anime") {
+                        composable("anime") { entry ->
                             val popVm: PopularViewModel = viewModel(factory = PopularViewModel.factory(catalogRepository))
                             val calVm: CalendarViewModel = viewModel(
                                 factory = CalendarViewModel.factory(
@@ -388,8 +412,9 @@ fun KiraNavGraph(
                                 LocalMotion provides (motion to this),
                                 LocalDomainImageLoader provides app?.animeImageLoader,
                             ) {
-                                Box(tabModifier) {
+                                Box(tabModifier.afterContentDraw(pages.forEntry(entry, Feature.TAB_ANIME))) {
                                     AnimeHubScreen(
+                                        startup = pages.forEntry(entry, Feature.HOME),
                                         popularViewModel = popVm,
                                         calendarViewModel = calVm,
                                         installedRulesCount = installedRules.size,
@@ -405,9 +430,9 @@ fun KiraNavGraph(
                                 }
                             }
                         }
-                        composable("music") {
+                        composable("music") { entry ->
                             CompositionLocalProvider(LocalDomainImageLoader provides app?.musicImageLoader) {
-                                Box(tabModifier) {
+                                Box(tabModifier.afterContentDraw(pages.forEntry(entry, Feature.TAB_MUSIC))) {
                                     if (app != null) {
                                         MusicHubScreen(
                                             catalogService = app.musicCatalogService,
@@ -431,6 +456,7 @@ fun KiraNavGraph(
                             }
                         }
                         musicSearchRoute(
+                            timings = app?.featureTimings,
                             catalogService = app?.musicCatalogService,
                             scriptStore = app?.lxScriptStore,
                             playlistStore = app?.musicPlaylistStore,
@@ -543,12 +569,12 @@ fun KiraNavGraph(
                                 }
                             }
                         }
-                        composable("library") {
+                        composable("library") { entry ->
                             CompositionLocalProvider(
                                 LocalMotion provides (motion to this),
                                 LocalDomainImageLoader provides app?.animeImageLoader,
                             ) {
-                                Box(tabModifier) {
+                                Box(tabModifier.afterContentDraw(pages.forEntry(entry, Feature.TAB_LIBRARY))) {
                                     LibraryHubScreen(
                                         libraryStore = libraryStore,
                                         offlineManager = app?.animeOfflineManager,
@@ -569,8 +595,8 @@ fun KiraNavGraph(
                                 }
                             }
                         }
-                        composable("profile") {
-                            Box(tabModifier) {
+                        composable("profile") { entry ->
+                            Box(tabModifier.afterContentDraw(pages.forEntry(entry, Feature.TAB_PROFILE))) {
                                 SettingsScreen(
                                     settingsStore = settingsStore,
                                     ruleStore = ruleStore,
@@ -592,7 +618,7 @@ fun KiraNavGraph(
                             val rawMode = entry.arguments?.getString("mode").orEmpty()
                             val startMode = if (rawMode == "keyword") SearchMode.KEYWORD else SearchMode.AI_SEMANTIC
                             val vm: SearchViewModel = viewModel(
-                                factory = SearchViewModel.factory(catalogRepository, aiRepository),
+                                factory = SearchViewModel.factory(catalogRepository, aiRepository, app?.featureTimings),
                             )
                             CompositionLocalProvider(LocalMotion provides (motion to this)) {
                                 SearchScreen(
@@ -623,6 +649,7 @@ fun KiraNavGraph(
                             val key = entry.arguments?.getString("section").orEmpty()
                             val sub = SettingsSubRoute.entries.firstOrNull { it.routeKey == key } ?: SettingsSubRoute.PLAYER
                             SettingsDetailSubScreen(
+                                timings = app?.featureTimings,
                                 subRoute = sub,
                                 settingsStore = settingsStore,
                                 catalogTtlCache = catalogTtlCache,
@@ -659,6 +686,7 @@ fun KiraNavGraph(
                             )
                             CompositionLocalProvider(LocalMotion provides (motion to this)) {
                                 DetailScreen(
+                                    measurement = pages.forEntry(entry, Feature.DETAIL),
                                     seed = entry.savedStateHandle.get<PosterSeed>("posterSource")?.takeIf { it.id == bgmId },
                                     viewModel = vm,
                                     ruleStore = ruleStore,
@@ -699,6 +727,7 @@ fun KiraNavGraph(
                             val sessionId = entry.arguments?.getString("sessionId").orEmpty()
                             val payload = remember(sessionId) { PlaybackSessionStore.get(sessionId) ?: PlaybackLaunchPayload() }
                             PlayerScreen(
+                                startMeasurement = pages.forEntry(entry, Feature.VIDEO),
                                 payload = payload,
                                 adBlockerEnabled = settings.adBlockerEnabled,
                                 meteredPrefetchSaverEnabled = settings.meteredPrefetchSaverEnabled,
@@ -820,13 +849,14 @@ internal fun NavGraphBuilder.musicSearchRoute(
     onBack: () -> Unit,
     resolutionPipeline: io.github.red060324.kirastream.music.provider.AudioResolutionPipeline? = null,
     oneClickUseCase: io.github.red060324.kirastream.music.provider.OneClickRecommendedSourceUseCase? = null,
+    timings: FeatureTimings? = null,
 ) {
     composable("music_search") {
         if (catalogService != null && scriptStore != null && playlistStore != null &&
             offlineManager != null && controller != null
         ) {
             val vm: MusicSearchViewModel = viewModel(
-                factory = MusicSearchViewModel.factory(catalogService),
+                factory = MusicSearchViewModel.factory(catalogService, timings),
             )
             val content: @Composable () -> Unit = {
                 MusicSearchScreen(
