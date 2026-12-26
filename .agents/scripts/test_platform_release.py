@@ -128,10 +128,9 @@ class PlatformReleaseHelpersTest(unittest.TestCase):
             self.assertTrue(pr.check_protected_environment(pr.REPO, "ios-production"))
 
     def test_target_readiness_on_main_and_synthetic_trees(self):
-        # Current main: ios ready; macos, windows, web fail-fast
+        # Current repo: ios and macos ready; windows and web fail-fast
         self.assertTrue(pr.check_target_readiness("ios", REPO_ROOT))
-        with self.assertRaisesRegex(ValueError, "desktop-macos"):
-            pr.check_target_readiness("macos", REPO_ROOT)
+        self.assertTrue(pr.check_target_readiness("macos", REPO_ROOT))
         with self.assertRaisesRegex(ValueError, "desktop-windows"):
             pr.check_target_readiness("windows", REPO_ROOT)
         with self.assertRaisesRegex(ValueError, "apps/web/package.json"):
@@ -144,7 +143,9 @@ class PlatformReleaseHelpersTest(unittest.TestCase):
             (root / "apps/ios/project.yml").write_text("name: KiraStreamIOS\n")
             with self.assertRaisesRegex(ValueError, "shared-ios"):
                 pr.check_target_readiness("ios", root)
-            # macOS synthetic ready
+            # macOS missing desktop-macos vs synthetic ready
+            with self.assertRaisesRegex(ValueError, "desktop-macos"):
+                pr.check_target_readiness("macos", root)
             (root / "apps/android/desktop-macos").mkdir(parents=True)
             (root / "apps/android/desktop-macos/build.gradle.kts").write_text("// macos\n")
             self.assertTrue(pr.check_target_readiness("macos", root))

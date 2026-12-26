@@ -1,0 +1,33 @@
+# Isolated Probe: macOS Native Swift + C JNI Bridge via CommandLineTools (No Xcode)
+Date: 2026-12-24
+Environment: macOS 26.6.2 arm64, Apple Swift 6.3.3 (CommandLineTools), clang, OpenJDK 17.0.21.1, isolated scratch directory
+
+## 1. Native Compilation & Linkage (Without Full Xcode)
+Commands:
+  swiftc -emit-library -target arm64-apple-macosx13.0 \
+    -framework AppKit -framework AVFoundation -framework MediaPlayer -framework WebKit \
+    -o libkira_swift_core.dylib Bridge.swift
+  clang -shared -arch arm64 -mmacosx-version-min=13.0 \
+    -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/darwin" \
+    jni_glue.c -L. -lkira_swift_core -Wl,-rpath,@loader_path \
+    -o libkira_jni_bridge.dylib
+Output artifacts:
+- `libkira_swift_core.dylib`: 56 KB (links only `/System/Library/Frameworks/{AppKit,AVFoundation,MediaPlayer,WebKit,CoreVideo,Foundation}` and `/usr/lib/*`, zero Homebrew/machine-local dependencies)
+- `libkira_jni_bridge.dylib`: 33 KB (uses `@loader_path` rpath)
+
+## 2. Negative Control (Falsification of Threading Assumption)
+Input: Invoke `WKWebViewConfiguration()` directly on JVM `JavaMain` thread (Thread 2, non-main pthread).
+Actual Observation:
+- `MPNowPlayingInfoCenter.default()`, `MPRemoteCommandCenter.shared()`, `AVURLAsset(headers)`, `AVPlayerItemVideoOutput(32BGRA)` succeeded on Thread 2.
+- `WKWebViewConfiguration()` immediately crashed with `Signal 5 (SIGTRAP)` at `WebKit::runInitializationCode -> -[WKWebViewConfiguration init]`, proving WebKit enforces macOS main thread (Thread 0) initialization.
+
+## 3. Positive Verification (Main-Thread Dispatch Guard)
+Input:
+- Call `kira_macos_probe_media()`: sets `MPNowPlayingInfoCenter.default().nowPlayingInfo`, enables `MPRemoteCommandCenter.shared().playCommand`, constructs `AVURLAsset` with custom HTTP headers + `AVPlayerItem` + `AVPlayerItemVideoOutput(kCVPixelFormatType_32BGRA)` + `AVPlayer`.
+- Initialize AWT (`Toolkit.getDefaultToolkit()`, `EventQueue.invokeAndWait`) so macOS Thread 0 runloop is active, then call `kira_macos_probe_webkit_on_main()` dispatching `WKWebViewConfiguration()` via `DispatchQueue.main.sync`.
+Actual Observation:
+- Exit code 0
+- stdout:
+  JNI_MEDIA_PROBE=42
+  JNI_WEBKIT_MAIN_PROBE=101
+- Confirms zero-Xcode CommandLineTools toolchain can build and run a thin macOS native bridge from JVM for AVFoundation, MediaPlayer (Now Playing), and main-thread-dispatched WKWebView.

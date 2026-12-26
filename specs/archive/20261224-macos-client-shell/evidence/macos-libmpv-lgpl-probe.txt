@@ -1,0 +1,48 @@
+# Isolated Probe: macOS ARM64 LGPL libmpv (media-kit/libmpv-darwin-build v0.7.3) via JNA & FFmpeg License Audit
+Date: 2026-12-25
+Environment: macOS 26.6.2 arm64, OpenJDK 17.0.21.1, JNA 5.15.0, Apple clang (CommandLineTools), isolated scratch project
+
+## 1. Pinned LGPL Artifact & All-18-Dylib Audit
+- Source: https://github.com/media-kit/libmpv-darwin-build/releases/tag/v0.7.3
+- Asset: `libmpv-libs_v0.7.3_macos-arm64-video-full.tar.gz`
+- Compressed Size: 9.81 MB
+- SHA-256: `9bb168ec908b4801f4231f411e3278a0aea644a2b03ce375c880d2813ab7f949`
+- Uncompressed Size: 24 MB (18 `.dylib` files: `libmpv`, `libavcodec`, `libavformat`, `libavfilter`, `libavutil`, `libswscale`, `libswresample`, `libass`, `libdav1d`, `libfreetype`, `libfribidi`, `libharfbuzz`, `libmbedtls`, `libmbedx509`, `libmbedcrypto`, `libpng16`, `libuchardet`, `libxml2`)
+- Per-dylib Binary Audit across ALL 18 `.dylib`s (`lipo -archs`, `vtool -show-build`, `otool -L`, `otool -l`):
+  - Architecture: ALL 18/18 are `arm64` (thin Mach-O).
+  - Minimum OS: ALL 18/18 report `minos 11.0` (compatible with `LSMinimumSystemVersion=13.0`).
+  - External Linkage (`otool -L`): ALL 18/18 reference ONLY `/usr/lib/`, `/System/Library/`, and `@rpath/*.dylib` (`bad_deps=[]` on all 18; zero `/opt/homebrew` or `/Users/` paths).
+  - Packaging Trap Caught (`otool -l` `LC_RPATH` across all 18):
+    - `libmpv.dylib` had 3 `/nix/store/...` `LC_RPATH` entries and NO `@loader_path`.
+    - `libfreetype.dylib` had 2 `/nix/store/...` `LC_RPATH` entries and NO `@loader_path`.
+    - 14 other `.dylib`s (`libavcodec`, `libavformat`, `libavfilter`, `libavutil`, `libswscale`, `libswresample`, `libass`, `libdav1d`, `libfribidi`, `libharfbuzz`, `libmbedcrypto`, `libpng16`, `libuchardet`, `libxml2`) had empty `LC_RPATH` (`[]`), causing direct `dlopen(libavcodec.dylib)` to fail with `Reason: no LC_RPATH's found`.
+    - Only `libmbedtls.dylib` and `libmbedx509.dylib` already carried `@loader_path/`.
+  - Verified Fix across ALL 18 `.dylib`s: stripping all `/nix/store*` `LC_RPATH`s, ensuring `@loader_path` on all 18 `.dylib`s via `install_name_tool`, and ad-hoc re-signing (`codesign --force --sign -`) made all 18 `.dylib`s carry `@loader_path` only and allowed zero-env-var direct `dlopen` of `libmpv.dylib`, `libavutil.dylib`, `libavcodec.dylib`, `libavformat.dylib`, and `libswscale.dylib`.
+- Contrast with Homebrew `mpv` (`brew info mpv`): Homebrew's formula is licensed `GPL-2.0-or-later AND LGPL-2.1-or-later` and links GPL `ffmpeg`, so Homebrew `mpv` MUST NOT be bundled into MIT-licensed KiraStream distributions.
+
+## 2. Direct FFmpeg & mpv Runtime License / Configuration Introspection
+- Direct `dlopen` introspection on the patched 18-dylib set (zero `DYLD_LIBRARY_PATH`):
+  - `avutil_license` = `LGPL version 3 or later`
+  - `avcodec_license` = `LGPL version 3 or later`
+  - `avformat_license` = `LGPL version 3 or later`
+  - `swscale_license` = `LGPL version 3 or later`
+  - `av*_configuration` includes `--enable-shared --enable-mbedtls --enable-version3 --enable-videotoolbox --enable-audiotoolbox --enable-libdav1d` and contains **ZERO `--enable-gpl` and ZERO `--enable-nonfree`** (`ZERO_GPL_OR_NONFREE_IN_FFMPEG`).
+  - Note: FFmpeg is **LGPLv3+** (not LGPLv2.1+) because `--enable-mbedtls` (Apache-2.0) requires `--enable-version3`. Thus the loose replaceable `.dylib` distribution MUST ship `LGPL-2.1.txt` (for `libmpv`), `LGPL-3.0.txt` (for FFmpeg 6.0), and `THIRD_PARTY_NOTICES.txt` (covering Apache-2.0 `mbedtls` and sibling libraries), and runtime smoke checks MUST verify BOTH `mpv-configuration` (`-Dgpl=false`, zero `-Dgpl=true`) AND `avcodec_license()`/`avcodec_configuration()` (starts with `LGPL`, zero `--enable-gpl`/`--enable-nonfree`).
+
+## 3. Live JNA Dual-Instance & SW Render Context Verification
+- `setlocale(LC_NUMERIC=4, "C")` via JNA `libc` returned `"C"`.
+- `Native.load(<canonicalAbsPath>/libmpv.dylib, LibMpv::class.java)` succeeded without `DYLD_LIBRARY_PATH`.
+- Runtime properties read from `libmpv`:
+  - `mpv-version`: `mpv 0.36.0`
+  - `ffmpeg-version`: `6.0`
+  - `mpv-configuration`: `-Dgpl=false -Dcplayer=false -Dlibmpv=true ... -Dcoreaudio=enabled ... -Dvideotoolbox-gl=enabled ...` (verified contains `-Dgpl=false`, ZERO `-Dgpl=true`).
+- Audio instance (`vid=no`, `ao=null` headless): loaded synthetic 0.5s 44.1 kHz WAV over `127.0.0.1` HTTP 206 loopback -> `MPV_AUDIO_206_DURATION_SEC=0.5`.
+- Video instance (`vo=libmpv`, `hwdec=auto-copy`, real synthetic 320x240 bright-red H.264 `.mp4` generated via `AVAssetWriter` with input `B=20,G=40,R=220`):
+  - `SW_CREATE_RC=0`, `UPDATE_FLAGS=1`, `RENDER_RC=0`
+  - `HWDEC=videotoolbox-copy`, `CODEC=h264`
+  - `CENTER_BGR0=(B=24,G=22,R=205,X=255)` (accurate BGRA byte order, zero RB inversion), `NONZERO_BYTES=307200` (full 320x240x4 frame).
+- Deadlock-free dual-instance teardown (`callback=null -> mpv_render_context_free -> mpv_wakeup -> mpv_terminate_destroy`) completed cleanly (`MPV_DUAL_INSTANCE_TEARDOWN=OK`).
+
+## 4. Scope Boundary
+- Verified: all 18 `.dylib` architectures/minos/linkage/RPATH patching, direct `mpv` + FFmpeg runtime license & configure flags (`mpv` `-Dgpl=false` + FFmpeg `LGPL version 3 or later` zero `--enable-gpl`/`--enable-nonfree`), headless `ao=null` audio HTTP 206 decode, real H.264 `.mp4` `videotoolbox-copy` -> `SW "bgr0"` non-zero accurate BGRA pixel frame render, and dual-instance teardown.
+- NOT yet verified here (implementation-stage gates `V-5.a` / `V-11.a` / `V-12.a`, none overturning the unified `libmpv` architecture since `DesktopVideoPlayerPort` encapsulates `SW` vs `GL/Metal`): sustained 1080p/4K 60fps & 10-bit anime CPU/frame-rate baseline; real `ao=coreaudio` speaker output & Compose/AWT + `setlocale(LC_NUMERIC, "C")` coexistence; and bundling all 18 `.dylib`s + `JNA` + `sqlite-jdbc` + custom `jlink` modules into a signed `jpackage` `.app`/`.dmg`.

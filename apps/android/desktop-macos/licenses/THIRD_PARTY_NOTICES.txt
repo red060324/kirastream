@@ -1,0 +1,42 @@
+KiraStream macOS Desktop — Third-Party Software & Corresponding Source Notices
+===============================================================================
+
+KiraStream itself is licensed under the MIT License.
+This macOS Apple Silicon (arm64) distribution bundles the following dynamically linked
+third-party native libraries as loose, user-replaceable `.dylib` files under
+`KiraStream.app/Contents/app/resources/libmpv/`:
+
+1. Prebuilt macOS arm64 Bundle Provenance & Corresponding Source
+   - Release: media-kit/libmpv-darwin-build v0.7.3
+   - Asset: libmpv-libs_v0.7.3_macos-arm64-video-full.tar.gz
+   - SHA-256: 9bb168ec908b4801f4231f411e3278a0aea644a2b03ce375c880d2813ab7f949
+   - Build Recipes & Corresponding Source:
+     https://github.com/media-kit/libmpv-darwin-build/releases/tag/v0.7.3
+
+2. Included Native Libraries & Licenses
+   - libmpv (mpv 0.36.0, configured with -Dgpl=false): LGPL-2.1-or-later (see LGPL-2.1.txt)
+     Upstream source: https://github.com/mpv-player/mpv
+   - FFmpeg 6.0 (libavcodec, libavformat, libavfilter, libavutil, libswscale, libswresample;
+     configured with --enable-mbedtls --enable-version3, zero --enable-gpl/--enable-nonfree):
+     LGPL-3.0-or-later (see LGPL-3.0.txt)
+     Upstream source: https://ffmpeg.org/download.html
+   - Mbed TLS (libmbedtls, libmbedx509, libmbedcrypto): Apache-2.0
+   - libass: ISC
+   - libdav1d: BSD-2-Clause
+   - libfreetype: FTL / GPL-2.0-or-later (used under FTL)
+   - libfribidi: LGPL-2.1-or-later (see LGPL-2.1.txt)
+   - libharfbuzz: MIT
+   - libpng16: libpng-2.0
+   - libuchardet: MPL-1.1 / GPL-2.0-or-later / LGPL-2.1-or-later (used under MPL-1.1 / LGPL-2.1)
+   - libxml2: MIT
+   - quickjs-kt (dokar3/quickjs-kt 1.0.0-alpha13): MIT / Apache-2.0
+   - sqlite-jdbc (xerial/sqlite-jdbc 3.49.1.0): Apache-2.0 (SQLite: Public Domain)
+   - JNA (java-native-access/jna 5.15.0): Apache-2.0 / LGPL-2.1-or-later
+
+3. Replacing Dynamically Linked Libraries on macOS Apple Silicon (arm64)
+   Apple Silicon macOS requires Mach-O binaries and `.app` bundles to carry a valid code
+   signature. After replacing any `.dylib` inside:
+     `KiraStream.app/Contents/app/resources/libmpv/`
+   re-apply an ad-hoc signature to the replaced `.dylib` and `.app` bundle before launching:
+     `codesign --force --sign - KiraStream.app/Contents/app/resources/libmpv/*.dylib`
+     `codesign --force --deep --sign - KiraStream.app`
