@@ -473,7 +473,7 @@ class MusicCryptoAndOfflineIosTest {
                 )
                 offlineStore.upsert(
                     OfflineDownloadItem(
-                        id = "music:ios_off_1",
+                        id = MusicOfflineManager.itemIdFor(offTrack.key),
                         domainId = MusicDomainId,
                         groupId = "wy",
                         groupTitle = "WY",
