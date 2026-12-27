@@ -17,7 +17,7 @@ struct KiraIOSCoreTests {
 
     // MARK: - V-2.a: Pure Swift boundary scan
 
-    @Test("V-2.a: KiraIOSCore has zero UIKit, KiraStreamKit, or AVAudioSession imports")
+    @Test("V-19.a: KiraIOSCore has zero UIKit, KiraStreamKit, AVAudioSession, AVKit, WebKit, or SwiftUI imports")
     func boundary_zeroUIKitKiraStreamKitOrAVAudioSessionImports() throws {
         let packageRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // KiraIOSCoreTests
@@ -26,7 +26,16 @@ struct KiraIOSCoreTests {
         let sourcesDir = packageRoot.appendingPathComponent("Sources", isDirectory: true)
         let enumerator = FileManager.default.enumerator(at: sourcesDir, includingPropertiesForKeys: nil)
         var scannedCount = 0
-        let forbiddenTokens = ["import UIKit", "import KiraStreamKit", "AVAudioSession"]
+        let forbiddenTokens = [
+            "import UIKit",
+            "import KiraStreamKit",
+            "AVAudioSession",
+            "import AVKit",
+            "import WebKit",
+            "import SwiftUI",
+            "WKWebView",
+            "AVPictureInPictureController",
+        ]
         while let fileURL = enumerator?.nextObject() as? URL {
             guard fileURL.pathExtension == "swift" else { continue }
             scannedCount += 1
@@ -38,7 +47,7 @@ struct KiraIOSCoreTests {
                 )
             }
         }
-        #expect(scannedCount >= 6)
+        #expect(scannedCount >= 12)
     }
 
     // MARK: - V-6.a: Libxml2HtmlParser isolation, malformed HTML & self-hidden challenge
@@ -229,6 +238,15 @@ struct KiraIOSCoreTests {
             #expect(group.wait(timeout: .now() + 20) == .success)
             #expect(errors.isEmpty)
             #expect(try store.loadAllOfflineItems().count == 1 + 16 * 25)
+
+            store.close()
+            store.close()
+            #expect(throws: SQLiteLocalStoreError.openFailed("Database closed")) {
+                try store.loadAllOfflineItems()
+            }
+            let reopened = try SQLiteLocalStore(path: dbPath)
+            defer { reopened.close() }
+            #expect(try reopened.loadAllOfflineItems().count == 1 + 16 * 25)
         }
     }
 
