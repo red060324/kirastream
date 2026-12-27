@@ -25,18 +25,22 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import okio.Path.Companion.toOkioPath
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 
 @OptIn(UnstableApi::class)
 interface Media3DownloadGateway {
@@ -100,6 +104,7 @@ data class AnimeEpisodeDownloadRequest(
  * - Mandatory copy of local `file:///` rewritten playlists into persistent `filesDir/offline/anime/manifests/`.
  * - Safe async deletion: Media3-enqueued tasks wait for [onDownloadRemoved] before wiping manifest & Room;
  *   in-progress `QUEUED`/`RESOLVING` tasks cancel sniffing with a cancellation barrier to prevent zombie writes.
+ * - Cold-read reconciliation (`ensureReconciled`) converges orphaned blank-URI rows without initializing Media3.
  */
 @OptIn(UnstableApi::class)
 class AnimeOfflineManager(
@@ -115,15 +120,85 @@ class AnimeOfflineManager(
     override val domainId: DomainId = AnimeDomainId
 
     private val queueMutex = Mutex()
+    private val reconcileMutex = Mutex()
     private val pendingRequests = ConcurrentHashMap<String, AnimeEpisodeDownloadRequest>()
+    private val pendingOrder = CopyOnWriteArrayList<String>()
     private val activeResolveJobs = ConcurrentHashMap<String, Job>()
     private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
+    private val pausedIds = ConcurrentHashMap.newKeySet<String>()
     private val pendingMedia3Removals = ConcurrentHashMap.newKeySet<String>()
+
+    @Volatile
+    private var reconciled = false
 
     private val _serviceNotice = MutableStateFlow<String?>(null)
     val serviceNotice: StateFlow<String?> = _serviceNotice.asStateFlow()
 
     private var workerJob: Job? = null
+
+    /**
+     * Reconciles orphaned pre-Media3 anime rows (blank `requestUri` with no live in-memory request)
+     * into [DownloadState.FAILED] once per manager instance. Never touches [gateway] (preserving
+     * lazy Media3 initialization) and never touches other domains or handed-off Media3 rows.
+     */
+    suspend fun ensureReconciled() {
+        if (reconciled) return
+        withContext(Dispatchers.IO) {
+            reconcileMutex.withLock {
+                if (reconciled) return@withLock
+                reconcileOrphanedPendingRowsLocked()
+                reconciled = true
+            }
+        }
+    }
+
+    private suspend fun reconcileOrphanedPendingRowsLocked() {
+        val animeItems = store.observeAll(AnimeDomainId).first()
+        for (item in animeItems) {
+            if (pendingRequests.containsKey(item.id) ||
+                activeResolveJobs.containsKey(item.id) ||
+                item.id in cancelledIds
+            ) {
+                continue
+            }
+            val payload = decodePayload(item.localRef)
+            if (payload != null && payload.requestUri.isNotBlank()) {
+                continue
+            }
+            if (item.state == DownloadState.QUEUED ||
+                item.state == DownloadState.RESOLVING ||
+                item.state == DownloadState.PAUSED
+            ) {
+                val latest = store.findById(item.id) ?: continue
+                if (pendingRequests.containsKey(latest.id) ||
+                    activeResolveJobs.containsKey(latest.id) ||
+                    latest.id in cancelledIds
+                ) {
+                    continue
+                }
+                val latestPayload = decodePayload(latest.localRef)
+                if (latestPayload != null && latestPayload.requestUri.isNotBlank()) {
+                    continue
+                }
+                if (DownloadStatePolicy.canTransition(latest.state, DownloadState.FAILED)) {
+                    store.upsert(
+                        latest.copy(
+                            state = DownloadState.FAILED,
+                            errorReason = ORPHANED_RESOLVE_ERROR_MESSAGE,
+                            updatedAtEpochMs = currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun canRetryOrResume(item: OfflineDownloadItem): Boolean {
+        if (item.domainId != AnimeDomainId) return false
+        val payload = decodePayload(item.localRef)
+        if (payload != null && payload.requestUri.isNotBlank()) return true
+        return pendingRequests.containsKey(item.id)
+    }
 
     fun observeAllAnimeDownloads(): Flow<List<OfflineDownloadItem>> = store.observeAll(AnimeDomainId)
 
@@ -136,6 +211,7 @@ class AnimeOfflineManager(
     }
 
     suspend fun enqueueEpisodes(requests: List<AnimeEpisodeDownloadRequest>): Int {
+        ensureReconciled()
         var added = 0
         for (req in requests) {
             val id = buildDownloadId(req.bgmId, req.episodeId)
@@ -144,8 +220,10 @@ class AnimeOfflineManager(
                 continue
             }
             cancelledIds.remove(id)
+            pausedIds.remove(id)
             pendingMedia3Removals.remove(id)
             pendingRequests[id] = req
+            if (!pendingOrder.contains(id)) pendingOrder.add(id)
 
             val initialPayload = AnimeOfflinePayload(
                 bgmId = req.bgmId,
@@ -186,16 +264,16 @@ class AnimeOfflineManager(
     }
 
     override suspend fun enqueue(item: OfflineDownloadItem): Boolean {
+        ensureReconciled()
         val existing = store.findById(item.id)
         if (existing != null && DownloadStatePolicy.isActiveOrFinishedForDedup(existing.state)) {
             return false
         }
         cancelledIds.remove(item.id)
+        pausedIds.remove(item.id)
         pendingMedia3Removals.remove(item.id)
         store.upsert(item.copy(updatedAtEpochMs = currentTimeMillis()))
-        val payload = runCatching {
-            KtorApiJson.decodeFromString<AnimeOfflinePayload>(item.localRef)
-        }.getOrNull()
+        val payload = decodePayload(item.localRef)
         if (payload != null && payload.requestUri.isNotBlank()) {
             submitToMedia3(item.id, payload)
         }
@@ -203,8 +281,12 @@ class AnimeOfflineManager(
     }
 
     override suspend fun pause(id: String) {
+        ensureReconciled()
+        pausedIds.add(id)
+        activeResolveJobs.remove(id)?.cancelAndJoin()
+        if (id in cancelledIds) return
         val existing = store.findById(id) ?: return
-        activeResolveJobs.remove(id)?.cancel()
+        if (existing.domainId != AnimeDomainId) return
         if (existing.state == DownloadState.DOWNLOADING) {
             gateway.pauseDownload(id)
         }
@@ -219,10 +301,13 @@ class AnimeOfflineManager(
     }
 
     override suspend fun resume(id: String) {
+        ensureReconciled()
         val existing = store.findById(id) ?: return
-        if (existing.state != DownloadState.PAUSED) return
+        if (existing.domainId != AnimeDomainId || existing.state != DownloadState.PAUSED) return
         val payload = decodePayload(existing.localRef)
         if (payload != null && payload.requestUri.isNotBlank()) {
+            pausedIds.remove(id)
+            cancelledIds.remove(id)
             gateway.resumeDownload(id)
             handleServiceStartStatus(onStartService())
             store.upsert(
@@ -233,6 +318,8 @@ class AnimeOfflineManager(
                 ),
             )
         } else if (pendingRequests.containsKey(id)) {
+            pausedIds.remove(id)
+            cancelledIds.remove(id)
             store.upsert(
                 existing.copy(
                     state = DownloadState.QUEUED,
@@ -240,16 +327,27 @@ class AnimeOfflineManager(
                     updatedAtEpochMs = currentTimeMillis(),
                 ),
             )
+            handleServiceStartStatus(onStartService())
             ensureWorkerRunning()
+        } else if (DownloadStatePolicy.canTransition(existing.state, DownloadState.FAILED)) {
+            store.upsert(
+                existing.copy(
+                    state = DownloadState.FAILED,
+                    errorReason = ORPHANED_RESOLVE_ERROR_MESSAGE,
+                    updatedAtEpochMs = currentTimeMillis(),
+                ),
+            )
         }
     }
 
     override suspend fun retry(id: String) {
+        ensureReconciled()
         val existing = store.findById(id) ?: return
-        if (existing.state != DownloadState.FAILED) return
-        cancelledIds.remove(id)
+        if (existing.domainId != AnimeDomainId || existing.state != DownloadState.FAILED) return
         val payload = decodePayload(existing.localRef)
         if (payload != null && payload.requestUri.isNotBlank() && !pendingRequests.containsKey(id)) {
+            cancelledIds.remove(id)
+            pausedIds.remove(id)
             store.upsert(
                 existing.copy(
                     state = DownloadState.QUEUED,
@@ -259,6 +357,8 @@ class AnimeOfflineManager(
             )
             submitToMedia3(id, payload)
         } else if (pendingRequests.containsKey(id)) {
+            cancelledIds.remove(id)
+            pausedIds.remove(id)
             store.upsert(
                 existing.copy(
                     state = DownloadState.QUEUED,
@@ -272,9 +372,12 @@ class AnimeOfflineManager(
     }
 
     override suspend fun remove(id: String) {
+        ensureReconciled()
         cancelledIds.add(id)
+        pausedIds.remove(id)
         pendingRequests.remove(id)
-        activeResolveJobs.remove(id)?.cancel()
+        pendingOrder.remove(id)
+        activeResolveJobs.remove(id)?.cancelAndJoin()
 
         val existing = store.findById(id)
         val isEnqueuedInMedia3 = existing != null && existing.state in setOf(
@@ -336,24 +439,31 @@ class AnimeOfflineManager(
     fun onForegroundDataSyncTimeout() {
         gateway.pauseAll()
         _serviceNotice.value = "Android 15 后台下载达到系统单次限时，已优雅暂停并保留断点，请回前台一键续传"
+        pausedIds.addAll(pendingRequests.keys)
         scope.launch {
-            activeResolveJobs.values.forEach { it.cancel() }
-            activeResolveJobs.clear()
-            store.observeAll(AnimeDomainId).collect { items ->
-                items.filter { it.state in setOf(DownloadState.QUEUED, DownloadState.RESOLVING, DownloadState.DOWNLOADING) }
-                    .forEach { item ->
-                        if (DownloadStatePolicy.canTransition(item.state, DownloadState.PAUSED)) {
-                            store.upsert(
-                                item.copy(
-                                    state = DownloadState.PAUSED,
-                                    errorReason = "后台下载达到系统限时，已暂停保留进度",
-                                    updatedAtEpochMs = currentTimeMillis(),
-                                ),
-                            )
-                        }
-                    }
-                throw CancellationException("single-shot pause sweep complete")
+            queueMutex.withLock {
+                val runningWorker = workerJob
+                workerJob = null
+                runningWorker?.cancel()
+                val resolveSnapshot = activeResolveJobs.values.toList()
+                activeResolveJobs.clear()
+                resolveSnapshot.forEach { it.cancel() }
+                runningWorker?.join()
+                resolveSnapshot.forEach { it.join() }
             }
+            val items = store.observeAll(AnimeDomainId).first()
+            items.filter { it.state in setOf(DownloadState.QUEUED, DownloadState.RESOLVING, DownloadState.DOWNLOADING) }
+                .forEach { item ->
+                    if (item.id !in cancelledIds && DownloadStatePolicy.canTransition(item.state, DownloadState.PAUSED)) {
+                        store.upsert(
+                            item.copy(
+                                state = DownloadState.PAUSED,
+                                errorReason = "后台下载达到系统限时，已暂停保留进度",
+                                updatedAtEpochMs = currentTimeMillis(),
+                            ),
+                        )
+                    }
+                }
         }
     }
 
@@ -362,8 +472,42 @@ class AnimeOfflineManager(
     }
 
     suspend fun processNextPendingForTest(): Boolean {
-        val entry = pendingRequests.entries.firstOrNull() ?: return false
-        return resolveAndSubmitSingle(entry.key, entry.value)
+        val next = nextRunnableEntry() ?: return false
+        return resolveAndSubmitSingle(next.first, next.second)
+    }
+
+    private suspend fun nextRunnableEntry(): Pair<String, AnimeEpisodeDownloadRequest>? {
+        val orderedIds = pendingOrder.toList() + pendingRequests.keys.filterNot { pendingOrder.contains(it) }
+        for (id in orderedIds) {
+            val req = pendingRequests[id]
+            if (req == null) {
+                pendingOrder.remove(id)
+                continue
+            }
+            if (id in cancelledIds) {
+                pendingRequests.remove(id)
+                pendingOrder.remove(id)
+                continue
+            }
+            if (id in pausedIds) continue
+            val current = store.findById(id)
+            if (current == null) {
+                pendingRequests.remove(id)
+                pendingOrder.remove(id)
+                continue
+            }
+            val payload = decodePayload(current.localRef)
+            val handedOff = payload != null && payload.requestUri.isNotBlank()
+            if (current.state == DownloadState.COMPLETED || (current.state == DownloadState.DOWNLOADING && handedOff)) {
+                pendingRequests.remove(id)
+                pendingOrder.remove(id)
+                continue
+            }
+            if (current.state == DownloadState.QUEUED) {
+                return id to req
+            }
+        }
+        return null
     }
 
     private fun ensureWorkerRunning() {
@@ -372,12 +516,25 @@ class AnimeOfflineManager(
                 if (workerJob?.isActive == true) return@withLock
                 workerJob = scope.launch {
                     while (true) {
-                        val next = pendingRequests.entries.firstOrNull() ?: break
+                        val next = nextRunnableEntry()
+                        if (next == null) {
+                            val shouldExit = queueMutex.withLock {
+                                val recheck = nextRunnableEntry()
+                                if (recheck == null) {
+                                    workerJob = null
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            if (shouldExit) break
+                            continue
+                        }
                         if (sniffCoordinator.isForegroundActive()) {
                             delay(50L)
                             continue
                         }
-                        resolveAndSubmitSingle(next.key, next.value)
+                        resolveAndSubmitSingle(next.first, next.second)
                     }
                 }
             }
@@ -392,9 +549,18 @@ class AnimeOfflineManager(
             pendingRequests.remove(id)
             return false
         }
+        if (id in pausedIds) return false
         val current = store.findById(id)
-        if (current == null || current.state != DownloadState.QUEUED) {
+        if (current == null) {
             pendingRequests.remove(id)
+            return false
+        }
+        if (current.state != DownloadState.QUEUED) {
+            val payload = decodePayload(current.localRef)
+            val handedOff = payload != null && payload.requestUri.isNotBlank()
+            if (current.state == DownloadState.COMPLETED || (current.state == DownloadState.DOWNLOADING && handedOff)) {
+                pendingRequests.remove(id)
+            }
             return false
         }
 
@@ -405,7 +571,7 @@ class AnimeOfflineManager(
                 val result = sniffCoordinator.runBackground {
                     sniffResolver(req)
                 }
-                if (id in cancelledIds) return@launch
+                if (id in cancelledIds || id in pausedIds) return@launch
                 when (result) {
                     is CandidateResult.Found -> {
                         val media = result.media
@@ -414,7 +580,7 @@ class AnimeOfflineManager(
                             downloadId = id,
                             manifestsDir = manifestsDir,
                         )
-                        if (id in cancelledIds) {
+                        if (id in cancelledIds || id in pausedIds) {
                             if (persistedManifestPath.isNotBlank()) {
                                 runCatching { File(persistedManifestPath).delete() }
                             }
@@ -445,6 +611,7 @@ class AnimeOfflineManager(
                             headers = headers,
                         )
                         pendingRequests.remove(id)
+                        pendingOrder.remove(id)
                         store.upsert(
                             current.copy(
                                 state = DownloadState.DOWNLOADING,
@@ -456,18 +623,19 @@ class AnimeOfflineManager(
                         submitToMedia3(id, payload)
                     }
                     else -> {
-                        pendingRequests.remove(id)
-                        store.upsert(
-                            current.copy(
-                                state = DownloadState.FAILED,
-                                errorReason = sanitizeErrorReason(result.message),
-                                updatedAtEpochMs = currentTimeMillis(),
-                            ),
-                        )
+                        if (id !in cancelledIds && id !in pausedIds) {
+                            store.upsert(
+                                current.copy(
+                                    state = DownloadState.FAILED,
+                                    errorReason = sanitizeErrorReason(result.message),
+                                    updatedAtEpochMs = currentTimeMillis(),
+                                ),
+                            )
+                        }
                     }
                 }
             } catch (_: ForegroundPreemptedException) {
-                if (id !in cancelledIds) {
+                if (id !in cancelledIds && id !in pausedIds) {
                     val latest = store.findById(id)
                     if (latest != null && DownloadStatePolicy.canTransition(latest.state, DownloadState.QUEUED)) {
                         store.upsert(
@@ -480,10 +648,9 @@ class AnimeOfflineManager(
                     }
                 }
             } catch (_: CancellationException) {
-                // Respect user cancellation/delete barrier: never resurrect deleted items.
+                // Respect user cancellation/pause barrier: never resurrect deleted or paused items.
             } catch (e: Exception) {
-                if (id !in cancelledIds) {
-                    pendingRequests.remove(id)
+                if (id !in cancelledIds && id !in pausedIds) {
                     store.upsert(
                         current.copy(
                             state = DownloadState.FAILED,
@@ -538,6 +705,8 @@ class AnimeOfflineManager(
     }
 
     companion object {
+        const val ORPHANED_RESOLVE_ERROR_MESSAGE = "解析未完成且任务已中断，请前往番剧详情重新选择下载"
+
         fun buildDownloadId(bgmId: Long, episodeId: String): String =
             "anime:$bgmId:$episodeId"
 

@@ -42,11 +42,19 @@ import androidx.media3.common.Player
 import kotlinx.coroutines.delay
 import java.util.Locale
 
-internal fun Player.togglePlayback() {
+internal fun Player.togglePlayback(onReplayFromEnded: (() -> Unit)? = null) {
     if (playbackState == Player.STATE_ENDED) {
+        val alreadyPlayWhenReady = playWhenReady
         seekTo(0L)
         play()
-    } else if (playWhenReady) pause() else play()
+        if (alreadyPlayWhenReady) {
+            onReplayFromEnded?.invoke()
+        }
+    } else if (playWhenReady) {
+        pause()
+    } else {
+        play()
+    }
 }
 
 private fun pipParams(activity: ComponentActivity, playing: Boolean): PictureInPictureParams {
@@ -70,9 +78,12 @@ internal fun PlayerWindow(
     player: Player,
     fullscreen: Boolean,
     inPip: Boolean,
+    onReplayFromEnded: (() -> Unit)? = null,
     onPip: (Boolean) -> Unit,
 ) {
     if (activity == null) return
+    val currentOnPip by rememberUpdatedState(onPip)
+    val currentOnReplayFromEnded by rememberUpdatedState(onReplayFromEnded)
     DisposableEffect(activity, fullscreen && !inPip) {
         val window = activity.window
         val controller = WindowCompat.getInsetsController(window, window.decorView)
@@ -90,10 +101,10 @@ internal fun PlayerWindow(
         }
     }
     DisposableEffect(activity, player) {
-        val listener = Consumer<PictureInPictureModeChangedInfo> { onPip(it.isInPictureInPictureMode) }
+        val listener = Consumer<PictureInPictureModeChangedInfo> { currentOnPip(it.isInPictureInPictureMode) }
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                if (activity.isInPictureInPictureMode) player.togglePlayback()
+                if (activity.isInPictureInPictureMode) player.togglePlayback(currentOnReplayFromEnded)
             }
         }
         val playback = object : Player.Listener {
@@ -154,6 +165,7 @@ internal fun VideoControls(
     onSettings: () -> Unit, onSend: () -> Unit,
     onPrevious: (() -> Unit)?, onNext: (() -> Unit)?, onFullscreen: () -> Unit,
     onPip: () -> Unit, onSkip: () -> Unit, onRetry: () -> Unit,
+    onReplayFromEnded: (() -> Unit)? = null,
 ) {
     var visible by remember(fullscreen) { mutableStateOf(!fullscreen) }
     var revision by remember { mutableIntStateOf(0) }
@@ -282,7 +294,7 @@ internal fun VideoControls(
             }
         }
         if (!busy && (visible || !playing)) {
-            IconButton(onClick = { revision++; player.togglePlayback() },
+            IconButton(onClick = { revision++; player.togglePlayback(onReplayFromEnded) },
                 modifier = Modifier.align(Alignment.Center).offset { IntOffset(0, shift) }
                     .background(Color.Black.copy(.48f), CircleShape)) {
                 Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,

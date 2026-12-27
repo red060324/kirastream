@@ -194,6 +194,9 @@ fun DetailScreen(
             kotlinx.coroutines.flow.flowOf(emptyList())
         }
     }
+    LaunchedEffect(offlineManager) {
+        offlineManager?.ensureReconciled()
+    }
     val offlineItems by offlineItemsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
     // Per-rule precheck map (silent background concurrent search across all installed rules!)

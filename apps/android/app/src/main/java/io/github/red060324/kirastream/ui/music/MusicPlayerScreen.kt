@@ -122,6 +122,9 @@ fun MusicPlayerScreen(
     val offlineItemsFlow = remember(app) {
         app?.offlineDownloadStore?.observeAll(MusicDomainId) ?: kotlinx.coroutines.flow.flowOf(emptyList())
     }
+    LaunchedEffect(offlineManager) {
+        offlineManager.ensureReconciled()
+    }
     val offlineItems by offlineItemsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val scope = rememberCoroutineScope()
 

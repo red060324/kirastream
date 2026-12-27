@@ -446,12 +446,55 @@ class MusicCorePoliciesAndCatalogTest {
             assertFalse(payload.localFilePath.contains(".."))
             assertTrue(payload.localFilePath.startsWith("tracks/"))
             store.upsert(musicRow)
+
+            // Also cover QUEUED (with and without .part), RESOLVING, manual PAUSED, and COMPLETED
+            val queuedWithPartTrack = AudioTrack(AudioTrackKey(SourceProviderId.LX_SCRIPT, "wy", "queued-part"), "Q1", "Art")
+            val queuedWithPart = mgr.buildDownloadItem(queuedWithPartTrack, AudioQuality.Q128K)
+                .copy(state = DownloadState.QUEUED, downloadedBytes = 123L)
+            val queuedPartName = mgr.decodePayload(queuedWithPart.localRef)!!.localFilePath.substringAfterLast('/') + ".part"
+            files.appendPart(queuedPartName, byteArrayOf(1, 2, 3))
+            store.upsert(queuedWithPart)
+
+            val queuedNoPartTrack = AudioTrack(AudioTrackKey(SourceProviderId.LX_SCRIPT, "wy", "queued-nopart"), "Q2", "Art")
+            val queuedNoPart = mgr.buildDownloadItem(queuedNoPartTrack, AudioQuality.Q128K)
+                .copy(state = DownloadState.QUEUED, downloadedBytes = 99L)
+            store.upsert(queuedNoPart)
+
+            val resolvingTrack = AudioTrack(AudioTrackKey(SourceProviderId.LX_SCRIPT, "wy", "resolving-1"), "R1", "Art")
+            val resolvingRow = mgr.buildDownloadItem(resolvingTrack, AudioQuality.Q128K)
+                .copy(state = DownloadState.RESOLVING, downloadedBytes = 123L)
+            val resolvingPartName = mgr.decodePayload(resolvingRow.localRef)!!.localFilePath.substringAfterLast('/') + ".part"
+            files.appendPart(resolvingPartName, byteArrayOf(1, 2, 3, 4))
+            store.upsert(resolvingRow)
+
+            val manualPausedTrack = AudioTrack(AudioTrackKey(SourceProviderId.LX_SCRIPT, "wy", "paused-1"), "P1", "Art")
+            val manualPaused = mgr.buildDownloadItem(manualPausedTrack, AudioQuality.Q128K)
+                .copy(state = DownloadState.PAUSED, downloadedBytes = 7L)
+            val pausedPartName = mgr.decodePayload(manualPaused.localRef)!!.localFilePath.substringAfterLast('/') + ".part"
+            files.appendPart(pausedPartName, ByteArray(7) { it.toByte() })
+            store.upsert(manualPaused)
+
+            val completedTrack = AudioTrack(AudioTrackKey(SourceProviderId.LX_SCRIPT, "wy", "done-1"), "D1", "Art")
+            val completedRow = mgr.buildDownloadItem(completedTrack, AudioQuality.Q128K)
+                .copy(state = DownloadState.COMPLETED, downloadedBytes = 50L, totalBytes = 50L)
+            store.upsert(completedRow)
+
             files.appendPart("orphan.mp3.part", byteArrayOf(1, 2, 3))
 
             mgr.ensureReconciled()
 
             assertEquals(DownloadState.DOWNLOADING, store.findById(animeRow.id)!!.state)
             assertEquals(DownloadState.PAUSED, store.findById(musicRow.id)!!.state)
+            assertEquals(DownloadState.PAUSED, store.findById(queuedWithPart.id)!!.state)
+            assertEquals(3L, store.findById(queuedWithPart.id)!!.downloadedBytes)
+            assertTrue(queuedPartName in files.listPartFileNames())
+            assertEquals(DownloadState.PAUSED, store.findById(queuedNoPart.id)!!.state)
+            assertEquals(0L, store.findById(queuedNoPart.id)!!.downloadedBytes)
+            assertEquals(DownloadState.PAUSED, store.findById(resolvingRow.id)!!.state)
+            assertEquals(4L, store.findById(resolvingRow.id)!!.downloadedBytes)
+            assertEquals(DownloadState.PAUSED, store.findById(manualPaused.id)!!.state)
+            assertTrue(pausedPartName in files.listPartFileNames())
+            assertEquals(DownloadState.COMPLETED, store.findById(completedRow.id)!!.state)
             assertFalse("orphan.mp3.part" in files.listPartFileNames())
         } finally {
             scope.cancel()
