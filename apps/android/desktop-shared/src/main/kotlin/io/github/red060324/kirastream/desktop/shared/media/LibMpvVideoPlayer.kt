@@ -90,6 +90,9 @@ class LibMpvVideoPlayer(
         try {
             loadedApi.mpv_set_option_string(mpv, "vo", "libmpv")
             loadedApi.mpv_set_option_string(mpv, "hwdec", "auto-copy")
+            // NV12 needs chroma upsampling even at native resolution. Keep bicubic
+            // luma scaling while using bilinear chroma for the full-size bgr0 frame.
+            loadedApi.mpv_set_option_string(mpv, "sws-scaler", "bicublin")
             loadedApi.mpv_set_option_string(mpv, "keep-open", "yes")
             loadedApi.mpv_set_option_string(mpv, "terminal", "no")
             loadedApi.mpv_set_option_string(mpv, "msg-level", "all=error")
@@ -340,6 +343,11 @@ class LibMpvVideoPlayer(
         val strideMem = Memory(Native.SIZE_T_SIZE.toLong())
         val noBlockMem = Memory(4L).apply { setInt(0, 0) } // MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME = 0
         val renderParams = MpvRenderParam().toArray(6) as Array<MpvRenderParam>
+        val frameInfo = Memory(16L) // mpv_render_frame_info { uint64_t flags, int64_t target_time }
+        val nextFrame = MpvRenderParam.ByValue().apply {
+            type = LibMpvLoader.MPV_RENDER_PARAM_NEXT_FRAME_INFO
+            data = frameInfo
+        }
 
         try {
             while (!closed.get()) {
@@ -363,6 +371,11 @@ class LibMpvVideoPlayer(
                 if (w <= 0 || h <= 0) continue
 
                 val t0 = System.nanoTime()
+                // During replacement dwidth/dheight can already describe the new stream while
+                // the pending frame was discarded. Rendering now would scale the old picture.
+                if (loadedApi.mpv_render_context_get_info(rctx, nextFrame) >= 0 &&
+                    frameInfo.getLong(0) and LibMpvLoader.MPV_RENDER_FRAME_INFO_PRESENT == 0L
+                ) continue
                 val frame = frameLock.withLock {
                     if (closed.get()) return@withLock null
                     ensurePingPongLocked(w, h)
@@ -414,6 +427,7 @@ class LibMpvVideoPlayer(
                 }
             }
         } finally {
+            runCatching { frameInfo.close() }
             runCatching { sizeMem.close() }
             runCatching { strideMem.close() }
             runCatching { noBlockMem.close() }

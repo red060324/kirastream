@@ -614,6 +614,7 @@ class DesktopLocalDatabase(
             tracks: List<AudioTrack>,
             syncedAtEpochMs: Long,
         ): Playlist = withContext(Dispatchers.IO) {
+            require(tracks.isNotEmpty()) { "空歌单不能替换本地快照" }
             withDbLock { conn ->
                 val id = "imported:${sourceCode.trim().lowercase()}:${externalPlaylistId.trim()}"
                 val existing = loadPlaylistLocked(conn, id)
@@ -646,6 +647,7 @@ class DesktopLocalDatabase(
             tracks: List<AudioTrack>,
             syncedAtEpochMs: Long,
         ): Playlist = withContext(Dispatchers.IO) {
+            require(tracks.isNotEmpty()) { "空歌单不能替换本地快照" }
             withDbLock { conn ->
                 val existing = loadPlaylistLocked(conn, playlistId)
                     ?: throw IllegalArgumentException("歌单不存在: $playlistId")

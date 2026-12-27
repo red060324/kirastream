@@ -24,11 +24,51 @@ NEW_WORKFLOWS = {
 }
 
 
+def _run_blocks(text):
+    """Extract inline and block commands without including later step-level env keys."""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        match = re.match(r"^(\s*(?:-\s+)?)run:\s*(.*)$", line)
+        if not match:
+            continue
+        indent, body = match.groups()
+        block = [body]
+        for rest in lines[index + 1:]:
+            if rest.strip() and len(rest) - len(rest.lstrip()) <= len(indent):
+                break
+            block.append(rest)
+        yield "\n".join(block)
+
+
 def _completed(returncode=0, stdout="", stderr=""):
     return subprocess.CompletedProcess(args=["gh"], returncode=returncode, stdout=stdout, stderr=stderr)
 
 
 class PlatformReleaseHelpersTest(unittest.TestCase):
+    def test_macos_api_url_is_a_single_optional_argument(self):
+        text = NEW_WORKFLOWS["macos"].read_text(encoding="utf-8")
+        self.assertIn("KIRASTREAM_API_URL: ${{ vars.KIRASTREAM_API_URL }}", text)
+        block = next(script for script in _run_blocks(text) if ":desktop-macos:packageDmg" in script)
+        self.assertIn('if [[ -n "${KIRASTREAM_API_URL:-}" ]]', block)
+        self.assertIn('gradle_args+=("-PKIRASTREAM_API_URL=$KIRASTREAM_API_URL")', block)
+        self.assertIn('gradle "${gradle_args[@]}"', block)
+        for module in ("desktop-macos", "desktop-shared"):
+            root = REPO_ROOT / "apps/android" / module
+            paths = [root / "build.gradle.kts"]
+            for folder in ("src/main", "native/macos"):
+                paths.extend(path for path in (root / folder).rglob("*")
+                             if path.suffix in (".kt", ".java", ".swift", ".properties", ".c"))
+            for path in paths:
+                # API defaults are local. Only the project's User-Agent link may be a URL literal.
+                hosts = re.findall(r"https?://([a-zA-Z0-9_.-]+)", path.read_text(encoding="utf-8"))
+                self.assertFalse(set(hosts) - {"127.0.0.1", "localhost", "github.com"}, path)
+
+    def test_run_block_boundaries(self):
+        sample = ("  - run: echo ${{ inputs.key }}\n"
+                  "    env:\n      KEY: ${{ vars.SAFE }}\n"
+                  "  - name: Another step\n    run: >-\n      echo ${{vars.BAD}}\n")
+        self.assertEqual(list(_run_blocks(sample)), ["echo ${{ inputs.key }}", ">-\n      echo ${{vars.BAD}}"])
+
     def test_semver_build_number_and_tag_validation(self):
         self.assertEqual(pr.format_tag("ios", "0.1.0"), "ios-v0.1.0")
         self.assertEqual(pr.format_tag("macos", "1.2.3"), "macos-v1.2.3")
@@ -257,9 +297,9 @@ class PlatformReleaseHelpersTest(unittest.TestCase):
                 # Top-level minimal permissions & no secrets: inherit
                 self.assertRegex(text, r"(?m)^permissions:\n  contents: read\n")
                 self.assertNotIn("secrets: inherit", text)
-                # No ${{ inputs.* }} inside run: blocks (must pass via env:)
-                for block in re.findall(r"(?m)^[ \t]+run:\s*\|\n((?:[ \t]+.*\n?)*)", text):
-                    self.assertNotIn("${{ inputs.", block, f"direct inputs interpolation in {wf_path.name}")
+                for block in _run_blocks(text):
+                    self.assertNotRegex(block, r"\$\{\{[^}]*\b(?:inputs|vars)\s*[.\[]",
+                                        f"direct inputs/vars interpolation in {wf_path.name}")
                 # Split jobs
                 jobs_idx = text.index("\njobs:\n")
                 jobs_body = text[jobs_idx + len("\njobs:\n"):]

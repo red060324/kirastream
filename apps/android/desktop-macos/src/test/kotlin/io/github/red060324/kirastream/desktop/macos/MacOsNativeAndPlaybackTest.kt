@@ -33,6 +33,7 @@ import io.github.red060324.kirastream.music.domain.AudioTrackKey
 import io.github.red060324.kirastream.music.domain.MusicDomainId
 import io.github.red060324.kirastream.music.domain.MusicOfflinePayload
 import io.github.red060324.kirastream.music.domain.SourceProviderId
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
@@ -43,7 +44,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
+import org.junit.ClassRule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -62,7 +65,11 @@ import javax.swing.SwingUtilities
 class MacOsNativeAndPlaybackTest {
 
     companion object {
-        private lateinit var fixtureDir: Path
+        @JvmField
+        @ClassRule
+        val mediaFixtures: TemporaryFolder = TemporaryFolder.builder().assureDeletion().build()
+
+        private val fixtureDir: Path get() = mediaFixtures.root.toPath()
         private lateinit var mp4Bars854: Path
         private lateinit var mp4720p: Path
         private lateinit var mp41080p: Path
@@ -74,8 +81,6 @@ class MacOsNativeAndPlaybackTest {
         @JvmStatic
         @BeforeClass
         fun setUpFixtures() {
-            fixtureDir = Files.createTempDirectory("kira-macos-fixtures-")
-            fixtureDir.toFile().deleteOnExit()
             mp4Bars854 = fixtureDir.resolve("bars_854x480.mp4")
             mp4720p = fixtureDir.resolve("seg_720p.mp4")
             mp41080p = fixtureDir.resolve("bench_1080p_120f.mp4")
@@ -184,6 +189,132 @@ class MacOsNativeAndPlaybackTest {
         }
         server.start()
         return server
+    }
+
+    @Test
+    fun `audio start resets on reuse and a replaced or stopped generation never produces a second EOF`() {
+        val player = LibMpvAudioPlayer(testHost(), "null")
+        val uri = wavSample.toUri().toASCIIString()
+        val short = fixtureDir.resolve("short.wav")
+        SyntheticMediaFixtures.generateWav(short, 0.5)
+        try {
+            player.load(uri, autoPlay = false, startPositionMs = 1_000)
+            assertTrue("seek on load", waitFor(4000) {
+                player.state.value.let { it.state == DesktopPlaybackState.PAUSED && it.durationMs == 2000L && it.positionMs >= 800 }
+            })
+            player.load(uri, autoPlay = false, startPositionMs = 0)
+            assertTrue("reset offset", waitFor(4000) {
+                player.state.value.let { it.state == DesktopPlaybackState.PAUSED && it.positionMs < 100 }
+            })
+            player.play()
+            assertTrue(waitFor(3000) { player.state.value.positionMs in 100..750 })
+            player.stop()
+            assertEquals(DesktopPlaybackState.IDLE, player.state.value.state)
+            val shortUri = short.toUri().toASCIIString()
+            repeat(3) { round ->
+                repeat(4) { player.load(shortUri, true) }
+                player.load(uri, false, startPositionMs = 1_700)
+                val gen = player.state.value.loadGeneration
+                val primed = waitFor(3000) {
+                    player.state.value.let {
+                        it.state == DesktopPlaybackState.PAUSED && it.durationMs == 2000L && it.positionMs >= 1600
+                    }
+                }
+                assertTrue("rapid reload $round failed: ${player.state.value}", primed)
+                // Inspect the settled offset too, not just the initial optimistic load value.
+                assertFalse("lost paused offset: $round", waitFor(90) {
+                    val state = player.state.value
+                    state.positionMs !in 1600L..1800L || state.state != DesktopPlaybackState.PAUSED
+                })
+                player.play()
+                val playing = waitFor(250) { player.state.value.state == DesktopPlaybackState.PLAYING }
+                assertTrue("resume $round failed: ${player.state.value}", playing)
+                player.load(uri, false)
+                assertTrue(waitFor(3000) { player.state.value.state == DesktopPlaybackState.PAUSED })
+                assertEquals(gen + 1, player.state.value.loadGeneration)
+                assertFalse(waitFor(550) { player.state.value.state == DesktopPlaybackState.ENDED })
+            }
+            val last = player.state.value.loadGeneration
+            player.load(shortUri, true)
+            assertTrue(waitFor(3000) { player.state.value.state == DesktopPlaybackState.ENDED })
+            assertEquals(last + 1, player.state.value.loadGeneration)
+        } finally {
+            player.release()
+        }
+    }
+
+    @Test
+    fun `the actual libmpv open range is cached once and finite probes never populate the disk`() {
+        val ranges = CopyOnWriteArrayList<String>()
+        val server = startRangeStubServer(mapOf("/audio.wav" to wavSample), observedRanges = ranges)
+        val root = Files.createTempDirectory("kira-206-")
+        val paths = DesktopStoragePaths(object : DesktopAppDirsPort {
+            override val appDataRoot = root.resolve("data")
+            override val cacheRoot = root.resolve("cache")
+        })
+        val cache = DomainStreamCache(paths)
+        val player = LibMpvAudioPlayer(testHost(), "null")
+        try {
+            DesktopLocalMediaProxy(cache, addressValidator = allowPortValidator(server.address.port)).use { proxy ->
+                fun url(key: String) = proxy.registerRemoteStream(
+                    MusicDomainId, "http://127.0.0.1:${server.address.port}/audio.wav", cacheKey = key,
+                )
+                repeat(2) {
+                    player.load(url("repeat"), false)
+                    assertTrue(waitFor(3000) {
+                        player.state.value.state == DesktopPlaybackState.PAUSED && cache.lookup(MusicDomainId, "repeat") != null
+                    })
+                    player.stop()
+                }
+                assertEquals(listOf("/audio.wav:bytes=0-"), ranges.toList())
+                for (range in listOf("bytes=0-1", "bytes=100-")) {
+                    val connection = java.net.URI(url(range)).toURL().openConnection() as java.net.HttpURLConnection
+                    connection.setRequestProperty("Range", range)
+                    assertEquals(206, connection.responseCode)
+                    connection.inputStream.use { it.readBytes() }
+                    connection.disconnect()
+                    assertEquals(null, cache.lookup(MusicDomainId, range))
+                }
+            }
+        } finally {
+            player.release()
+            server.stop(0)
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a starved loopback stream enters and leaves cache pause and publishes a buffered end`() {
+        val longWav = fixtureDir.resolve("starved.wav")
+        SyntheticMediaFixtures.generateWav(longWav, durationSec = 12.0)
+        val bytes = Files.readAllBytes(longWav)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val release = java.util.concurrent.CountDownLatch(1)
+        server.createContext("/slow.wav") { ex ->
+            ex.responseHeaders.add("Content-Type", "audio/wav")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use {
+                val part = bytes.size / 4
+                it.write(bytes, 0, part)
+                it.flush()
+                release.await(8, java.util.concurrent.TimeUnit.SECONDS)
+                it.write(bytes, part, bytes.size - part)
+            }
+        }
+        server.start()
+        val player = LibMpvAudioPlayer(testHost(), "null")
+        try {
+            player.load("http://127.0.0.1:${server.address.port}/slow.wav", true)
+            assertTrue("buffer end ${player.state.value}", waitFor(5000) { player.state.value.bufferedPositionMs > 0 })
+            val paused = waitFor(6000) { player.state.value.isBuffering }
+            assertTrue("expected a cache pause, got ${player.state.value}", paused)
+            release.countDown()
+            assertTrue(waitFor(4500) { !player.state.value.isBuffering && player.state.value.positionMs > 3500L })
+        } finally {
+            release.countDown()
+            player.release()
+            server.stop(0)
+        }
     }
 
     @Test
@@ -383,7 +514,9 @@ class MacOsNativeAndPlaybackTest {
                     override val cacheRoot: Path = tempRoot.resolve("Caches").resolve("KiraStream")
                 }
                 val nowPlaying = MacOsNowPlayingAdapter(host)
+                val stalled = PendingMusicDownload()
                 val container = DesktopAppContainer(
+                    musicHttpClientOverride = stalled.client,
                     ports = DesktopPlatformPorts(
                         appDirs = dirs,
                         nativeMediaHost = host,
@@ -394,6 +527,7 @@ class MacOsNativeAndPlaybackTest {
                 )
                 try {
                     val base = "http://127.0.0.1:${stub.address.port}"
+                    stalled.begin(container)
                     val vUrl = container.localMediaProxy.registerRemoteStream(AnimeDomainId, "$base/bars.mp4")
                     val aUrl = container.localMediaProxy.registerRemoteStream(MusicDomainId, "$base/tone.wav")
                     container.videoPlayer.load(vUrl, autoPlay = true)
@@ -405,6 +539,7 @@ class MacOsNativeAndPlaybackTest {
                         container.audioPlayer.state.value.state == DesktopPlaybackState.PLAYING
                     })
 
+                    assertTrue("Cycle $cycle download was not in progress", stalled.isPending(container))
                     val proxyPort = container.localMediaProxy.port
                     val t0 = System.nanoTime()
                     container.shutdown()
@@ -417,6 +552,7 @@ class MacOsNativeAndPlaybackTest {
                     }.getOrDefault(false)
                     assertFalse("Proxy must reject new connections after shutdown", canConnect)
 
+                    assertTrue("Cycle $cycle still has active jobs", container.appScope.coroutineContext[Job]!!.isCompleted)
                     assertTrue(container.database.isClosed())
                     assertEquals(0, LibMpvLoader.activeMpvInstances.get())
                     assertEquals(0, LibMpvLoader.activeRenderContexts.get())
@@ -424,6 +560,7 @@ class MacOsNativeAndPlaybackTest {
                     assertEquals(0, nowPlaying.activeNativeHandles())
                 } finally {
                     container.shutdown()
+                    stalled.close()
                     tempRoot.toFile().deleteRecursively()
                 }
             }
@@ -645,10 +782,24 @@ class MacOsNativeAndPlaybackTest {
         Thread.sleep(150L)
         val rssBeforeKb = currentProcessRssKb()
         val timingsNanos = Collections.synchronizedList(mutableListOf<Long>())
-        val videoPlayer = LibMpvVideoPlayer(
+        // A 30 ms poll can miss a single stale frame immediately after a size change.
+        // Sample the first published pixel on the render thread, before either buffer is reused.
+        val first720 = AtomicInteger(0)
+        val first1080 = AtomicInteger(0)
+        lateinit var videoPlayer: LibMpvVideoPlayer
+        videoPlayer = LibMpvVideoPlayer(
             host = host,
             audioOutputDriver = "null",
-            onFrameTimingNanos = { ns -> timingsNanos += ns },
+            onFrameTimingNanos = { ns ->
+                val frame = videoPlayer.currentFrame.value
+                if (frame?.width == 1280 && first720.get() == 0) {
+                    first720.set(frame.bitmap.asSkiaBitmap().getColor(640, 360))
+                }
+                if (frame?.width == 1920 && frame.height == 1080) {
+                    if (first1080.get() == 0) first1080.set(frame.bitmap.asSkiaBitmap().getColor(960, 540))
+                    timingsNanos += ns
+                }
+            },
         )
         try {
             // 1. 854x480 unaligned stride (854*4 = 3416 % 64 != 0) vertical alignment & zero RB inversion
@@ -680,6 +831,9 @@ class MacOsNativeAndPlaybackTest {
                 f != null && f.width == 1280 && f.height == 720
             })
             assertTrue(videoPlayer.currentFrame.value!!.bitmap.asSkiaBitmap().getColor(640, 360) != 0)
+            val blue720 = videoPlayer.currentFrame.value!!.bitmap.asSkiaBitmap().getColor(640, 360)
+            assertTrue("720p solid blue must keep its blue channel", blue720 and 0xff > 170)
+            assertTrue("720p solid blue must not become red", (blue720 ushr 16) and 0xff < 80)
 
             // 3. Switch live to 1080p 120-frame stream & measure end-to-end render + buffer swap + Skia wrap latency
             timingsNanos.clear()
@@ -689,9 +843,17 @@ class MacOsNativeAndPlaybackTest {
                 f != null && f.width == 1920 && f.height == 1080
             })
             assertTrue(videoPlayer.currentFrame.value!!.bitmap.asSkiaBitmap().getColor(960, 540) != 0)
+            // The moving bar occupies at most one of these columns. The rest of the
+            // synthetic gradient has a constant red channel of 180, regardless of PTS.
+            val gradient = videoPlayer.currentFrame.value!!.bitmap.asSkiaBitmap()
+            val reds = (0 until 8).map { column -> (gradient.getColor(120 + 240 * column, 540) ushr 16) and 0xff }
+            assertTrue("1080p gradient colors lost during conversion: $reds", reds.count { it in 150..210 } >= 6)
+            assertTrue("first 720p frame still contains the color bars", first720.get() and 0xff > 170)
+            assertTrue("first 720p frame has the wrong red channel", (first720.get() ushr 16) and 0xff < 80)
 
             // Wait up to 8 seconds to collect 1080p frames (up to 120 frames at 30fps = ~4s)
             waitFor(8_000) { timingsNanos.size >= 110 }
+            assertTrue("first 1080p frame still contains the 720p image", (first1080.get() ushr 16) and 0xff >= 150)
             val snapshot = synchronized(timingsNanos) { timingsNanos.toList() }.sorted()
             assertTrue("Expected >= 60 1080p rendered frames for benchmark, got ${snapshot.size}", snapshot.size >= 60)
             val p50Ms = snapshot[snapshot.size / 2] / 1_000_000.0
