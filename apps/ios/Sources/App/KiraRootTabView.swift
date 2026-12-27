@@ -3,6 +3,7 @@ import SwiftUI
 
 struct KiraRootTabView: View {
     @Bindable var container: KiraIOSContainer
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -60,8 +61,23 @@ struct KiraRootTabView: View {
             .animation(.spring(duration: 0.28), value: container.miniPlayerMode)
             .animation(.easeInOut(duration: 0.2), value: container.toastMessage)
         }
-        .fullScreenCover(isPresented: $container.isFullMusicPlayerPresented) {
-            MusicPlayerFullView(container: container)
+        .fullScreenCover(item: $container.presentedFullScreenMedia) { media in
+            switch media {
+            case .music:
+                MusicPlayerFullView(container: container)
+            case .anime(let payload):
+                AnimePlayerView(container: container, initialPayload: payload)
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            switch newPhase {
+            case .active:
+                container.handleAppDidBecomeActive()
+            case .background:
+                container.handleAppDidEnterBackground()
+            default:
+                break
+            }
         }
     }
 }

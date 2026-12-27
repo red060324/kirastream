@@ -23,6 +23,8 @@ final class ProgressiveAssetResourceLoader: NSObject, AVAssetResourceLoaderDeleg
         var responseBuffer = Data()
         var isFullRangeFromZero = false
         var expectedTotalLength: Int64?
+        var bytesDeliveredToDataRequest: Int64 = 0
+        var ignoredRangeWith200 = false
 
         init(loadingRequest: AVAssetResourceLoadingRequest, task: URLSessionDataTask) {
             self.loadingRequest = loadingRequest
@@ -219,11 +221,14 @@ final class ProgressiveAssetResourceLoader: NSObject, AVAssetResourceLoaderDeleg
                 active.expectedTotalLength = totalLength
             case .sequentialStreamFallback(let knownLength):
                 info.isByteRangeAccessSupported = false
+                active.ignoredRangeWith200 = (status == 200)
                 if let knownLength {
                     info.contentLength = knownLength
                     active.expectedTotalLength = knownLength
                 }
             }
+        } else if status == 200 {
+            active.ignoredRangeWith200 = true
         }
 
         completionHandler(.allow)
@@ -231,12 +236,27 @@ final class ProgressiveAssetResourceLoader: NSObject, AVAssetResourceLoaderDeleg
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard let active = activeRequests[dataTask.taskIdentifier] else { return }
-        active.loadingRequest.dataRequest?.respond(with: data)
         if active.isFullRangeFromZero && cacheKey != nil && streamCache != nil {
             // Cap in-memory write-through buffer at 64 MB per track for safety
             if active.responseBuffer.count + data.count <= 64 * 1024 * 1024 {
                 active.responseBuffer.append(data)
             }
+        }
+        guard let dataReq = active.loadingRequest.dataRequest else { return }
+        if !dataReq.requestsAllDataToEndOfResource {
+            let remaining = Int64(dataReq.requestedLength) - active.bytesDeliveredToDataRequest
+            guard remaining > 0 else { return }
+            let slice = data.count > Int(remaining) ? data.prefix(Int(remaining)) : data
+            dataReq.respond(with: slice)
+            active.bytesDeliveredToDataRequest += Int64(slice.count)
+            if active.bytesDeliveredToDataRequest >= Int64(dataReq.requestedLength) && active.ignoredRangeWith200 {
+                active.loadingRequest.finishLoading()
+                cleanup(taskId: dataTask.taskIdentifier)
+                dataTask.cancel()
+            }
+        } else {
+            dataReq.respond(with: data)
+            active.bytesDeliveredToDataRequest += Int64(data.count)
         }
     }
 

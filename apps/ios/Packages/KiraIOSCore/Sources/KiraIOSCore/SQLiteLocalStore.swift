@@ -264,6 +264,12 @@ public final class SQLiteLocalStore: @unchecked Sendable {
     }
 
     deinit {
+        close()
+    }
+
+    /// Drain outstanding queries before the storage owner removes or replaces the database.
+    /// The Kotlin bridge may keep a reference until its next collection.
+    public func close() {
         queue.sync {
             if let handle = db {
                 sqlite3_close_v2(handle)
