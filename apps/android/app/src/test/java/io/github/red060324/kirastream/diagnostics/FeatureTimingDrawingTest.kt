@@ -237,14 +237,26 @@ class FeatureTimingDrawingTest {
         compose.runOnIdle {
             model.runKeywordQuery("same")
             model.submitSearch()
-            requests[1].complete(listOf(row.copy(bgmId = 11)))
+            // Old request #0 finishes while newer request #1 is still in flight -> must NOT settle #1 or clear loading.
             requests[0].complete(listOf(row))
         }
         compose.waitForIdle()
-        // M4.0 observes the existing ordering faithfully, it does not rewrite business results.
-        assertEquals(row, model.uiState.value.items.single())
+        assertTrue(model.uiState.value.isLoading)
+        assertTrue(model.uiState.value.items.isEmpty())
         draw()
-        assertEquals(OperationResult.INTERRUPTED, timings.snapshot().single().result)
+        assertEquals(listOf(OperationResult.INTERRUPTED), timings.snapshot().map { it.result })
+
+        compose.runOnIdle {
+            requests[1].complete(listOf(row.copy(bgmId = 11)))
+        }
+        compose.waitForIdle()
+        assertEquals(11L, model.uiState.value.items.single().bgmId)
+        draw()
+        assertEquals(
+            listOf(OperationResult.SUCCESS, OperationResult.INTERRUPTED),
+            timings.snapshot().map { it.result },
+        )
+
         compose.runOnIdle {
             model.setMode(SearchMode.AI_SEMANTIC)
             model.runKeywordQuery("other")
@@ -252,7 +264,10 @@ class FeatureTimingDrawingTest {
             requests.last().complete(listOf(row))
         }
         draw()
-        assertEquals(List(3) { OperationResult.INTERRUPTED }, timings.snapshot().map { it.result })
+        assertEquals(
+            listOf(OperationResult.INTERRUPTED, OperationResult.SUCCESS, OperationResult.INTERRUPTED),
+            timings.snapshot().map { it.result },
+        )
     }
 
     @Test
