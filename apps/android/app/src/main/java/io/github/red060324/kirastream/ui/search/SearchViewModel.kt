@@ -12,6 +12,7 @@ import io.github.red060324.kirastream.domain.policy.AnimeSearchQuery
 import io.github.red060324.kirastream.domain.repository.AiRecommendHit
 import io.github.red060324.kirastream.domain.repository.AiRepository
 import io.github.red060324.kirastream.domain.repository.CatalogRepository
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -40,18 +41,49 @@ class SearchViewModel(
     private val _uiState = MutableStateFlow(SearchUiState())
     val uiState: StateFlow<SearchUiState> = _uiState.asStateFlow()
 
+    @Volatile
+    private var requestGeneration: Long = 0L
+    private var activeJob: Job? = null
     private var pending: Measurement? = null
 
+    /**
+     * Interrupts only the M4.0 first-draw timing measurement (invoked on ON_PAUSE/ON_STOP/exit
+     * via InterruptOnExit). Never cancels an active user search so returning from background
+     * or notification shade still delivers the in-flight result.
+     */
     internal fun leaveSearch() {
         pending?.interrupt()
         pending = null
     }
 
-    override fun onCleared() = leaveSearch()
+    private fun invalidateInFlight(): Long {
+        val nextGen = ++requestGeneration
+        activeJob?.cancel()
+        activeJob = null
+        leaveSearch()
+        return nextGen
+    }
+
+    override fun onCleared() {
+        invalidateInFlight()
+    }
 
     fun setMode(mode: SearchMode) {
-        if (mode != _uiState.value.mode || _uiState.value.errorMessage != null) leaveSearch()
-        _uiState.update { it.copy(mode = mode, errorMessage = null) }
+        val prev = _uiState.value
+        if (mode != prev.mode) {
+            invalidateInFlight()
+            _uiState.update {
+                it.copy(
+                    mode = mode,
+                    isLoading = false,
+                    errorMessage = null,
+                    measurement = null,
+                )
+            }
+        } else if (prev.errorMessage != null) {
+            leaveSearch()
+            _uiState.update { it.copy(errorMessage = null, measurement = null) }
+        }
     }
 
     fun onQueryChange(newQuery: String) {
@@ -84,44 +116,90 @@ class SearchViewModel(
     fun submitSearch() {
         val current = _uiState.value
         val trimmed = current.query.trim()
-        leaveSearch()
+        val gen = invalidateInFlight()
         if (trimmed.isEmpty()) {
-            _uiState.update { it.copy(errorMessage = "请输入搜索关键词或自然语言找番描述") }
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    errorMessage = "请输入搜索关键词或自然语言找番描述",
+                    measurement = null,
+                )
+            }
             return
         }
         val parsed = if (current.mode == SearchMode.KEYWORD) AnimeSearchQuery.parse(trimmed) else null
-        val submitted = when {
-            parsed == null -> timings?.begin(Feature.AI)
-            parsed.isEmpty -> null
-            else -> timings?.begin(Feature.KEYWORD)
+        if (parsed != null && parsed.isEmpty) {
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    errorMessage = "请输入有效的番名或 tag:<标签>",
+                    measurement = null,
+                )
+            }
+            return
         }
+        val submitted = timings?.begin(if (parsed == null) Feature.AI else Feature.KEYWORD)
         pending = submitted
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, errorMessage = null, hasSearched = true, measurement = null) }
-            when {
-                parsed != null -> {
-                    if (parsed.isEmpty) {
-                        _uiState.update {
-                            it.copy(isLoading = false, errorMessage = "请输入有效的番名或 tag:<标签>")
+        _uiState.update {
+            it.copy(
+                isLoading = true,
+                errorMessage = null,
+                hasSearched = true,
+                measurement = null,
+            )
+        }
+        activeJob = viewModelScope.launch {
+            try {
+                if (parsed != null) {
+                    val res = catalogRepository.searchAnimes(query = parsed.keyword, tag = parsed.tag)
+                    if (gen != requestGeneration) return@launch
+                    when (res) {
+                        is CatalogResult.Success -> _uiState.update { state ->
+                            if (gen != requestGeneration) state
+                            else state.copy(
+                                isLoading = false,
+                                measurement = submitted,
+                                items = res.data,
+                                aiHits = emptyList(),
+                                errorMessage = null,
+                            )
                         }
-                        return@launch
+                        is CatalogResult.Failure -> _uiState.update { state ->
+                            if (gen != requestGeneration) state
+                            else state.copy(
+                                isLoading = false,
+                                measurement = submitted,
+                                errorMessage = res.error.message,
+                            )
+                        }
                     }
-                    when (val res = catalogRepository.searchAnimes(query = parsed.keyword, tag = parsed.tag)) {
-                        is CatalogResult.Success -> _uiState.update {
-                            it.copy(isLoading = false, measurement = submitted, items = res.data, aiHits = emptyList(), errorMessage = null)
+                } else {
+                    val res = aiRepository.recommend(trimmed, topK = 6)
+                    if (gen != requestGeneration) return@launch
+                    when (res) {
+                        is CatalogResult.Success -> _uiState.update { state ->
+                            if (gen != requestGeneration) state
+                            else state.copy(
+                                isLoading = false,
+                                measurement = submitted,
+                                aiHits = res.data,
+                                items = emptyList(),
+                                errorMessage = null,
+                            )
                         }
-                        is CatalogResult.Failure -> _uiState.update {
-                            it.copy(isLoading = false, measurement = submitted, errorMessage = res.error.message)
+                        is CatalogResult.Failure -> _uiState.update { state ->
+                            if (gen != requestGeneration) state
+                            else state.copy(
+                                isLoading = false,
+                                measurement = submitted,
+                                errorMessage = res.error.message,
+                            )
                         }
                     }
                 }
-                else -> when (val res = aiRepository.recommend(trimmed, topK = 6)) {
-                    is CatalogResult.Success -> _uiState.update {
-                        it.copy(isLoading = false, measurement = submitted, aiHits = res.data, items = emptyList(), errorMessage = null)
-                    }
-                    is CatalogResult.Failure -> _uiState.update {
-                        it.copy(isLoading = false, measurement = submitted, errorMessage = res.error.message)
-                    }
+            } finally {
+                if (gen == requestGeneration) {
+                    activeJob = null
                 }
             }
         }

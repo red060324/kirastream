@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.LibraryMusic
@@ -211,6 +212,12 @@ private fun DualDomainOfflineDownloadsTab(
             animeOfflineManager != null -> animeOfflineManager.observeAllAnimeDownloads()
             else -> kotlinx.coroutines.flow.flowOf(emptyList())
         }
+    }
+    LaunchedEffect(musicOfflineManager) {
+        musicOfflineManager?.ensureReconciled()
+    }
+    LaunchedEffect(animeOfflineManager) {
+        animeOfflineManager?.ensureReconciled()
     }
     val allItems by allItemsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val animeItems = remember(allItems) { allItems.filter { it.domainId == AnimeDomainId } }
@@ -520,8 +527,11 @@ private fun AnimeOfflineListContent(
                         }
                     }
                     items(groupItems, key = { it.id }) { download ->
+                        val canRetryOrResume = offlineManager?.canRetryOrResume(download) == true
                         OfflineDownloadRow(
                             item = download,
+                            canRetryOrResume = canRetryOrResume,
+                            onOpenDetail = if (bgmId > 0L) ({ onOpenAnime(bgmId) }) else null,
                             onPlay = {
                                 val decoded = AnimeOfflineManager.decodePayload(download.localRef)
                                 val savedPos = historyByBgm[bgmId]
@@ -562,6 +572,8 @@ private fun AnimeOfflineListContent(
 @Composable
 private fun OfflineDownloadRow(
     item: OfflineDownloadItem,
+    canRetryOrResume: Boolean,
+    onOpenDetail: (() -> Unit)?,
     onPlay: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
@@ -622,13 +634,25 @@ private fun OfflineDownloadRow(
                         }
                     }
                     DownloadState.PAUSED -> {
-                        IconButton(onClick = onResume) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = "继续下载")
+                        if (canRetryOrResume) {
+                            IconButton(onClick = onResume) {
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = "继续下载")
+                            }
+                        } else if (onOpenDetail != null) {
+                            IconButton(onClick = onOpenDetail) {
+                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "去详情重选")
+                            }
                         }
                     }
                     DownloadState.FAILED -> {
-                        IconButton(onClick = onRetry) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "重试下载")
+                        if (canRetryOrResume) {
+                            IconButton(onClick = onRetry) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "重试下载")
+                            }
+                        } else if (onOpenDetail != null) {
+                            IconButton(onClick = onOpenDetail) {
+                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "去详情重选")
+                            }
                         }
                     }
                 }

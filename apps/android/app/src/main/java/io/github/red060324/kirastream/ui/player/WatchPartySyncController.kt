@@ -6,7 +6,9 @@ import kotlin.math.abs
  * Pure state machine governing Watch Party playback synchronization:
  * 1. Suppresses local echo broadcasts while a remote seek is still buffering (until STATE_READY + settle window,
  *    with an 8s safety timeout so slow/broken streams never lock out user controls).
- * 2. Tracks the room's reference clock and detects large playback drift (> 2.5s) on periodic 20s checks
+ * 2. Distinguishes explicit user playback intent (play/pause/replay/seek) from transient buffering,
+ *    programmatic media switches, background pause, and screen exit.
+ * 3. Tracks the room's reference clock and detects large playback drift (> 2.5s) on periodic 20s checks
  *    without using aggressive playback-rate pitching.
  */
 class WatchPartySyncController(
@@ -23,6 +25,8 @@ class WatchPartySyncController(
     private var suppressUntilMs: Long = 0L
     private var awaitingRemoteSeekReady: Boolean = false
     private var awaitingSeekDeadlineMs: Long = 0L
+    private var exiting: Boolean = false
+    private var programmaticDepth: Int = 0
 
     fun onRemoteSyncApplied(
         nowMs: Long,
@@ -46,11 +50,54 @@ class WatchPartySyncController(
         suppressUntilMs = maxOf(suppressUntilMs, nowMs + suppressWindowMs)
     }
 
+    fun onLocalExit() {
+        exiting = true
+    }
+
+    fun <T> runProgrammatic(block: () -> T): T {
+        programmaticDepth++
+        return try {
+            block()
+        } finally {
+            programmaticDepth = (programmaticDepth - 1).coerceAtLeast(0)
+        }
+    }
+
     fun onLocalUserEvent(nowMs: Long, isPlaying: Boolean, positionMs: Long) {
         hasReference = true
         refPositionMs = positionMs.coerceAtLeast(0L)
         refWallClockMs = nowMs
         refIsPlaying = isPlaying
+    }
+
+    fun onLocalPlayWhenReadyChanged(
+        nowMs: Long,
+        playWhenReady: Boolean,
+        reasonIsUserRequest: Boolean,
+        positionMs: Long,
+    ): String? {
+        if (!reasonIsUserRequest || !shouldBroadcastLocalEvent(nowMs)) return null
+        onLocalUserEvent(nowMs, playWhenReady, positionMs)
+        return if (playWhenReady) "play" else "pause"
+    }
+
+    fun onLocalReplayFromEnded(
+        nowMs: Long,
+        positionMs: Long = 0L,
+    ): String? {
+        if (!shouldBroadcastLocalEvent(nowMs)) return null
+        onLocalUserEvent(nowMs, true, positionMs)
+        return "play"
+    }
+
+    fun onLocalSeek(
+        nowMs: Long,
+        wantsPlay: Boolean,
+        targetMs: Long,
+    ): String? {
+        if (!shouldBroadcastLocalEvent(nowMs)) return null
+        onLocalUserEvent(nowMs, wantsPlay, targetMs)
+        return "seek"
     }
 
     fun onPlaybackReady(nowMs: Long) {
@@ -62,6 +109,7 @@ class WatchPartySyncController(
     }
 
     fun shouldBroadcastLocalEvent(nowMs: Long): Boolean {
+        if (exiting || programmaticDepth > 0) return false
         if (awaitingRemoteSeekReady) {
             if (nowMs <= awaitingSeekDeadlineMs) {
                 return false
@@ -104,5 +152,7 @@ class WatchPartySyncController(
         suppressUntilMs = 0L
         awaitingRemoteSeekReady = false
         awaitingSeekDeadlineMs = 0L
+        exiting = false
+        programmaticDepth = 0
     }
 }
