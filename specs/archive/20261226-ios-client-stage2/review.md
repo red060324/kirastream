@@ -48,3 +48,20 @@ Approval-Digest: 9aa13c8a297a2770249f8661f6e2eb968ee3ed49e7b1c0db59766d73930d5f7
 |REV-31|方案|Minor|spec.md / plan.md / test-plan.md 边缘交互与 `Q02`/`Q09`|补齐 `SiteVerificationSheet` 下滑关闭、番剧配额 `128MB–1GB`（默认 `256MB`）、损坏弹窗删除/关闭退出、PiP 期间音乐 Tab 轻量提示、`player.defaultRate` 暂停切速不自播、`#EXT-X-BYTERANGE` 范围收窄注记、`project.yml` 4 框架及 `Q02`/`Q09` 声明|同步补入正式文档与验证计划|已复核|已全部补齐并经产品/技术/测试三方第 2 轮复核确认闭环|
 |REV-32|方案|Minor|tasks.md T-8 / test-plan.md `V-13.a`, `V-10.a`/`V-17.a`|测试复审第 2 轮实施提醒：`V-13.a` 归属 `:core-music:iosTest` 的 3 项（切音质保进度、`REPEAT_ONE + END_OF_TRACK`、下滑隐藏转暂停清零 `dismissedWhilePlaying`）须在实施 `T-8` 时一并补写；断网选集纯离线测试建议同时设 `rules = []` 实证离线合并兜底|实施 `T-8` 时严格落盘该 3 项 `:core-music:iosTest` 用例及 `rules = []` 断网选集用例|采纳|属实施期编码细化，已对齐 `V-13.a`/`V-10.a`/`V-17.a` 必测要求，无需改动冻结方案摘要|
 |REV-33|方案|Suggestion|tasks.md T-1, T-8 / test-plan.md `V-16.a`|技术与测试复审第 2 轮实施提醒：1) `IosOfflineDownloadStoreAdapter.upsertItemJson` 建议加 `@Throws` 或 `runCatching` 返回 `Boolean`；2) `PlatformHttpIosTest.kt` 严守 `:core-common` 零业务域词红线；3) `V-16.a` 提及的 `reloadApiBaseUrl` 实际方法名为 `reloadNetworkContainer(apiBaseUrl:)`，实施直接复用现有方法|实施 `T-1` 与 `T-8` 时全部直接遵照执行|采纳|属无阻断实施期提醒，不改变任何行为契约与冻结摘要|
+
+## 交付前独立复核
+
+本节记录同一批准范围的实现复核，Approval-Digest 与上表一致。方法为独立只读核对固定提交、构造反例、在隔离环境复跑局部用例。模拟器结果另见 [交付报告](report.md)。
+
+- `ac3_review` 在 `99ca4c4` 指出媒体请求沿用页面 Cookie、本地清单向子资源传递敏感头、超时未清理验证页和旧回调仍可能写入。`17cf2cf` 按实际媒体 URL 选取 Cookie，为页面和回调校验当前会话，加入真实 GET、POST、自签证书、取消及页面释放检查。复核又发现 POST 挑战夹具格式和抢占后状态问题。
+- `ac3_review` 在 `dafa185` 复跑同一 SQLite 探针。前台占用后 100、200、300 ms 三次读取均从旧版的 RESOLVING 变为 QUEUED，后台解析只开始一次，释放后才再次进入。`preemptedEpisodeRemainsQueued` 独立复跑通过。`df1e954` 抽取页面挂载方法及增加连接计数后，原 AC-3 路径复核没有新增阻断。
+- `ios_evidence` 在 `99ca4c4` 指出冷启动旧快照误删新目录、重绑失败后未解锁、短媒体无法证明续播和锁屏封面缺正对照。`17cf2cf` 修复上述问题。`dafa185` 再补分段请求、跨 Tab 同一播放项时间推进和 KMP 下载三态观察。
+- `ios_evidence` 对 `df1e954` 提出两个反例。把封面直接写入音乐盘无法发现实际候选行选错域，仅统计收藏列表行数会把占位行误认为离线剧集。`4d04cfc` 使用真实 SwiftUI 行及独立的本地封面请求逐一验证，并补充重试、换线、流式读取和配额回收。该版本在复核范围内无剩余阻断或重大问题。
+- `ac3_review` 在隔离的 macOS 环境复现了零端口使验证页打开空白页的竞态。在同一夹具等待非零端口后，两个 WebView 先后收到证书不受信任错误。该复核人在 `5f23806` 核对了 V-7 至 V-9、V-18 的请求计数、握手后数据、卸载与释放条件。
+- `ios_evidence` 复核了第二轮模拟器进度写回失败的两条可能路径，包括过期的周期回调和未完成的恢复请求。`5f23806` 以播放项与请求序号隔离回调，保存时读取真实位置，增加连续拖动与重绑后暂停位置的检查。另核对了页面卸载、SQLite 幂等关闭、重开与删库顺序。
+- 两位复核者对同版上述范围均未发现剩余阻断或重大问题。模拟器上的页面释放与播放结果以同版 CI 为准。
+- `ios_evidence` 另用同版 SQLite 下载管理器及 HTTP 夹具，在 GET 延迟的反例中复现 8 秒时已收到下载状态但尚未收到请求。独立反例验证了回调放行后真实 GET、完成和重下均成功。
+- `23ebd30` 限于番剧离线测试，两位复核者分别对照 `5f23806` 核对前台排队、同一剧集 ID 的三态、真实请求、重下、损坏后删除与断网双入口，并确认其余页面与播放用例保留。均无剩余阻断或重大问题。
+- `0ce8551` 同步主干的独立 iOS CI 并修订断点测试读取文件大小的方式。两位复核者确认仍须在 5 秒内看到实际写入，原暂停、删除、受保护页面与音源管理断言保留，未发现阻断或重大问题。随后同步 [#83](https://github.com/red060324/kirastream/pull/83) 的共享计时模块，`apps/ios`、`:shared-ios` 及本变更的 KMP 测试均保持不变。
+
+最终验收采用 `ed6ce1b` 的 [iOS 模拟器与共享核心作业](https://github.com/red060324/kirastream/actions/runs/52010396346/job/160811157456)，运行覆盖与真机边界按日志记录。

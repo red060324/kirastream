@@ -3,7 +3,7 @@
 Format: 2
 Spec ID: 20261226-ios-client-stage2
 Tier: Full
-Status: APPROVED
+Status: IMPLEMENTED
 Branch: feat/ios-client-stage2
 Base: a27cdd141e7dedab740d2ecb7d7e5d5db604d93a
 
