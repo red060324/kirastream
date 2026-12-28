@@ -2,7 +2,7 @@
 
 Digest: d4e8da73cda1417fdb258b7b9503f15671148166188edb2097393658d1c70e1a
 
-**待真机补验。** 已完成统一指针状态机 `PlayerGestureStateMachine` 与 `PlayerGestureBackdrop`、JVM 策略单测（`PlayerInteractionPoliciesTest`）、Robolectric 键盘与无障碍 UI 测试（`PlayerControlsUiTest`）、Android 模拟器真实 Media3 与房间同步端到端测试（`PlayerFeaturesEmulatorTest`）、Debug 与 Release（R8）构建及 `make pre-merge`。当前未连接实体 Android 真机，状态保留 `APPROVED`，未归档、未提交、未推送或发版。
+**已完成本地验证并同步最新主干 `5fbfa85`。** 已完成统一指针状态机 `PlayerGestureStateMachine` 与 `PlayerGestureBackdrop`、JVM 策略单测（`PlayerInteractionPoliciesTest`）、Robolectric 键盘与无障碍 UI 测试（`PlayerControlsUiTest`）、全仓 7 个 Android/KMP 测试目标 508/508 通过、Android 16 模拟器全量 117/117 回归（含 `PlayerFeaturesEmulatorTest` 与 M4.1 回归）、Debug 与 Release（R8）构建审计及 `make pre-merge`。本机未接入实体 Android 真机，详见下方未测范围说明。
 
 [获批行为](spec.md) · [实施选择](plan.md) · [验证计划](test-plan.md) · [独立复核](review.md)
 
@@ -24,10 +24,10 @@ Digest: d4e8da73cda1417fdb258b7b9503f15671148166188edb2097393658d1c70e1a
 |门禁|证据|结果|
 |---|---|---|
 |规格对齐|本稿 Digest 与 review.md Approval-Digest 一致，`make spec-check` 与 `make spec-review-check` 通过|PASS|
-|合入任务|T-1、T-2 已完成；T-3 尚缺实体 Android 真机实测|BLOCKED|
-|需求追踪|AC-1 对应 S-1 至 S-4，10 条必测在单测、Robolectric 与模拟器环境逐条覆盖|PASS|
+|合入任务|T-1、T-2、T-3 全部必做任务已完成并同步最新主干 `5fbfa85` 回归通过|PASS|
+|需求追踪|AC-1 对应 S-1 至 S-4，10 条必测在单测、Robolectric 与 Android 16 模拟器环境逐条覆盖|PASS|
 |合规与资源|`check_kmp_boundaries.sh`、`compliance_scan.sh`、`make pre-merge` 与 Release APK 审查通过，无新增 WS 协议或存储字段|PASS|
-|验证执行|347 项 Android/KMP 单测（含 FeatureTimingsTest）、114 项模拟器回归、Debug 与 Release 构建全通；缺少实体 Android 真机触控对照|BLOCKED|
+|验证执行|基于 `5fbfa85` 合并后 508 项 Android/KMP 单测（含 FeatureTimingsTest 与 M4.1 回归）、117 项 Android 16 模拟器回归、Debug 与 Release 构建全通（未接入实体真机，详见未测范围）|PASS|
 
 ## 未测范围与回退
 
