@@ -269,7 +269,6 @@ internal fun PlayerScreen(
     var doubleTapFeedbackSeq by remember { mutableLongStateOf(0L) }
     var danmakuInput by remember { mutableStateOf("") }
     var currentPositionMs by remember { mutableLongStateOf(0L) }
-    var syncVersion by remember(request, profileId) { mutableLongStateOf(0L) }
     var gestureHudText by remember { mutableStateOf<String?>(null) }
     var isCreatingRoom by remember { mutableStateOf(false) }
     var initialRoomStarted by remember(payload) { mutableStateOf(false) }
@@ -354,12 +353,22 @@ internal fun PlayerScreen(
     fun currentMedia() = stillSelected() && progress.isCurrent(exoPlayer.currentMediaItem?.localConfiguration?.tag)
 
     fun setPlayerPlayWhenReadyProgrammatically(wantsPlay: Boolean) {
-        programmaticGuard.changingPlayWhenReady = true
-        try {
-            exoPlayer.playWhenReady = wantsPlay
-        } finally {
-            programmaticGuard.changingPlayWhenReady = false
+        watchPartySyncController.runProgrammatic {
+            programmaticGuard.changingPlayWhenReady = true
+            try {
+                exoPlayer.playWhenReady = wantsPlay
+            } finally {
+                programmaticGuard.changingPlayWhenReady = false
+            }
         }
+    }
+
+    val onWatchPartyReplayFromEnded: () -> Unit = {
+        dispatchWatchPartyReplayFromEnded(
+            syncController = watchPartySyncController,
+            isInRoom = { watchPartyClient.connectedRoomCode.value != null },
+            sendSync = { action, pos -> watchPartyClient.sendSync(action = action, positionMs = pos) },
+        )
     }
 
     fun endTemporaryHoldSpeed(pressId: Long? = null) {
@@ -380,7 +389,16 @@ internal fun PlayerScreen(
 
     fun applyRemoteRoomAction(action: RoadPlaybackCoordinator.AppliedRemoteAction) {
         val nowMs = System.currentTimeMillis()
-        val effectivePlaying = action.playIntent ?: exoPlayer.playWhenReady
+        val effectivePlaying = resolveWatchPartyRemoteTargetPlaying(
+            action = when (action.playIntent) {
+                true -> "play"
+                false -> "pause"
+                null -> "seek"
+            },
+            needSeek = action.didSeek,
+            playWhenReady = exoPlayer.playWhenReady,
+            wantsPlay = exoPlayer.wantsPlay(),
+        )
         val effectivePos = action.positionMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
         watchPartySyncController.onRemoteSyncApplied(
             nowMs = nowMs,
@@ -389,11 +407,13 @@ internal fun PlayerScreen(
             didSeek = action.didSeek,
             suppressWindowMs = action.suppressWindowMs,
         )
-        if (action.didSeek && action.positionMs != null) {
-            exoPlayer.seekTo(action.positionMs)
-        }
-        action.playIntent?.let { wantPlay ->
-            setPlayerPlayWhenReadyProgrammatically(wantPlay)
+        watchPartySyncController.runProgrammatic {
+            if (action.didSeek && action.positionMs != null) {
+                exoPlayer.seekTo(action.positionMs)
+            }
+            action.playIntent?.let { wantPlay ->
+                setPlayerPlayWhenReadyProgrammatically(wantPlay)
+            }
         }
         action.hudMessage?.let { gestureHudText = it }
     }
@@ -408,8 +428,7 @@ internal fun PlayerScreen(
         }
         if (exoPlayer.playbackState == Player.STATE_ENDED) {
             coordinator.onUserPlayIntent(true)
-            exoPlayer.seekTo(0L)
-            exoPlayer.play()
+            exoPlayer.togglePlayback(onWatchPartyReplayFromEnded)
         } else {
             val next = !exoPlayer.playWhenReady
             coordinator.onUserPlayIntent(next)
@@ -476,22 +495,27 @@ internal fun PlayerScreen(
         }
     }
 
-    fun prepareMedia(mediaSource: MediaSource, tag: Any) {
+    fun prepareMedia(
+        mediaSource: MediaSource,
+        tag: Any,
+        playWhenReadyOverride: Boolean? = null,
+    ) {
         val opening = progress.open(activeEpisodeId, tag)
         holdSpeedHintVisible = false
         val deferPlay = !coordinator.inRoomOrConnecting && progress.hasPendingNonZeroResume
-        val initialPlay = coordinator.resolvePreparePlayWhenReady(
+        val initialPlay = playWhenReadyOverride ?: coordinator.resolvePreparePlayWhenReady(
             requestSerial = request.serial,
             deferPlayUntilReady = deferPlay,
         )
         // Media3 calls both a user tap and programmatic startup USER_REQUEST.
-        // Set the initial intent before attaching this tag so startup cannot be
-        // relayed as a new room command. Once attached, actual controls work as usual.
-        setPlayerPlayWhenReadyProgrammatically(initialPlay)
-        exoPlayer.observeFrames(opening)
-        exoPlayer.setMediaSource(mediaSource)
-        exoPlayer.setPlaybackSpeed(coordinator.userSpeed)
-        exoPlayer.prepare()
+        // Wrap the entire programmatic load so startup cannot echo to Watch Party.
+        watchPartySyncController.runProgrammatic {
+            setPlayerPlayWhenReadyProgrammatically(initialPlay)
+            exoPlayer.observeFrames(opening)
+            exoPlayer.setMediaSource(mediaSource)
+            exoPlayer.setPlaybackSpeed(coordinator.userSpeed)
+            exoPlayer.prepare()
+        }
     }
 
     fun loadStreamWithMode(
@@ -501,6 +525,7 @@ internal fun PlayerScreen(
         cookie: String?,
         isHlsHint: Boolean,
         mode: PlaybackRetryMode,
+        targetPlayWhenReady: Boolean? = null,
     ) {
         if (url.isBlank()) {
             isBuffering = false
@@ -569,7 +594,7 @@ internal fun PlayerScreen(
                 .setLoadErrorHandlingPolicy(errorPolicy)
                 .createMediaSource(mediaItem)
         }
-        prepareMedia(mediaSource, tag)
+        prepareMedia(mediaSource, tag, playWhenReadyOverride = targetPlayWhenReady)
     }
 
     fun loadPureOffline(offlinePayload: io.github.red060324.kirastream.domain.model.AnimeOfflinePayload) {
@@ -602,8 +627,10 @@ internal fun PlayerScreen(
         initialOperation = null
         playbackLog?.select(rule?.name.orEmpty(), operation)
         hlsPrefetcher.stop()
-        exoPlayer.stop()
-        exoPlayer.clearMediaItems()
+        watchPartySyncController.runProgrammatic {
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+        }
         resolvePlayback(
             source = playerSource, payload = payload, request = request, operation = operation,
             current = ::stillSelected,
@@ -770,6 +797,18 @@ internal fun PlayerScreen(
                 gestureHudText = "已为你续播至上次进度"
             }
         }
+        val watchPartyListener = createWatchPartyPlayerListener(
+            player = exoPlayer,
+            syncController = watchPartySyncController,
+            isInRoom = { watchPartyClient.connectedRoomCode.value != null },
+            sendSync = { action, pos ->
+                watchPartyClient.sendSync(action = action, positionMs = pos)
+            },
+            shouldProcessSeek = { newPosition ->
+                currentMedia() && progress.isCurrent(newPosition.mediaItem?.localConfiguration?.tag)
+            },
+            onBeforeLocalSeekBroadcast = { startMeasurement?.interrupt() },
+        )
         val listener = object : AnalyticsListener {
             override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
                 if (!accepts(eventTime)) return
@@ -782,7 +821,6 @@ internal fun PlayerScreen(
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     PlaybackTrace.finish("就绪")
-                    watchPartySyncController.onPlaybackReady(System.currentTimeMillis())
                     isAutoRetrying = false
                     playerErrorMsg = null
                     // Start 3-way parallel HLS prefetch ONLY for online playback after first frame is ready.
@@ -821,10 +859,12 @@ internal fun PlayerScreen(
                             PlaybackTrace.finish("续播失败")
                         }
                         is PlaybackProgress.ResumeReadyDecision.Seek -> {
-                            exoPlayer.seekTo(decision.targetMs)
-                            val desiredPlay = coordinator.desiredPlayIntentForCurrentRequest()
-                            if (exoPlayer.playWhenReady != desiredPlay) {
-                                setPlayerPlayWhenReadyProgrammatically(desiredPlay)
+                            watchPartySyncController.runProgrammatic {
+                                exoPlayer.seekTo(decision.targetMs)
+                                val desiredPlay = coordinator.desiredPlayIntentForCurrentRequest()
+                                if (exoPlayer.playWhenReady != desiredPlay) {
+                                    setPlayerPlayWhenReadyProgrammatically(desiredPlay)
+                                }
                             }
                         }
                         PlaybackProgress.ResumeReadyDecision.None -> {
@@ -876,7 +916,12 @@ internal fun PlayerScreen(
                 val httpCode = rangeFailure?.code ?: generateSequence(cause) { it.cause }
                     .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
                     .firstOrNull()?.responseCode ?: 0
-                // Silent automatic 2-step smart fallback (no extra overlapping toast popups!):
+                val fallbackPlayWhenReady: Boolean? = if (watchPartyClient.connectedRoomCode.value != null) {
+                    exoPlayer.playWhenReady
+                } else {
+                    null
+                }
+                // Silent automatic 2-step smart fallback dispatched outside ListenerSet.flushEvents().
                 if (autoFallbackStep == 0 && (httpCode == 403 || httpCode == 401 || httpCode == 400)) {
                     autoFallbackStep = 1
                     isAutoRetrying = true
@@ -885,7 +930,19 @@ internal fun PlayerScreen(
                     } else {
                         PlaybackRetryMode.NO_REFERER
                     }
-                    loadStreamWithMode(resolvedStreamUrl, resolvedReferer, resolvedUserAgent, resolvedCookie, resolvedIsHls, nextMode)
+                    scope.launch {
+                        if (stillSelected()) {
+                            loadStreamWithMode(
+                                url = resolvedStreamUrl,
+                                referer = resolvedReferer,
+                                ua = resolvedUserAgent,
+                                cookie = resolvedCookie,
+                                isHlsHint = resolvedIsHls,
+                                mode = nextMode,
+                                targetPlayWhenReady = fallbackPlayWhenReady,
+                            )
+                        }
+                    }
                     return
                 }
                 if (autoFallbackStep <= 1 && !activeRetryMode.forceHls && !resolvedIsHls &&
@@ -893,7 +950,19 @@ internal fun PlayerScreen(
                 ) {
                     autoFallbackStep = 2
                     isAutoRetrying = true
-                    loadStreamWithMode(resolvedStreamUrl, resolvedReferer, resolvedUserAgent, resolvedCookie, true, PlaybackRetryMode.FORCE_HLS)
+                    scope.launch {
+                        if (stillSelected()) {
+                            loadStreamWithMode(
+                                url = resolvedStreamUrl,
+                                referer = resolvedReferer,
+                                ua = resolvedUserAgent,
+                                cookie = resolvedCookie,
+                                isHlsHint = true,
+                                mode = PlaybackRetryMode.FORCE_HLS,
+                                targetPlayWhenReady = fallbackPlayWhenReady,
+                            )
+                        }
+                    }
                     return
                 }
                 if (autoFallbackStep <= 2 && !activeRetryMode.bypassCache &&
@@ -901,7 +970,19 @@ internal fun PlayerScreen(
                 ) {
                     autoFallbackStep = 3
                     isAutoRetrying = true
-                    loadStreamWithMode(resolvedStreamUrl, resolvedReferer, resolvedUserAgent, resolvedCookie, resolvedIsHls, PlaybackRetryMode.BYPASS_CACHE)
+                    scope.launch {
+                        if (stillSelected()) {
+                            loadStreamWithMode(
+                                url = resolvedStreamUrl,
+                                referer = resolvedReferer,
+                                ua = resolvedUserAgent,
+                                cookie = resolvedCookie,
+                                isHlsHint = resolvedIsHls,
+                                mode = PlaybackRetryMode.BYPASS_CACHE,
+                                targetPlayWhenReady = fallbackPlayWhenReady,
+                            )
+                        }
+                    }
                     return
                 }
 
@@ -927,7 +1008,9 @@ internal fun PlayerScreen(
             }
 
             override fun onPlayWhenReadyChanged(
-                eventTime: AnalyticsListener.EventTime, playWhenReady: Boolean, reason: Int,
+                eventTime: AnalyticsListener.EventTime,
+                playWhenReady: Boolean,
+                reason: Int,
             ) {
                 if (!accepts(eventTime)) return
                 if (!programmaticGuard.changingPlayWhenReady &&
@@ -938,18 +1021,6 @@ internal fun PlayerScreen(
                         endTemporaryHoldSpeed()
                     }
                 }
-                // Buffering and seek completion also toggle isPlaying. Relay intent only.
-                if (connectedRoomCode == null || programmaticGuard.changingPlayWhenReady ||
-                    reason != Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
-                ) return
-                val now = System.currentTimeMillis()
-                if (!watchPartySyncController.shouldBroadcastLocalEvent(now)) return
-                val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                watchPartySyncController.onLocalUserEvent(now, playWhenReady, pos)
-                watchPartyClient.sendSync(
-                    action = if (playWhenReady) "play" else "pause",
-                    positionMs = pos,
-                )
             }
 
             override fun onPositionDiscontinuity(
@@ -960,7 +1031,6 @@ internal fun PlayerScreen(
             ) {
                 if (reason != Player.DISCONTINUITY_REASON_SEEK || !accepts(eventTime)) return
                 if (!progress.isCurrent(newPosition.mediaItem?.localConfiguration?.tag)) return
-                // Room seeks are classified below by the existing broadcast gate (it is stateful).
                 exoPlayer.observeFrames(
                     progress.onSeek(oldPosition.positionMs, newPosition.positionMs, roomSync = connectedRoomCode != null),
                 )
@@ -969,17 +1039,14 @@ internal fun PlayerScreen(
                 }
                 PlaybackTrace.start(if (activeStreamUseHls) "HLS" else "MP4", newPosition.positionMs)
                 if (exoPlayer.playbackState == Player.STATE_READY) PlaybackTrace.finish("已就绪")
-                if (connectedRoomCode == null) return
-                val now = System.currentTimeMillis()
-                if (!watchPartySyncController.shouldBroadcastLocalEvent(now)) return
-                startMeasurement?.interrupt()
-                val targetMs = newPosition.positionMs.coerceAtLeast(0L)
-                watchPartySyncController.onLocalUserEvent(now, exoPlayer.playWhenReady, targetMs)
-                watchPartyClient.sendSync(action = "seek", positionMs = targetMs)
             }
         }
+        exoPlayer.addListener(watchPartyListener)
         exoPlayer.addAnalyticsListener(listener)
-        onDispose { exoPlayer.removeAnalyticsListener(listener) }
+        onDispose {
+            exoPlayer.removeListener(watchPartyListener)
+            exoPlayer.removeAnalyticsListener(listener)
+        }
     }
 
     // Auto-scroll room chat when new message arrives
@@ -1013,11 +1080,6 @@ internal fun PlayerScreen(
         LaunchedEffect(socketClient, profileId) {
             if (!stillSelected()) return@LaunchedEffect
             socketClient.connect()
-            if (payload.watchRoomCode.isNullOrBlank()) {
-                val saved = syncRepository.getProgress(activeEpisodeId, profileId)
-                if (!stillSelected()) return@LaunchedEffect
-                if (saved != null) syncVersion = saved.version
-            }
             launch {
                 if (!stillSelected()) return@launch
                 val all = danmakuRepository.getAllEpisodeDanmakus(activeEpisodeId)
@@ -1068,31 +1130,17 @@ internal fun PlayerScreen(
     }
 
     // Periodic 5-second local persistence + 10-second cloud progress sync (cloud skipped in pure offline mode)
-    LaunchedEffect(exoPlayer, request, profileId, route) {
-        if (!online && route !is PlaybackExecutionRoute.PureOffline) return@LaunchedEffect
-        var tick = 0
-        while (true) {
-            delay(5_000L)
-            tick++
-            persistLocalWatchSnapshot()
-            if (online && tick % 2 == 0) {
-                val pos = positionForSave() ?: continue
-                val dur = exoPlayer.duration.coerceAtLeast(0L)
-                if (pos > 0L) {
-                    val updated = syncRepository.saveProgress(
-                        episodeId = activeEpisodeId,
-                        positionMs = pos,
-                        durationMs = dur,
-                        expectedVersion = syncVersion,
-                        profileId = profileId,
-                    )
-                    if (stillSelected() && updated != null) {
-                        syncVersion = updated.version
-                    }
-                }
-            }
-        }
-    }
+    PlayerCloudSyncEffect(
+        activeEpisodeId = activeEpisodeId,
+        profileId = profileId,
+        isPureOfflineSession = !online,
+        watchRoomCode = payload.watchRoomCode,
+        syncRepository = syncRepository,
+        syncKey = listOf(exoPlayer, request, route),
+        positionForSave = { positionForSave() },
+        durationProvider = { exoPlayer.duration.coerceAtLeast(0L) },
+        onPersistLocalSnapshot = { persistLocalWatchSnapshot() },
+    )
 
     // 60/120Hz position clock + sharded bucket pre-fetching (skipped in pure offline mode).
     LaunchedEffect(exoPlayer, request, online) {
@@ -1221,10 +1269,7 @@ internal fun PlayerScreen(
             doubleTapFeedbackText = null
             selection.close()
             isExitingPlayer = true
-            runCatching {
-                exoPlayer.pause()
-                exoPlayer.clearVideoSurface()
-            }
+            performWatchPartyExitBack(exoPlayer, watchPartySyncController)
             playerViewRef?.let { view ->
                 view.player = null
                 view.visibility = android.view.View.GONE
@@ -1245,6 +1290,7 @@ internal fun PlayerScreen(
             }
         },
         onPipTogglePlayback = { toggleUserPlayback() },
+        onReplayFromEnded = onWatchPartyReplayFromEnded,
     ) { inPip ->
         if (inPip) {
             closeEpisodeDrawer()
@@ -1586,6 +1632,7 @@ internal fun PlayerScreen(
                             onPip = enterPip,
                             onSkip = skipIntro,
                             onRetry = { selection.retry(request) },
+                            onReplayFromEnded = onWatchPartyReplayFromEnded,
                             onSeek = { targetMs ->
                                 if (stillSelected() && !isTouchLocked) {
                                     startMeasurement?.interrupt()
@@ -1795,7 +1842,7 @@ internal fun PlayerScreen(
                                                                 referer = resolvedReferer,
                                                                 userAgent = resolvedUserAgent,
                                                                 positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                                                                isPlaying = exoPlayer.isPlaying,
+                                                                isPlaying = resolveWatchPartyCreateRoomPlaying(exoPlayer),
                                                             ),
                                                         ).onSuccess { created ->
                                                             lastShareText = created.shareText

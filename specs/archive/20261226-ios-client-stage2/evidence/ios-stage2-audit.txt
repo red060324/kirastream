@@ -1,0 +1,74 @@
+=== KiraStream iOS Stage 2 Code & Environment Audit ===
+Base Commit: a27cdd141e7dedab740d2ecb7d7e5d5db604d93a (main, after PR #68/#69/#72/#73/#74/#77)
+Branch: feat/ios-client-stage2
+Host OS: macOS 26.6.2 (arm64), CommandLineTools only (no Xcode.app), Swift 6.3.3, JDK 17, Gradle 9.9.4 (CI pins Gradle 8.10.2)
+Environment Note: All Swift/AVFoundation/Network.framework probes below were executed on macOS 26.6.2 (substitute environment). iOS 17+ Simulator linking, UIKit/AVKit/WebKit XCTest, and Ktor Darwin runtime remain target-environment checks for GitHub Actions `macos-15` `ios-gate`; physical device PiP home-screen floating, App Suspension socket lifecycle, and Jetsam memory pressure remain real-device untested boundaries.
+
+1. Local Toolchain & Build Probes (Reproducible Commands)
+- Command 1 (`KiraIOSCore` build):
+  `cd apps/ios/Packages/KiraIOSCore && swift build`
+  Result: PASS in 0.23s
+- Command 2 (`KiraIOSCore` unit tests with CLT Testing.framework rpath):
+  `cd apps/ios/Packages/KiraIOSCore && swift test -Xswiftc -F/Library/Developer/CommandLineTools/Library/Developer/Frameworks -Xlinker -F/Library/Developer/CommandLineTools/Library/Developer/Frameworks -Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/Frameworks -Xlinker -rpath -Xlinker /Library/Developer/CommandLineTools/Library/Developer/usr/lib`
+  Result: PASS 7/7 `@Test` in 0.257s
+- Command 3 (KMP 4-module iOS Simulator klib compile):
+  `cd apps/android && gradle :core-common:compileKotlinIosSimulatorArm64 :core-anime:compileKotlinIosSimulatorArm64 :core-music:compileKotlinIosSimulatorArm64 :shared-ios:compileKotlinIosSimulatorArm64 --no-daemon`
+  Result: BUILD SUCCESSFUL in 37s
+
+2. Probe A: Network.framework Pinned-IP TLS with Explicit SNI & Hostname Verification (Zero-TOCTOU Anti-DNS-Rebinding)
+- Purpose: Verify whether pure Swift `KiraIOSCore` can pin an upstream TLS connection directly to a `UpstreamAddressValidator`-validated literal IPv4/IPv6 address while preserving TLS SNI and `SecPolicyCreateSSL(true, originalHost)` certificate hostname verification without `URLSession` DNS hooks.
+- Method: Generated Apple-compliant CA + leaf cert (`SAN=DNS:pinned.kirastream.local`, `EKU=serverAuth`, `KU=digitalSignature,keyEncipherment`) via `openssl`, ran local Python TLS server on `127.0.0.1:<port>` capturing `sni_callback`, connected via `NWConnection(to: .hostPort(host: .ipv4(127.0.0.1), port:), using: NWParameters(tls:))` with `sec_protocol_options_set_tls_server_name` and `sec_protocol_options_set_verify_block` (`SecPolicyCreateSSL(true, expectedHostname)` + `SecTrustEvaluateWithError`).
+- Observed Output (macOS 26.6.2 + Swift 6.3.3):
+  - `A1_MATCH_HOST` (`expected=pinned.kirastream.local`, `sni=pinned.kirastream.local`): `OK:SNI=pinned.kirastream.local`
+  - `A2_MISMATCH_HOST` (`expected=evil.example.com`, `sni=pinned.kirastream.local`): `WAITING:-9808: bad certificate format` (rejected)
+  - `TLS_CAPTURED_SNIS: ['pinned.kirastream.local', 'pinned.kirastream.local']`
+
+3. Probe B: AVPlayer Real Playback of Multi-Level HLS + AES-128 `#EXT-X-KEY` + Disguised TS Extensions over `127.0.0.1`
+- Purpose: Test real `AVPlayer` + `AVPlayerItem` playback (not just `AVURLAsset.load(.isPlayable)` playlist parsing) against a local `127.0.0.1` HTTP server serving:
+  (B1) Master `.m3u8` -> `sub/media.m3u8` -> `#EXT-X-KEY:METHOD=AES-128,URI="../key.bin",IV=0x...1` + AES-128-CBC encrypted synthetic MPEG-TS segment (80 frames ADTS AAC-LC, 1.857s)
+  (B2) Plain MPEG-TS segment served as `seg_as_ts.ts` (`Content-Type: video/mp2t`)
+  (B3) Same pure MPEG-TS bytes served as `seg_as_mp4.mp4` (`Content-Type: video/mp4`)
+  (B4) Same pure MPEG-TS bytes served as `seg_as_jpg.jpg` (`Content-Type: image/jpeg`)
+- Observed Output (macOS 26.6.2 AVFoundation):
+  - `B1_MULTI_LEVEL_AES128_HLS: READY status=1 loadedSec=1.858 curSec=0.000 errEvents=0 access=[uri=http://127.0.0.1:58439/hls/sub/media.m3u8 bytes=4144]`
+  - `B2_TS_AS_TS_VIDEO_MP2T: READY status=1 loadedSec=1.858 curSec=0.000 errEvents=0 access=[uri=http://127.0.0.1:58439/hls/disguised_rewritten_ts.m3u8 bytes=4136]`
+  - `B3_TS_AS_MP4_VIDEO_MP4: READY status=1 loadedSec=1.858 curSec=0.000 errEvents=0 access=[uri=http://127.0.0.1:58439/hls/disguised_as_mp4.m3u8 bytes=4136]`
+  - `B4_TS_AS_JPG_IMAGE_JPEG: READY status=1 loadedSec=1.858 curSec=0.000 errEvents=0 access=[uri=http://127.0.0.1:58439/hls/disguised_as_jpg.m3u8 bytes=4136]`
+  - Server HTTP Request Log confirmed real fetch of all 4 tiers: `/hls/master.m3u8`, `/hls/sub/media.m3u8`, `/hls/seg0_enc.ts`, `/hls/key.bin`, `/hls/seg_as_ts.ts`, `/hls/seg_as_mp4.mp4`, `/hls/seg_as_jpg.jpg` (all 200 OK).
+- Limitation Noted: Synthetic TS had clean `0x47` sync bytes without prepended fake PNG/JPEG header bytes; sites using obfuscated PNG-prefixed TS or stricter iOS builds remain edge cases, and proxy rewriting unknown HLS segments (without `#EXT-X-MAP`) to `.ts` (`video/mp2t`) is still cleaner than `.mp4`.
+
+4. Probe C: AVURLAsset.audiovisualTypes() & FLV/MKV/WebM Rejection
+- Method: Inspected `AVURLAsset.audiovisualTypes()` and `AVURLAsset.audiovisualMIMETypes()`, and called `try await AVURLAsset(url: ...).load(.isPlayable)` on minimal valid-header synthetic `test.flv`, `test.mkv`, `test.webm`.
+- Observed Output (macOS 26.6.2 AVFoundation):
+  - `C1_HAS_FLV_UTI=false`, `C1_HAS_MKV_UTI=false`, `C1_HAS_WEBM_UTI=false`
+  - `C1_HAS_FLV_MIME=false`, `C1_HAS_MKV_MIME=false`, `C1_HAS_WEBM_MIME=false`
+  - Supported video/HLS MIMEs include: `application/vnd.apple.mpegurl`, `application/x-mpegurl`, `video/mp2t`, `video/mp4`, `video/quicktime`, `video/x-m4v` (no FLV/Matroska/WebM).
+  - `C2_test.flv`: `ERROR AVFoundationErrorDomain code=-11828 underlying=NSOSStatusErrorDomain:-12847 desc=Cannot Open`
+  - `C2_test.mkv`: `ERROR AVFoundationErrorDomain code=-11828 underlying=NSOSStatusErrorDomain:-12847 desc=Cannot Open`
+  - `C2_test.webm`: `ERROR AVFoundationErrorDomain code=-11828 underlying=NSOSStatusErrorDomain:-12847 desc=Cannot Open`
+
+5. Probe D: Bilibili DASH fMP4 (`.m4s`) via Bare URL, Loopback `.m4a`, and `AVAssetResourceLoaderDelegate`
+- Fixture: `apps/android/app/src/androidTest/assets/sample_bili_fmp4.m4s` (`mp4f`, AAC-LC 44100Hz, real duration 8.079s) & `sample_bili_offline.m4a` (`m4af`, 4.000s).
+- Observed Output (macOS 26.6.2 AVFoundation):
+  - Bare `file://.../test.m4s`: FAILED `AVFoundationErrorDomain code=-11828 (NSOSStatusErrorDomain -12847)`
+  - Same bytes as `test.m4a` or `test.mp4`: `isPlayable=true, durationSec=8.079, tracks=1`
+  - Same bytes served via `127.0.0.1` HTTP 206 loopback at `/stream/tok/bili1.m4a` (`Content-Type: audio/mp4`, `Accept-Ranges: bytes`): `isPlayable=true, durationSec=8.079, tracks=1`
+  - `AVAssetResourceLoaderDelegate` on `kira-audio://cdn.example/stream/bili.m4s` with `contentType = "public.mpeg-4-audio"`: `isPlayable=true, durationSec=8.079, tracks=1` (exact duration)
+  - `AVAssetResourceLoaderDelegate` on `kira-audio://cdn.example/stream/bili.m4s` with `contentType = "public.mp3"` (current `ProgressiveAudioPolicy.swift#L45` fallback bug!): `isPlayable=true, durationSec=4.342, tracks=1` (CORRUPTED duration: 4.342s instead of 8.079s!)
+
+6. Probe E: Darwin URLSession Explicit `Cookie` Request Header Passthrough with `httpShouldSetCookies = false`
+- Method: Configured `URLSessionConfiguration.ephemeral` with `httpShouldSetCookies = false`, `httpCookieAcceptPolicy = .never`, `httpCookieStorage = nil` (matching `PlatformHttp.ios.kt#L17-L23`). Request 1 sent explicit `Cookie: buvid3=test123; SESSDATA=abc` and server replied `Set-Cookie: server_leaked=1`. Request 2 sent no `Cookie` header.
+- Observed Output (macOS 26.6.2 Foundation):
+  - `OBSERVED_COOKIES_REQ1_REQ2: ['buvid3=test123; SESSDATA=abc', None]`
+  - Explicit `Cookie` request header is preserved while server `Set-Cookie` is never stored or leaked to subsequent requests.
+
+7. Verified Codebase Gaps & Conflicts on `main` (`a27cdd1`)
+- `AnimeViews.swift#L455-L520,L655-L676`: Stage 1 play/download buttons show Stage 2 placeholder alerts; single-rule preview only (`container.rules.first`); no multi-rule/road picker, no watch-progress writeback, no `PlaybackRetryMode`, and `VerificationRequired` shows static unsupported text.
+- `LibraryAndProfileViews.swift#L14-L185,L424-L454`: Anime library tab has no offline section; Storage page hardcodes anime unregistered-engine strings and has no jump to anime offline management.
+- `AVMusicPlayerBackend.swift#L448-L485`: REAL BUG — `nextTrackCommand`, `previousTrackCommand`, `changePlaybackPositionCommand` lack `isExclusiveForegroundActive()` guards, and `pauseCommand` unconditionally pauses music; `MPNowPlayingInfoCenter` ownership needs clean handoff.
+- `KiraIOSContainer.swift#L250-L283`: `KiraRoute` lacks `.animePlayer(...)`.
+- `DomainStorageLayout.swift#L70-L135` & `IosStoreAdapters.kt#L395-L426`: Existing `LruDiskCache` reads entire files into memory under `NSLock` with no Range read, no `Content-Type` sidecar, no active-file pinning, and `clearTemporaryCache` always returns `ClearCacheResult.Cleared`.
+- `IosStoreAdapters.kt#L46-L97`: `IosOfflineDownloadStoreAdapter` caches `itemsFlow` in Kotlin memory; direct SQLite writes from Swift would desync Kotlin observers unless mutations flow through a single-source-of-truth port.
+- `ThreadSafeCookieJar.swift#L120-L185`: `StoredCookie` lacks `secure`/`httpOnly` fields and structured `HTTPCookie` sync API preserving `hostOnly`.
+- `MusicViews.swift#L35-L55` & `AnimeViews.swift#L680-L710`: Hardcoded `container.lxScripts.contains { $0.isActive }` gate would block 0-script Bilibili M3 music playback unless updated.
+- `:core-music/.../MusicPlaybackController.kt` (769 lines) vs Android `:app/.../MusicPlaybackController.kt` (1734 lines): ~965 lines of post-Stage-1 divergence (`AudioResolutionPipeline`, `CrossPlatformTrackMatcher`, `MusicSourceSession`, `MusicQueueStore`, preload, fallback track state).

@@ -32,6 +32,8 @@ import io.ktor.http.Url
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
@@ -40,8 +42,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlin.concurrent.Volatile
 
 class MusicOfflineManager(
     private val store: OfflineDownloadStore,
@@ -63,14 +67,17 @@ class MusicOfflineManager(
     private val activeJobs = mutableMapOf<String, Job>()
     private val cancelledIds = mutableSetOf<String>()
     private val pausedIds = mutableSetOf<String>()
+    @Volatile
     private var reconciled = false
 
     suspend fun ensureReconciled() {
         if (reconciled) return
-        reconcileMutex.withLock {
-            if (reconciled) return
-            reconcileOnStartupLocked()
-            reconciled = true
+        withContext(Dispatchers.IO) {
+            reconcileMutex.withLock {
+                if (reconciled) return@withLock
+                reconcileOnStartupLocked()
+                reconciled = true
+            }
         }
     }
 
@@ -85,7 +92,10 @@ class MusicOfflineManager(
             if (partName != null && item.state != DownloadState.COMPLETED) {
                 expectedPartNames += partName
             }
-            if (item.state == DownloadState.RESOLVING || item.state == DownloadState.DOWNLOADING) {
+            if (item.state == DownloadState.QUEUED ||
+                item.state == DownloadState.RESOLVING ||
+                item.state == DownloadState.DOWNLOADING
+            ) {
                 val partLen = partName?.let { filePort.partLength(it) } ?: item.downloadedBytes
                 store.upsert(
                     item.copy(
