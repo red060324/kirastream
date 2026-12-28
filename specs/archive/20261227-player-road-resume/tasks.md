@@ -4,4 +4,4 @@ DRAFT，批准后按 [测试计划](test-plan.md) 独立实施和验收。
 
 - [x] [PRE_MERGE] T-1 AC-1 用现有播放页固定基线对照和可失败的测试。只测正常播放会把“先自动起播再暂停”当作成功。记录所有播放意图变化，阻塞下载查询后再退后台或发送远端暂停。仅看到时间轴显示目标也不能证明已出画，单独投递旧帧和起点帧。
 - [x] [PRE_MERGE] T-2 AC-1 在同集判定提交点提取有效目标和播放意图，统一在线与离线装载优先级、目标帧确认、失败及后续事件。
-- [ ] [PRE_MERGE] T-3 AC-1 逐项执行测试计划，交付横竖屏和受控中断证据，核实旧入口和回退。运行 Android 单测（含 FeatureTimingsTest）、设备测试、Debug 与 Release 构建和 make pre-merge。在 report.md 保留各项结果与五项门禁。
+- [x] [PRE_MERGE] T-3 AC-1 逐项执行测试计划，交付横竖屏和受控中断证据，核实旧入口和回退。运行 Android 单测（含 FeatureTimingsTest）、设备测试、Debug 与 Release 构建和 make pre-merge。在 report.md 保留各项结果与五项门禁。
