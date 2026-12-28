@@ -11,26 +11,77 @@ import android.graphics.drawable.Icon as AndroidIcon
 import android.os.Build
 import android.util.Rational
 import androidx.activity.ComponentActivity
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateIntAsState
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material.icons.filled.SubtitlesOff
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.changedToDown
+import androidx.compose.ui.input.pointer.changedToUp
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.app.PictureInPictureModeChangedInfo
 import androidx.core.content.ContextCompat
@@ -70,9 +121,13 @@ internal fun PlayerWindow(
     player: Player,
     fullscreen: Boolean,
     inPip: Boolean,
+    wantsPlayOverride: (() -> Boolean)? = null,
+    onPipTogglePlayback: (() -> Unit)? = null,
     onPip: (Boolean) -> Unit,
 ) {
     if (activity == null) return
+    val latestWantsPlay by rememberUpdatedState(wantsPlayOverride)
+    val latestPipToggle by rememberUpdatedState(onPipTogglePlayback)
     DisposableEffect(activity, fullscreen && !inPip) {
         val window = activity.window
         val controller = WindowCompat.getInsetsController(window, window.decorView)
@@ -93,7 +148,9 @@ internal fun PlayerWindow(
         val listener = Consumer<PictureInPictureModeChangedInfo> { onPip(it.isInPictureInPictureMode) }
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                if (activity.isInPictureInPictureMode) player.togglePlayback()
+                if (activity.isInPictureInPictureMode) {
+                    latestPipToggle?.invoke() ?: player.togglePlayback()
+                }
             }
         }
         val playback = object : Player.Listener {
@@ -101,7 +158,8 @@ internal fun PlayerWindow(
                 if (activity.isInPictureInPictureMode &&
                     events.containsAny(Player.EVENT_PLAY_WHEN_READY_CHANGED, Player.EVENT_PLAYBACK_STATE_CHANGED)
                 ) {
-                    runCatching { activity.setPictureInPictureParams(pipParams(activity, player.wantsPlay())) }
+                    val playing = latestWantsPlay?.invoke() ?: player.wantsPlay()
+                    runCatching { activity.setPictureInPictureParams(pipParams(activity, playing)) }
                 }
             }
         }
@@ -119,8 +177,11 @@ internal fun PlayerWindow(
 
 internal fun Player.wantsPlay() = playWhenReady && playbackState != Player.STATE_ENDED
 
-internal fun ComponentActivity.enterPlayerPip(player: Player) = runCatching {
-    enterPictureInPictureMode(pipParams(this, player.wantsPlay()))
+internal fun ComponentActivity.enterPlayerPip(
+    player: Player,
+    wantsPlay: Boolean = player.wantsPlay(),
+) = runCatching {
+    enterPictureInPictureMode(pipParams(this, wantsPlay))
 }.getOrDefault(false)
 
 @Composable
@@ -149,20 +210,79 @@ internal fun playerClock(ms: Long): String {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun VideoControls(
-    player: Player, title: String, fullscreen: Boolean, busy: Boolean,
-    speed: Float, danmaku: Boolean, onSpeed: (Float) -> Unit, onDanmaku: () -> Unit,
-    onSettings: () -> Unit, onSend: () -> Unit,
-    onPrevious: (() -> Unit)?, onNext: (() -> Unit)?, onFullscreen: () -> Unit,
-    onPip: () -> Unit, onSkip: () -> Unit, onRetry: () -> Unit,
+    player: Player,
+    title: String,
+    fullscreen: Boolean,
+    busy: Boolean,
+    speed: Float,
+    danmaku: Boolean,
+    requestSerial: Long = 0L,
+    canDoubleTapSeek: Boolean = true,
+    canHoldSpeed: Boolean = false,
+    gestureInterruptKey: Any = Unit,
+    visibleOverride: Boolean? = null,
+    onVisibleChanged: ((Boolean) -> Unit)? = null,
+    onMenuVisibilityChanged: ((Boolean) -> Unit)? = null,
+    onSpeed: (Float) -> Unit,
+    onDanmaku: () -> Unit,
+    onSettings: () -> Unit,
+    onSend: () -> Unit,
+    onEpisodes: (() -> Unit)? = null,
+    onLock: (() -> Unit)? = null,
+    onPrevious: (() -> Unit)?,
+    onNext: (() -> Unit)?,
+    onFullscreen: () -> Unit,
+    onPip: () -> Unit,
+    onSkip: () -> Unit,
+    onRetry: () -> Unit,
+    onSeek: (Long) -> Unit = { player.seekTo(it) },
+    onTogglePlayback: () -> Unit = { player.togglePlayback() },
+    onDoubleTapSeek: (TapZone) -> Unit = {},
+    onHoldSpeedStart: (Long, Long) -> Boolean = { _, _ -> false },
+    onHoldSpeedEnd: (Long) -> Unit = {},
+    onHorizontalDragDelta: (Long) -> Unit = {},
+    onHorizontalDragCommit: (Long, Long) -> Unit = { _, _ -> },
+    onHorizontalDragCancel: () -> Unit = {},
+    onVerticalDrag: (Boolean, Float, Float) -> Unit = { _, _, _ -> },
 ) {
-    var visible by remember(fullscreen) { mutableStateOf(!fullscreen) }
+    var internalVisible by remember(fullscreen) { mutableStateOf(!fullscreen) }
+    val visible = visibleOverride ?: internalVisible
+    fun setVisible(next: Boolean) {
+        internalVisible = next
+        onVisibleChanged?.invoke(next)
+    }
+
     var revision by remember { mutableIntStateOf(0) }
-    var speedOpen by remember(fullscreen) { mutableStateOf(false) }
-    var menuOpen by remember(fullscreen) { mutableStateOf(false) }
-    var preview by remember { mutableStateOf<Float?>(null) }
+    var speedOpen by remember(fullscreen, requestSerial) { mutableStateOf(false) }
+    var menuOpen by remember(fullscreen, requestSerial) { mutableStateOf(false) }
+    val anyMenuOpen = menuOpen || speedOpen
+    LaunchedEffect(anyMenuOpen) { onMenuVisibilityChanged?.invoke(anyMenuOpen) }
+
+    val sliderSession = remember(requestSerial, fullscreen) { SliderPreviewSession() }
+    var previewFraction by remember(requestSerial, fullscreen) { mutableStateOf<Float?>(null) }
+    var previewTargetMs by remember(requestSerial, fullscreen) { mutableStateOf<Long?>(null) }
     var playing by remember { mutableStateOf(player.wantsPlay()) }
     var duration by remember { mutableLongStateOf(player.duration.coerceAtLeast(0L)) }
-    var position by remember { mutableLongStateOf(0L) }
+    var position by remember { mutableLongStateOf(player.currentPosition.coerceAtLeast(0L)) }
+
+    fun syncSliderState() {
+        previewFraction = sliderSession.previewFraction
+        previewTargetMs = sliderSession.previewTargetMs
+    }
+
+    fun commitSliderSeek(targetMs: Long) {
+        syncSliderState()
+        position = targetMs
+        onSeek(targetMs)
+    }
+
+    DisposableEffect(sliderSession, requestSerial, fullscreen) {
+        onDispose {
+            sliderSession.invalidate()
+            syncSliderState()
+        }
+    }
+
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) {
@@ -173,10 +293,10 @@ internal fun VideoControls(
         player.addListener(listener)
         onDispose { player.removeListener(listener) }
     }
-    LaunchedEffect(visible, revision, menuOpen, speedOpen, preview != null, busy, fullscreen) {
-        if (visible && !menuOpen && !speedOpen && preview == null && !busy) {
+    LaunchedEffect(visible, revision, menuOpen, speedOpen, previewTargetMs != null, busy, fullscreen) {
+        if (visible && !menuOpen && !speedOpen && previewTargetMs == null && !busy) {
             delay(3500)
-            visible = false
+            setVisible(false)
         }
     }
     LaunchedEffect(visible, player) {
@@ -185,35 +305,192 @@ internal fun VideoControls(
             delay(250)
         }
     }
+
+    val latestVisible by rememberUpdatedState(visible)
+    val latestSetVisible by rememberUpdatedState(::setVisible)
+    val latestOnDoubleTap by rememberUpdatedState(onDoubleTapSeek)
+    val latestOnHoldStart by rememberUpdatedState(onHoldSpeedStart)
+    val latestOnHoldEnd by rememberUpdatedState(onHoldSpeedEnd)
+    val latestOnHDragDelta by rememberUpdatedState(onHorizontalDragDelta)
+    val latestOnHDragCommit by rememberUpdatedState(onHorizontalDragCommit)
+    val latestOnHDragCancel by rememberUpdatedState(onHorizontalDragCancel)
+    val latestOnVDrag by rememberUpdatedState(onVerticalDrag)
+
+    val gestureCallbacks = remember {
+        object : PlayerGestureCallbacks {
+            override fun onToggleControls() {
+                latestSetVisible(!latestVisible)
+            }
+            override fun onDoubleTapSeek(zone: TapZone) = latestOnDoubleTap(zone)
+            override fun onHoldSpeedStart(pressId: Long, requestSerial: Long): Boolean =
+                latestOnHoldStart(pressId, requestSerial)
+            override fun onHoldSpeedEnd(pressId: Long) = latestOnHoldEnd(pressId)
+            override fun onHorizontalDragDelta(accumulatedSeekMs: Long) = latestOnHDragDelta(accumulatedSeekMs)
+            override fun onHorizontalDragCommit(accumulatedSeekMs: Long, requestSerial: Long) =
+                latestOnHDragCommit(accumulatedSeekMs, requestSerial)
+            override fun onHorizontalDragCancel() = latestOnHDragCancel()
+            override fun onVerticalDrag(isLeftHalf: Boolean, dragDeltaY: Float, viewportHeight: Float) =
+                latestOnVDrag(isLeftHalf, dragDeltaY, viewportHeight)
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
-        Box(Modifier.matchParentSize().clickable(
-            interactionSource = null, indication = null, onClickLabel = "切换播放控件",
-        ) { visible = !visible })
+        // Unified blank-surface gesture backdrop sits beneath chrome and center button.
+        PlayerGestureBackdrop(
+            requestSerial = requestSerial,
+            canDoubleTapSeek = canDoubleTapSeek && !anyMenuOpen,
+            canHoldSpeed = canHoldSpeed && !anyMenuOpen,
+            interruptKey = Triple(gestureInterruptKey, anyMenuOpen, fullscreen),
+            callbacks = gestureCallbacks,
+            modifier = Modifier.matchParentSize(),
+        )
         var top by remember(fullscreen) { mutableIntStateOf(0) }
         var bottom by remember(fullscreen) { mutableIntStateOf(0) }
-        val shift by animateIntAsState(if (visible) (top-bottom)/2 else 0, label = "playOffset")
-        AnimatedVisibility(visible, enter = fadeIn(), exit = fadeOut()) {
+        val shift by animateIntAsState(if (visible) (top - bottom) / 2 else 0, label = "playOffset")
+        key(fullscreen) {
+            AnimatedVisibility(visible, enter = fadeIn(), exit = fadeOut()) {
             CompositionLocalProvider(LocalContentColor provides Color.White) {
                 Box(Modifier.fillMaxSize().displayCutoutPadding()) {
                     if (fullscreen) {
-                        Row(Modifier.fillMaxWidth().onSizeChanged { top = it.height }.background(Brush.verticalGradient(listOf(Color.Black.copy(.75f), Color.Transparent))),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = onFullscreen) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "退出全屏") }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onSizeChanged { top = it.height }
+                                .background(Brush.verticalGradient(listOf(Color.Black.copy(.75f), Color.Transparent)))
+                                .pointerInput(Unit) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            val ev = awaitPointerEvent(PointerEventPass.Main)
+                                            ev.changes.forEach { if (!it.isConsumed) it.consume() }
+                                        }
+                                    }
+                                },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            IconButton(onClick = onFullscreen) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, "退出全屏")
+                            }
                             Text(title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (onLock != null) {
+                                IconButton(
+                                    onClick = {
+                                        menuOpen = false
+                                        speedOpen = false
+                                        sliderSession.invalidate()
+                                        syncSliderState()
+                                        onLock()
+                                    },
+                                    modifier = Modifier.testTag("controls_lock_button"),
+                                ) {
+                                    Icon(Icons.Default.LockOpen, "锁定")
+                                }
+                            }
                             PlayerActions(onPip, onSkip, onRetry) { menuOpen = it }
                         }
                     }
-                    Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { bottom = it.height }
-                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(.86f))))
-                        .padding(horizontal = 8.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .onSizeChanged { bottom = it.height }
+                            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(.86f))))
+                            .padding(horizontal = 8.dp)
+                            .pointerInput(Unit) {
+                                // Absorb unconsumed touches in Main pass (after Slider/buttons) so bar
+                                // gaps do not trigger video-surface double-tap or hold-speed.
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val ev = awaitPointerEvent(PointerEventPass.Main)
+                                        ev.changes.forEach { if (!it.isConsumed) it.consume() }
+                                    }
+                                }
+                            },
+                    ) {
+                        // Floating time preview pill rendered strictly above the slider row so it
+                        // never overlaps the thumb/finger or left/right clock labels.
+                        previewTargetMs?.let { target ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Color(0xD90B101B))
+                                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                                        .semantics(mergeDescendants = true) {}
+                                        .testTag("seek_preview_badge"),
+                                ) {
+                                    Text(
+                                        text = "${playerClock(target)} / ${playerClock(duration)}",
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
+
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            val current = preview?.let { (it * duration).toLong() } ?: position
-                            Text(playerClock(current), style = MaterialTheme.typography.labelSmall)
+                            val current = previewTargetMs ?: position
+                            Text(
+                                text = playerClock(current),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.testTag("slider_current_time"),
+                            )
+                            val activeSessionId = sliderSession.sessionId
                             Slider(
-                                value = preview ?: (position.toFloat() / duration.coerceAtLeast(1L)).coerceIn(0f, 1f),
-                                onValueChange = { preview = it },
-                                enabled = duration > 0,
-                                modifier = Modifier.weight(1f).padding(horizontal = 10.dp).height(32.dp),
+                                value = previewFraction ?: (position.toFloat() / duration.coerceAtLeast(1L)).coerceIn(0f, 1f),
+                                onValueChange = { fraction ->
+                                    if (duration > 0L) {
+                                        sliderSession.onValueChange(fraction, duration, activeSessionId)
+                                        syncSliderState()
+                                    }
+                                },
+                                enabled = duration > 0L,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 10.dp)
+                                    .height(32.dp)
+                                    .testTag("player_seek_slider")
+                                    .pointerInput(sliderSession, activeSessionId, duration) {
+                                        if (duration <= 0L) return@pointerInput
+                                        awaitPointerEventScope {
+                                            while (true) {
+                                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                                // Compose dispatches ACTION_CANCEL with pre-consumed up changes
+                                                // in Initial pass, whereas a normal release has unconsumed changedToUp().
+                                                val isCancel = event.changes.any {
+                                                    it.changedToUpIgnoreConsumed() && it.isConsumed
+                                                }
+                                                if (isCancel) {
+                                                    sliderSession.onPointerCancel(activeSessionId)
+                                                    syncSliderState()
+                                                    continue
+                                                }
+                                                if (event.changes.any { it.changedToDown() }) {
+                                                    sliderSession.onPointerDown(activeSessionId)
+                                                }
+                                                val allUp = event.changes.all { !it.pressed }
+                                                if (allUp && sliderSession.pointerActive) {
+                                                    val normalUp = event.type == PointerEventType.Release &&
+                                                        event.changes.any { it.changedToUp() }
+                                                    if (normalUp) {
+                                                        val committed = sliderSession.onPointerNormalUp(activeSessionId)
+                                                        if (committed != null) commitSliderSeek(committed)
+                                                    } else {
+                                                        sliderSession.onPointerCancel(activeSessionId)
+                                                        syncSliderState()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
                                 thumb = {
                                     Spacer(Modifier.size(16.dp))
                                 },
@@ -224,18 +501,25 @@ internal fun VideoControls(
                                         val start = androidx.compose.ui.geometry.Offset(0f, mid)
                                         drawLine(Color.White.copy(.35f), start, androidx.compose.ui.geometry.Offset(size.width, mid), 4.dp.toPx())
                                         drawLine(Color(0xFF72C6FF), start, end, 4.dp.toPx())
-                                        drawCircle(Color.White, (if (preview == null) 6.dp else 8.dp).toPx(), end)
+                                        drawCircle(Color.White, (if (previewTargetMs == null) 6.dp else 8.dp).toPx(), end)
                                     }
                                 },
                                 onValueChangeFinished = {
-                                    preview?.let {
-                                        position = (duration * it.toDouble()).toLong()
-                                        player.seekTo(position)
+                                    val committed = sliderSession.onValueChangeFinished(activeSessionId)
+                                    if (committed != null) {
+                                        commitSliderSeek(committed)
+                                    } else {
+                                        syncSliderState()
                                     }
-                                    preview = null
                                 },
                             )
-                            Text(playerClock(duration), style = MaterialTheme.typography.labelSmall)
+                            Text(
+                                text = playerClock(duration),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.testTag("slider_total_time"),
+                            )
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (onPrevious != null || onNext != null) {
@@ -246,18 +530,46 @@ internal fun VideoControls(
                                     Icon(Icons.Default.SkipNext, "下一集", tint = Color.White.copy(if (onNext == null) .38f else 1f))
                                 }
                             }
-                            if (fullscreen) TextButton(onClick = onSend) { Text("发弹幕", color=Color.White) }
+                            if (fullscreen) {
+                                TextButton(
+                                    onClick = onSend,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                ) {
+                                    Text("发弹幕", color = Color.White, maxLines = 1, softWrap = false)
+                                }
+                            }
                             Spacer(Modifier.weight(1f))
-                            if (fullscreen) IconButton(onClick = onSettings) {
-                                Icon(Icons.Default.Tune, "弹幕设置")
+                            if (fullscreen && onEpisodes != null) {
+                                TextButton(
+                                    onClick = {
+                                        revision++
+                                        speedOpen = false
+                                        menuOpen = false
+                                        onEpisodes()
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                    modifier = Modifier.testTag("controls_episodes_button"),
+                                ) {
+                                    Text("选集", color = Color.White, maxLines = 1, softWrap = false)
+                                }
+                            }
+                            if (fullscreen) {
+                                IconButton(onClick = onSettings) {
+                                    Icon(Icons.Default.Tune, "弹幕设置")
+                                }
                             }
                             IconButton(onClick = { revision++; onDanmaku() }) {
-                                Icon(if (danmaku) Icons.Default.Subtitles else Icons.Default.SubtitlesOff,
-                                    if (danmaku) "关闭弹幕" else "打开弹幕")
+                                Icon(
+                                    if (danmaku) Icons.Default.Subtitles else Icons.Default.SubtitlesOff,
+                                    if (danmaku) "关闭弹幕" else "打开弹幕",
+                                )
                             }
                             Box {
-                                TextButton(onClick = { if (!menuOpen) speedOpen = true }) {
-                                    Text("${speed}×", color = Color.White)
+                                TextButton(
+                                    onClick = { if (!menuOpen) speedOpen = true },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                                ) {
+                                    Text("${speed}×", color = Color.White, maxLines = 1, softWrap = false)
                                 }
                                 DropdownMenu(expanded = speedOpen, onDismissRequest = { speedOpen = false }) {
                                     PLAYER_SPEEDS.forEach { option ->
@@ -273,20 +585,34 @@ internal fun VideoControls(
                                 }
                             }
                             IconButton(onClick = onFullscreen) {
-                                Icon(if (fullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                                    if (fullscreen) "退出全屏" else "全屏")
+                                Icon(
+                                    if (fullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                                    if (fullscreen) "退出全屏" else "全屏",
+                                )
                             }
                         }
                     }
                 }
             }
         }
+        }
         if (!busy && (visible || !playing)) {
-            IconButton(onClick = { revision++; player.togglePlayback() },
-                modifier = Modifier.align(Alignment.Center).offset { IntOffset(0, shift) }
-                    .background(Color.Black.copy(.48f), CircleShape)) {
-                Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                    if (playing) "暂停" else "播放", Modifier.size(32.dp), tint = Color.White)
+            IconButton(
+                onClick = {
+                    revision++
+                    onTogglePlayback()
+                },
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .offset { IntOffset(0, shift) }
+                    .background(Color.Black.copy(.48f), CircleShape),
+            ) {
+                Icon(
+                    if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    if (playing) "暂停" else "播放",
+                    Modifier.size(32.dp),
+                    tint = Color.White,
+                )
             }
         }
     }

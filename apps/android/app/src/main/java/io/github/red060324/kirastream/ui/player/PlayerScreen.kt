@@ -2,9 +2,6 @@ package io.github.red060324.kirastream.ui.player
 
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Surface
@@ -28,13 +25,10 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -56,14 +50,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -86,13 +78,15 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -106,13 +100,12 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.ui.PlayerView
 import io.github.red060324.kirastream.data.local.LocalLibraryStore
 import io.github.red060324.kirastream.data.remote.CreateWatchPartyRequestDto
@@ -120,25 +113,31 @@ import io.github.red060324.kirastream.data.remote.DanmakuSocketClient
 import io.github.red060324.kirastream.data.remote.WatchPartyClient
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.CandidateResult
-import io.github.red060324.kirastream.data.rule.WebViewStreamSniffer
 import io.github.red060324.kirastream.domain.model.CatalogResult
 import io.github.red060324.kirastream.domain.model.DanmakuConstants
 import io.github.red060324.kirastream.domain.model.DanmakuHeatmap
-import io.github.red060324.kirastream.domain.model.ExternalDanmakuAnime
 import io.github.red060324.kirastream.domain.repository.DanmakuRepository
 import io.github.red060324.kirastream.domain.repository.SyncRepository
 import io.github.red060324.kirastream.ui.calendar.extractRoomCodeFromInput
 import io.github.red060324.kirastream.ui.navigation.PlaybackLaunchPayload
-import io.github.red060324.kirastream.ui.player.danmaku.DanmakuHeatmapBar
 import io.github.red060324.kirastream.ui.player.danmaku.DanmakuOverlay
 import io.github.red060324.kirastream.ui.player.danmaku.DanmakuTrackScheduler
 import io.github.red060324.kirastream.ui.player.danmaku.ScheduledDanmaku
 import io.github.red060324.kirastream.ui.theme.KiraAmber
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 internal val PLAYER_SPEEDS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+
+// Room events may be emitted from a socket worker. Keep the sync decision and the
+// corresponding Media3 calls together on the player's application thread.
+private suspend fun <T> Flow<T>.collectOnPlayerThread(apply: (T) -> Unit) {
+    withContext(Dispatchers.Main.immediate) { collect { apply(it) } }
+}
 
 private enum class PlayerPanelTab { EPISODES, WATCH_PARTY }
 
@@ -158,7 +157,7 @@ private enum class PlaybackRetryMode(
 @OptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun PlayerScreen(
+internal fun PlayerScreen(
     payload: PlaybackLaunchPayload,
     startMeasurement: Measurement? = null,
     adBlockerEnabled: Boolean = true,
@@ -172,6 +171,7 @@ fun PlayerScreen(
     syncRepository: SyncRepository,
     libraryStore: LocalLibraryStore? = null,
     ruleEngine: KazumiRuleEngine? = null,
+    source: PlayerSource? = null,
     onJoinAnotherRoom: (String) -> Unit = {},
     onBack: () -> Unit,
 ) {
@@ -181,7 +181,7 @@ fun PlayerScreen(
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     }
     val lifecycleOwner = LocalLifecycleOwner.current
-    val scope = rememberCoroutineScope()
+    val scope = rememberCoroutineScope { Dispatchers.Main.immediate }
 
     val myNickname = remember(profileId) {
         "番友_${profileId.takeLast(4).uppercase()}"
@@ -189,25 +189,35 @@ fun PlayerScreen(
 
     val roads = payload.roads
     val rule = payload.rule
-    var selectedRoadIndex by remember(payload) {
-        mutableIntStateOf(payload.initialRoadIndex.coerceIn(0, (roads.size - 1).coerceAtLeast(0)))
+    val coordinator = remember(payload) {
+        RoadPlaybackCoordinator(
+            initialUserSpeed = defaultPlaybackSpeed,
+            initialInRoom = !payload.watchRoomCode.isNullOrBlank(),
+        )
     }
-    var selectedEpisodeIndex by remember(payload) {
-        mutableIntStateOf(payload.initialEpisodeIndex.coerceAtLeast(0))
-    }
-    var resolveNonce by remember { mutableIntStateOf(0) }
-
-    val activeRoad = roads.getOrNull(selectedRoadIndex)
-    val activeEpisodeObj = activeRoad?.episodes?.getOrNull(selectedEpisodeIndex)
-    val activeEpisodeId = if (payload.bgmId > 0L && activeEpisodeObj != null) {
-        remember(payload, activeEpisodeObj, selectedEpisodeIndex) {
-            io.github.red060324.kirastream.domain.model.resolveEpisode(
-                payload.bgmId, activeEpisodeObj.title, selectedEpisodeIndex, payload.catalogEpisodes
-            ).key
+    val selectionHook = remember(payload) {
+        object {
+            var capture: (() -> RoadPlaybackCoordinator.SoloCarryOverSnapshot?)? = null
+            var onCommit: ((PlaybackRequest, RoadPlaybackCoordinator.SoloCarryOverSnapshot?, Boolean) -> Unit)? = null
         }
-    } else {
-        payload.episodeId
     }
+    val selection = remember(payload, scope) {
+        PlayerSelection(
+            payload = payload,
+            scope = scope,
+            startMeasurement = startMeasurement,
+            captureSameEpisodeCarryOver = { selectionHook.capture?.invoke() },
+            onCommit = { next, carryOver, isRetry -> selectionHook.onCommit?.invoke(next, carryOver, isRetry) },
+        )
+    }
+    val request = selection.request
+    val selectedRoadIndex = request.road
+    val selectedEpisodeIndex = request.row
+    val activeRoad = roads.getOrNull(selectedRoadIndex)
+    val activeEpisodeObj = request.episode
+    val activeEpisodeId = request.key
+    val progress = selection.progress
+    fun stillSelected() = selection.current(request)
     val displayTitle = if (activeEpisodeObj != null) {
         "${payload.title} · ${activeEpisodeObj.title}"
     } else {
@@ -215,56 +225,57 @@ fun PlayerScreen(
     }
 
     // Active resolved stream state
-    var resolvedStreamUrl by remember(payload, selectedRoadIndex, selectedEpisodeIndex, resolveNonce) {
-        mutableStateOf(if (rule != null && activeEpisodeObj != null) "" else payload.streamUrl)
-    }
+    var resolvedStreamUrl by remember(request) { mutableStateOf("") }
     var resolvedReferer by remember(payload) { mutableStateOf(payload.referer.orEmpty()) }
     var resolvedUserAgent by remember(payload) { mutableStateOf(payload.userAgent.orEmpty()) }
     var resolvedCookie by remember(payload) { mutableStateOf(payload.cookie) }
     var resolvedIsHls by remember(payload) { mutableStateOf(payload.isHls) }
-    var isSniffing by remember(payload) { mutableStateOf(payload.streamUrl.isBlank() && rule != null && activeEpisodeObj != null) }
+    var isSniffing by remember(request) { mutableStateOf(false) }
     var sniffingHint by remember { mutableStateOf("正在解析视频流...") }
 
-    val scheduler = remember(activeEpisodeId) { DanmakuTrackScheduler() }
-    val scheduledDanmakus = remember(activeEpisodeId) { mutableStateListOf<ScheduledDanmaku>() }
-    val loadedBuckets = remember(activeEpisodeId) { mutableSetOf<Int>() }
-    var heatmap by remember(activeEpisodeId) { mutableStateOf<DanmakuHeatmap?>(null) }
+    val scheduler = remember(request) { DanmakuTrackScheduler() }
+    val scheduledDanmakus = remember(request) { mutableStateListOf<ScheduledDanmaku>() }
+    val loadedBuckets = remember(request) { mutableSetOf<Int>() }
+    var heatmap by remember(request) { mutableStateOf<DanmakuHeatmap?>(null) }
     var danmakuVisible by remember { mutableStateOf(initialDanmakuEnabled) }
     val app = context.applicationContext as? io.github.red060324.kirastream.KiraStreamApp
     val store = app!!.settingsStore
     val dm by store.settingsFlow.collectAsStateWithLifecycle()
-    var activeOfflinePayload by remember(payload, selectedRoadIndex, selectedEpisodeIndex, resolveNonce) {
-        mutableStateOf<io.github.red060324.kirastream.domain.model.AnimeOfflinePayload?>(null)
+    val playerSource = source ?: remember(context, payload, adBlockerEnabled, ruleEngine) {
+        AndroidPlayerSource(context, app, payload, adBlockerEnabled, ruleEngine)
     }
-    val isPureOfflineSession = activeOfflinePayload != null || payload.isOfflinePlayback
+    var route by remember(request) { mutableStateOf<PlaybackExecutionRoute?>(null) }
+    val online = route.isOnline()
     DisposableEffect(app) {
         app.mediaFocusCoordinator.requestExclusiveForeground("anime_player")
         onDispose { app.mediaFocusCoordinator.release("anime_player") }
     }
     var showPanel by remember { mutableStateOf(false) }
+    var showEpisodeDrawer by remember { mutableStateOf(false) }
+    var drawerSessionSeq by remember { mutableLongStateOf(0L) }
     var composeMessage by remember { mutableStateOf(false) }
+    var controlsMenuOpen by remember { mutableStateOf(false) }
     val sources = buildSet {
         if (dm.danmakuSourceBilibili) add("bilibili")
         if (dm.danmakuSourceGamer) add("gamer")
         if (dm.danmakuSourceDandan) add("dandanplay")
         if (dm.danmakuSourceKirastream) add("kirastream")
     }
-    var isFullscreen by remember { mutableStateOf(false) }
-    val progress = remember(payload) {
-        val eligible = selectedEpisodeIndex == payload.initialEpisodeIndex && payload.watchRoomCode.isNullOrBlank()
-        PlaybackProgress(activeEpisodeId, if (eligible) payload.initialPositionMs else 0L, startMeasurement)
-    }
-    // Also invalidate callbacks in the interval between a selection change and recomposition.
-    val episode = selectedEpisodeIndex
-    val roadIndex = selectedRoadIndex
-    val attempt = resolveNonce
-    fun stillSelected() = selectedEpisodeIndex == episode && selectedRoadIndex == roadIndex && resolveNonce == attempt
+    var isFullscreen by rememberSaveable(payload.episodeId, payload.detailUrl, payload.title) { mutableStateOf(false) }
+    var isTouchLocked by rememberSaveable(payload.episodeId, payload.detailUrl, payload.title) { mutableStateOf(false) }
     var playbackSpeed by remember { mutableFloatStateOf(defaultPlaybackSpeed) }
+    var holdSpeedHintVisible by remember { mutableStateOf(false) }
+    var doubleTapFeedbackText by remember { mutableStateOf<String?>(null) }
+    var doubleTapFeedbackSeq by remember { mutableLongStateOf(0L) }
     var danmakuInput by remember { mutableStateOf("") }
     var currentPositionMs by remember { mutableLongStateOf(0L) }
-    var syncVersion by remember(activeEpisodeId, profileId) { mutableLongStateOf(0L) }
+    var syncVersion by remember(request, profileId) { mutableLongStateOf(0L) }
     var gestureHudText by remember { mutableStateOf<String?>(null) }
+    var isCreatingRoom by remember { mutableStateOf(false) }
+    var initialRoomStarted by remember(payload) { mutableStateOf(false) }
     val watchPartySyncController = remember { WatchPartySyncController() }
+    val programmaticGuard = remember { object { var changingPlayWhenReady = false } }
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
 
     var activeTab by remember(payload) {
         mutableStateOf(
@@ -279,21 +290,16 @@ fun PlayerScreen(
     var chatInput by remember { mutableStateOf("") }
     var lastShareText by remember { mutableStateOf<String?>(null) }
     var partyErrorMsg by remember { mutableStateOf<String?>(null) }
-    var isBuffering by remember { mutableStateOf(false) }
+    var isBuffering by remember(request) { mutableStateOf(false) }
     var showDebouncedBuffering by remember { mutableStateOf(false) }
     var liveSpeedLabel by remember { mutableStateOf("") }
-    var isAutoRetrying by remember { mutableStateOf(false) }
-    var playerErrorMsg by remember { mutableStateOf<String?>(null) }
-    val initialSelection = remember(payload) { selectedRoadIndex to selectedEpisodeIndex }
+    var isAutoRetrying by remember(request) { mutableStateOf(false) }
+    var playerErrorMsg by remember(request) { mutableStateOf<String?>(null) }
+    var activeRetryMode by remember(request) { mutableStateOf(PlaybackRetryMode.DEFAULT) }
+    var autoFallbackStep by remember(request) { mutableIntStateOf(0) }
     androidx.compose.runtime.SideEffect {
-        if (initialSelection.first != selectedRoadIndex || initialSelection.second != selectedEpisodeIndex) {
-            startMeasurement?.interrupt()
-        } else if (playerErrorMsg != null) {
-            startMeasurement?.finish(OperationResult.FAILURE)
-        }
+        if (stillSelected() && playerErrorMsg != null) startMeasurement?.finish(OperationResult.FAILURE)
     }
-    var activeRetryMode by remember { mutableStateOf(PlaybackRetryMode.DEFAULT) }
-    var autoFallbackStep by remember { mutableIntStateOf(0) }
 
     // Debounce transient sub-550ms buffering; while buffering, refresh live speed.
     LaunchedEffect(isBuffering) {
@@ -310,9 +316,6 @@ fun PlayerScreen(
         }
     }
 
-    val socketClient = remember(apiBaseUrl, activeEpisodeId) {
-        DanmakuSocketClient(apiBaseUrl, activeEpisodeId)
-    }
     val watchPartyClient = remember(apiBaseUrl, profileId) {
         WatchPartyClient(apiBaseUrl, clientId = profileId)
     }
@@ -323,6 +326,10 @@ fun PlayerScreen(
     val partyMembers by watchPartyClient.members.collectAsStateWithLifecycle()
     val partyMessages by watchPartyClient.messages.collectAsStateWithLifecycle()
     val chatListState = rememberLazyListState()
+    val inRoomOrConnecting = connectedRoomCode != null ||
+        isPartyReconnecting ||
+        isCreatingRoom ||
+        (!payload.watchRoomCode.isNullOrBlank() && !initialRoomStarted)
 
     val exoPlayer = remember(context) {
         ExoPlayer.Builder(context)
@@ -333,7 +340,7 @@ fun PlayerScreen(
     hlsPrefetcher.meteredSaverEnabled = meteredPrefetchSaverEnabled
     var hasShownMeteredHint by remember { mutableStateOf(false) }
     var activeStreamHeaders by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var activeStreamUseHls by remember { mutableStateOf(false) }
+    var activeStreamUseHls by remember(request) { mutableStateOf(false) }
 
     val playbackLog = remember(exoPlayer, ruleEngine) {
         ruleEngine?.let { PlaybackDiagnostics(it.diagnostics) }
@@ -345,6 +352,147 @@ fun PlayerScreen(
     var initialOperation by remember(payload) { mutableStateOf(payload.diagnosticOperation) }
 
     fun currentMedia() = stillSelected() && progress.isCurrent(exoPlayer.currentMediaItem?.localConfiguration?.tag)
+
+    fun setPlayerPlayWhenReadyProgrammatically(wantsPlay: Boolean) {
+        programmaticGuard.changingPlayWhenReady = true
+        try {
+            exoPlayer.playWhenReady = wantsPlay
+        } finally {
+            programmaticGuard.changingPlayWhenReady = false
+        }
+    }
+
+    fun endTemporaryHoldSpeed(pressId: Long? = null) {
+        val restored = coordinator.endHoldSpeed(pressId)
+        holdSpeedHintVisible = coordinator.isHoldSpeedActive
+        if (restored != null) {
+            exoPlayer.setPlaybackSpeed(restored)
+        }
+    }
+
+    fun closeEpisodeDrawer() {
+        if (showEpisodeDrawer) {
+            val token = drawerSessionSeq
+            showEpisodeDrawer = false
+            selection.cancelChoicesForOwner(token)
+        }
+    }
+
+    fun applyRemoteRoomAction(action: RoadPlaybackCoordinator.AppliedRemoteAction) {
+        val nowMs = System.currentTimeMillis()
+        val effectivePlaying = action.playIntent ?: exoPlayer.playWhenReady
+        val effectivePos = action.positionMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
+        watchPartySyncController.onRemoteSyncApplied(
+            nowMs = nowMs,
+            isPlaying = effectivePlaying,
+            positionMs = effectivePos,
+            didSeek = action.didSeek,
+            suppressWindowMs = action.suppressWindowMs,
+        )
+        if (action.didSeek && action.positionMs != null) {
+            exoPlayer.seekTo(action.positionMs)
+        }
+        action.playIntent?.let { wantPlay ->
+            setPlayerPlayWhenReadyProgrammatically(wantPlay)
+        }
+        action.hudMessage?.let { gestureHudText = it }
+    }
+
+    fun toggleUserPlayback() {
+        val mediaAttached = currentMedia() && exoPlayer.playbackState != Player.STATE_IDLE
+        if (!mediaAttached) {
+            val next = !coordinator.desiredPlayIntentForCurrentRequest()
+            coordinator.onUserPlayIntent(next)
+            setPlayerPlayWhenReadyProgrammatically(next)
+            return
+        }
+        if (exoPlayer.playbackState == Player.STATE_ENDED) {
+            coordinator.onUserPlayIntent(true)
+            exoPlayer.seekTo(0L)
+            exoPlayer.play()
+        } else {
+            val next = !exoPlayer.playWhenReady
+            coordinator.onUserPlayIntent(next)
+            if (next) exoPlayer.play() else exoPlayer.pause()
+        }
+    }
+
+    selectionHook.capture = {
+        if (coordinator.inRoomOrConnecting) {
+            null
+        } else {
+            val mediaActive = currentMedia() && !isSniffing && playerErrorMsg == null
+            val tag = exoPlayer.currentMediaItem?.localConfiguration?.tag
+            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val targetPos = progress.captureCarryOver(tag, pos, mediaActive)
+            val playIntent = coordinator.captureSoloPlayIntent(
+                mediaActive = mediaActive,
+                playerPlayWhenReady = exoPlayer.playWhenReady,
+            )
+            RoadPlaybackCoordinator.SoloCarryOverSnapshot(
+                targetPositionMs = targetPos,
+                playIntent = playIntent,
+            )
+        }
+    }
+    selectionHook.onCommit = { next, carryOver, isRetry ->
+        coordinator.onSelectionCommitted(next.serial, carryOver, isRetry)
+        holdSpeedHintVisible = false
+        doubleTapFeedbackText = null
+        isTouchLocked = false
+        showEpisodeDrawer = false
+    }
+
+    var trackedRoomCode by remember(payload) { mutableStateOf(payload.watchRoomCode?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }) }
+    LaunchedEffect(inRoomOrConnecting, connectedRoomCode) {
+        val currentCode = connectedRoomCode?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+        if (inRoomOrConnecting) {
+            if (!coordinator.inRoomOrConnecting || (currentCode != null && trackedRoomCode != currentCode)) {
+                coordinator.onRoomSessionStarted(progress)
+                endTemporaryHoldSpeed()
+                exoPlayer.setPlaybackSpeed(coordinator.userSpeed)
+            }
+            if (currentCode != null) trackedRoomCode = currentCode
+        } else if (coordinator.inRoomOrConnecting) {
+            trackedRoomCode = null
+            coordinator.onRoomSessionEnded(exoPlayer.playWhenReady)
+        }
+    }
+
+    LaunchedEffect(windowFocused) {
+        if (!windowFocused) {
+            endTemporaryHoldSpeed()
+            doubleTapFeedbackText = null
+        }
+    }
+
+    LaunchedEffect(playerErrorMsg != null) {
+        if (playerErrorMsg != null) {
+            closeEpisodeDrawer()
+            selection.cancelChoice()
+            isTouchLocked = false
+            endTemporaryHoldSpeed()
+            doubleTapFeedbackText = null
+        }
+    }
+
+    fun prepareMedia(mediaSource: MediaSource, tag: Any) {
+        val opening = progress.open(activeEpisodeId, tag)
+        holdSpeedHintVisible = false
+        val deferPlay = !coordinator.inRoomOrConnecting && progress.hasPendingNonZeroResume
+        val initialPlay = coordinator.resolvePreparePlayWhenReady(
+            requestSerial = request.serial,
+            deferPlayUntilReady = deferPlay,
+        )
+        // Media3 calls both a user tap and programmatic startup USER_REQUEST.
+        // Set the initial intent before attaching this tag so startup cannot be
+        // relayed as a new room command. Once attached, actual controls work as usual.
+        setPlayerPlayWhenReadyProgrammatically(initialPlay)
+        exoPlayer.observeFrames(opening)
+        exoPlayer.setMediaSource(mediaSource)
+        exoPlayer.setPlaybackSpeed(coordinator.userSpeed)
+        exoPlayer.prepare()
+    }
 
     fun loadStreamWithMode(
         url: String,
@@ -421,17 +569,10 @@ fun PlayerScreen(
                 .setLoadErrorHandlingPolicy(errorPolicy)
                 .createMediaSource(mediaItem)
         }
-        val opening = progress.open(activeEpisodeId, tag)
-        exoPlayer.stop()
-        exoPlayer.observeFrames(opening)
-        exoPlayer.setMediaSource(mediaSource)
-        exoPlayer.setPlaybackSpeed(playbackSpeed)
-        exoPlayer.prepare()
-        exoPlayer.playWhenReady = true
+        prepareMedia(mediaSource, tag)
     }
 
     fun loadPureOffline(offlinePayload: io.github.red060324.kirastream.domain.model.AnimeOfflinePayload) {
-        activeOfflinePayload = offlinePayload
         playerErrorMsg = null
         isSniffing = false
         isAutoRetrying = false
@@ -452,65 +593,46 @@ fun PlayerScreen(
         } else {
             DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(mediaItem)
         }
-        val opening = progress.open(activeEpisodeId, tag)
-        exoPlayer.stop()
-        exoPlayer.observeFrames(opening)
-        exoPlayer.setMediaSource(mediaSource)
-        exoPlayer.setPlaybackSpeed(playbackSpeed)
-        exoPlayer.prepare()
-        exoPlayer.playWhenReady = true
+        prepareMedia(mediaSource, tag)
     }
 
-    // Kazumi-style in-player episode resolution: prioritize completed offline downloads BEFORE sniffing
-    LaunchedEffect(payload, selectedRoadIndex, selectedEpisodeIndex, resolveNonce) {
-        progress.invalidate(activeEpisodeId)
+    LaunchedEffect(request) {
+        if (!stillSelected()) return@LaunchedEffect
         val operation = initialOperation ?: ruleEngine?.diagnostics?.begin()
         initialOperation = null
         playbackLog?.select(rule?.name.orEmpty(), operation)
-        autoFallbackStep = 0
-        isAutoRetrying = false
-        activeOfflinePayload = null
-        val ep = activeEpisodeObj
-
-        val lookupEpisodeKey = payload.offlineEpisodeId.ifBlank { activeEpisodeId.toString() }
-        val completedOffline = if (payload.bgmId > 0L) {
-            runCatching {
-                app.animeOfflineManager.findCompletedEpisode(payload.bgmId, lookupEpisodeKey)
-                    ?: payload.offlineDownloadId?.let { id ->
-                        app.offlineDownloadStore.findById(id)
-                            ?.takeIf { it.state == io.github.red060324.kirastream.core.domain.model.DownloadState.COMPLETED }
+        hlsPrefetcher.stop()
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        resolvePlayback(
+            source = playerSource, payload = payload, request = request, operation = operation,
+            current = ::stillSelected,
+            onRoute = { resolved ->
+                route = resolved
+                when (resolved) {
+                    is PlaybackExecutionRoute.PureOffline -> loadPureOffline(resolved.payload)
+                    PlaybackExecutionRoute.OnlineRuleSniff -> {
+                        isSniffing = true
+                        sniffingHint = "正在解析「${activeEpisodeObj?.title.orEmpty()}」视频流..."
                     }
-            }.getOrNull()
-        } else {
-            null
-        }
-
-        when (val route = OfflinePlaybackPolicy.resolveRoute(payload, rule != null && ep != null, completedOffline)) {
-            is PlaybackExecutionRoute.PureOffline -> {
-                if (!stillSelected()) return@LaunchedEffect
-                loadPureOffline(route.payload)
-            }
-            PlaybackExecutionRoute.OnlineRuleSniff -> {
-                val activeRule = rule ?: return@LaunchedEffect
-                val activeEp = ep ?: return@LaunchedEffect
-                isSniffing = true
-                isBuffering = false
-                playerErrorMsg = null
-                sniffingHint = "正在解析「${activeEp.title}」视频流..."
-                hlsPrefetcher.stop()
-                exoPlayer.stop()
-
-                val candidate = app.sniffPriorityCoordinator.runForeground {
-                    WebViewStreamSniffer.sniff(
-                        context = context,
-                        episodePageUrl = activeEp.url,
-                        rule = activeRule,
-                        adBlockerEnabled = adBlockerEnabled,
-                        ruleEngine = ruleEngine,
-                        operation = operation,
-                    )
+                    PlaybackExecutionRoute.OnlineDirectStream -> {
+                        resolvedStreamUrl = payload.streamUrl
+                        loadStreamWithMode(
+                            payload.streamUrl, payload.referer.orEmpty(), payload.userAgent.orEmpty(),
+                            payload.cookie, payload.isHls, PlaybackRetryMode.DEFAULT,
+                        )
+                    }
+                    PlaybackExecutionRoute.OfflineUnavailable -> {
+                        playerErrorMsg = OfflinePlaybackPolicy.OFFLINE_PLAYBACK_ERROR_MESSAGE
+                    }
+                    PlaybackExecutionRoute.Unavailable -> {
+                        playerErrorMsg = if (payload.isOfflinePlayback) {
+                            OfflinePlaybackPolicy.OFFLINE_PLAYBACK_ERROR_MESSAGE
+                        } else "未获取到有效播放资源"
+                    }
                 }
-                if (!stillSelected()) return@LaunchedEffect
+            },
+            onCandidate = { candidate ->
                 isSniffing = false
                 if (candidate is CandidateResult.Found) {
                     val sniffed = candidate.media
@@ -520,36 +642,14 @@ fun PlayerScreen(
                     resolvedCookie = sniffed.cookie
                     resolvedIsHls = sniffed.isHls
                     loadStreamWithMode(
-                        url = sniffed.streamUrl,
-                        referer = sniffed.referer,
-                        ua = sniffed.userAgent,
-                        cookie = sniffed.cookie,
-                        isHlsHint = sniffed.isHls,
-                        mode = PlaybackRetryMode.DEFAULT,
+                        sniffed.streamUrl, sniffed.referer, sniffed.userAgent, sniffed.cookie,
+                        sniffed.isHls, PlaybackRetryMode.DEFAULT,
                     )
                 } else {
-                    resolvedStreamUrl = ""
                     playerErrorMsg = "${candidate.message}，可尝试切换下方线路或重试"
                 }
-            }
-            PlaybackExecutionRoute.OnlineDirectStream -> {
-                loadStreamWithMode(
-                    url = payload.streamUrl,
-                    referer = payload.referer.orEmpty(),
-                    ua = payload.userAgent.orEmpty(),
-                    cookie = payload.cookie,
-                    isHlsHint = payload.isHls,
-                    mode = PlaybackRetryMode.DEFAULT,
-                )
-            }
-            PlaybackExecutionRoute.Unavailable -> {
-                playerErrorMsg = if (payload.isOfflinePlayback) {
-                    OfflinePlaybackPolicy.OFFLINE_PLAYBACK_ERROR_MESSAGE
-                } else {
-                    "未获取到有效播放资源"
-                }
-            }
-        }
+            },
+        )
     }
 
     fun shareInviteText(text: String) {
@@ -583,54 +683,34 @@ fun PlayerScreen(
             lastShareText = "来 KiraStream 和我一起看《$displayTitle》！\n点击链接直达：$shareUrl\n（或打开 App 输入房间号：$code）"
             watchPartyClient.connectRoom(code, myNickname)
         }
+        initialRoomStarted = true
     }
 
-    // Align local player immediately when initial room_state arrives
+    // Align local player immediately when initial room_state arrives (or defer if loading is blocked)
     LaunchedEffect(watchPartyClient, exoPlayer) {
-        watchPartyClient.initialRoomState.collect { roomState ->
-            val needSeek = roomState.positionMs > 1_000L && abs(exoPlayer.currentPosition - roomState.positionMs) > 1_500L
-            watchPartySyncController.onRemoteSyncApplied(
-                nowMs = System.currentTimeMillis(),
-                isPlaying = roomState.isPlaying,
+        watchPartyClient.initialRoomState.collectOnPlayerThread { roomState ->
+            val mediaReady = currentMedia() && exoPlayer.playbackState == Player.STATE_READY
+            val action = coordinator.onRemoteCommandReceived(
+                sessionId = coordinator.roomSessionId,
                 positionMs = roomState.positionMs,
-                didSeek = needSeek,
-                suppressWindowMs = 1_200L,
+                playIntent = roomState.isPlaying,
+                isInitialState = true,
+                isSeekAction = false,
+                senderLabel = "已同步至房间进度",
+                mediaReady = mediaReady,
+                currentLocalPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
             )
-            if (needSeek) {
-                exoPlayer.seekTo(roomState.positionMs)
-            }
-            if (roomState.isPlaying) {
-                exoPlayer.play()
-            } else {
-                exoPlayer.pause()
-            }
-            gestureHudText = "已同步至房间进度"
+            if (action != null) applyRemoteRoomAction(action)
         }
     }
 
     // Receive real-time play / pause / seek sync frames from private Watch Party room peers
     LaunchedEffect(watchPartyClient, exoPlayer) {
-        watchPartyClient.syncEvents.collect { evt ->
-            val localPos = exoPlayer.currentPosition.coerceAtLeast(0L)
-            val needSeek = abs(localPos - evt.positionMs) > 1_500L || evt.action == "seek"
+        watchPartyClient.syncEvents.collectOnPlayerThread { evt ->
             val targetPlaying = when (evt.action) {
                 "play" -> true
                 "pause" -> false
-                else -> exoPlayer.isPlaying
-            }
-            watchPartySyncController.onRemoteSyncApplied(
-                nowMs = System.currentTimeMillis(),
-                isPlaying = targetPlaying,
-                positionMs = evt.positionMs,
-                didSeek = needSeek,
-                suppressWindowMs = 900L,
-            )
-            if (needSeek) {
-                exoPlayer.seekTo(evt.positionMs)
-            }
-            when (evt.action) {
-                "play" -> exoPlayer.play()
-                "pause" -> exoPlayer.pause()
+                else -> null
             }
             val actionCn = when (evt.action) {
                 "play" -> "继续播放"
@@ -638,7 +718,18 @@ fun PlayerScreen(
                 "seek" -> "跳转了进度"
                 else -> evt.action
             }
-            gestureHudText = "${evt.sender.ifBlank { "好友" }} $actionCn"
+            val mediaReady = currentMedia() && exoPlayer.playbackState == Player.STATE_READY
+            val action = coordinator.onRemoteCommandReceived(
+                sessionId = coordinator.roomSessionId,
+                positionMs = evt.positionMs,
+                playIntent = targetPlaying,
+                isInitialState = false,
+                isSeekAction = evt.action == "seek",
+                senderLabel = "${evt.sender.ifBlank { "好友" }} $actionCn",
+                mediaReady = mediaReady,
+                currentLocalPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+            )
+            if (action != null) applyRemoteRoomAction(action)
         }
     }
 
@@ -671,22 +762,23 @@ fun PlayerScreen(
     }
 
     // Monitor ExoPlayer buffering, errors (with automatic Referer/HLS fallback), and Watch Party sync
-    DisposableEffect(exoPlayer, progress, connectedRoomCode, resolvedStreamUrl, activeEpisodeId, episode, roadIndex, attempt) {
+    DisposableEffect(exoPlayer, request, connectedRoomCode, autoPlayNext) {
+        fun accepts(event: AnalyticsListener.EventTime) = currentMedia() && progress.isCurrent(event.mediaTag())
+
         fun confirmProgress() {
             if (progress.confirm(exoPlayer.currentPosition, exoPlayer.playbackState == Player.STATE_READY)) {
                 gestureHudText = "已为你续播至上次进度"
             }
         }
-        val frames = object : AnalyticsListener {
+        val listener = object : AnalyticsListener {
             override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
-                if (!currentMedia()) return
+                if (!accepts(eventTime)) return
                 progress.onRenderedFrame(eventTime.mediaTag(), renderTimeMs, eventTime.eventPlaybackPositionMs)
                 confirmProgress()
             }
-        }
-        val listener = object : Player.Listener {
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                if (!currentMedia()) return
+
+            override fun onPlaybackStateChanged(eventTime: AnalyticsListener.EventTime, playbackState: Int) {
+                if (!accepts(eventTime)) return
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     PlaybackTrace.finish("就绪")
@@ -694,7 +786,7 @@ fun PlayerScreen(
                     isAutoRetrying = false
                     playerErrorMsg = null
                     // Start 3-way parallel HLS prefetch ONLY for online playback after first frame is ready.
-                    if (!isPureOfflineSession && activeStreamUseHls && resolvedStreamUrl.isNotBlank()) {
+                    if (route.isOnline() && activeStreamUseHls && resolvedStreamUrl.isNotBlank()) {
                         if (meteredPrefetchSaverEnabled && !hasShownMeteredHint && KiraMediaCache.isMeteredNetwork(context)) {
                             hasShownMeteredHint = true
                             gestureHudText = "移动数据已启用省流预取，可在播放设置中关闭"
@@ -706,11 +798,44 @@ fun PlayerScreen(
                             initialPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
                         )
                     }
-                    val target = progress.requestResume()
-                    if (target != null) exoPlayer.seekTo(target) else confirmProgress()
+                    val pendingRemote = coordinator.consumePendingRemoteOnReady(
+                        requestSerial = request.serial,
+                        currentLocalPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                    )
+                    if (pendingRemote != null) {
+                        applyRemoteRoomAction(pendingRemote)
+                        confirmProgress()
+                        return
+                    }
+                    when (val decision = progress.evaluateReadyForResume(
+                        durationMs = exoPlayer.duration,
+                        isSeekable = exoPlayer.isCurrentMediaItemSeekable,
+                    )) {
+                        is PlaybackProgress.ResumeReadyDecision.Unrecoverable -> {
+                            setPlayerPlayWhenReadyProgrammatically(false)
+                            exoPlayer.pause()
+                            hlsPrefetcher.stop()
+                            isAutoRetrying = false
+                            isBuffering = false
+                            playerErrorMsg = decision.message
+                            PlaybackTrace.finish("续播失败")
+                        }
+                        is PlaybackProgress.ResumeReadyDecision.Seek -> {
+                            exoPlayer.seekTo(decision.targetMs)
+                            val desiredPlay = coordinator.desiredPlayIntentForCurrentRequest()
+                            if (exoPlayer.playWhenReady != desiredPlay) {
+                                setPlayerPlayWhenReadyProgrammatically(desiredPlay)
+                            }
+                        }
+                        PlaybackProgress.ResumeReadyDecision.None -> {
+                            confirmProgress()
+                        }
+                    }
                 } else if (playbackState == Player.STATE_ENDED) {
+                    endTemporaryHoldSpeed()
                     val resumeError = progress.onPlaybackEnded()
                     if (resumeError != null) {
+                        setPlayerPlayWhenReadyProgrammatically(false)
                         isAutoRetrying = false
                         playerErrorMsg = resumeError
                         hlsPrefetcher.stop()
@@ -719,19 +844,29 @@ fun PlayerScreen(
                     }
                     val road = roads.getOrNull(selectedRoadIndex)
                     if (autoPlayNext && road != null && selectedEpisodeIndex + 1 < road.episodes.size) {
-                        selectedEpisodeIndex += 1
+                        selection.selectRow(request, selectedEpisodeIndex + 1)
                         gestureHudText = "自动连播下一集..."
                     }
+                } else if (playbackState == Player.STATE_IDLE) {
+                    endTemporaryHoldSpeed()
                 }
             }
 
-            override fun onPlayerError(error: PlaybackException) {
+            override fun onPlayerError(eventTime: AnalyticsListener.EventTime, error: PlaybackException) {
+                // A preparation error can precede a populated timeline. Only accept the exact
+                // error still held by this media item in that case.
                 if (!currentMedia()) return
+                val tag = eventTime.mediaTag()
+                if (tag == null) {
+                    if (error !== exoPlayer.playerError) return
+                } else if (!progress.isCurrent(tag)) return
+                hlsPrefetcher.stop()
+                endTemporaryHoldSpeed()
                 val rangeError = progress.rangeError()
-                progress.invalidate()
+                progress.failCurrentAttempt()
                 isBuffering = false
                 PlaybackTrace.finish(error.errorCodeName)
-                if (isPureOfflineSession) {
+                if (route is PlaybackExecutionRoute.PureOffline) {
                     isAutoRetrying = false
                     playerErrorMsg = OfflinePlaybackPolicy.OFFLINE_PLAYBACK_ERROR_MESSAGE
                     return
@@ -791,24 +926,39 @@ fun PlayerScreen(
                 }
             }
 
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (connectedRoomCode == null) return
+            override fun onPlayWhenReadyChanged(
+                eventTime: AnalyticsListener.EventTime, playWhenReady: Boolean, reason: Int,
+            ) {
+                if (!accepts(eventTime)) return
+                if (!programmaticGuard.changingPlayWhenReady &&
+                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
+                ) {
+                    coordinator.onUserPlayIntent(playWhenReady)
+                    if (!playWhenReady) {
+                        endTemporaryHoldSpeed()
+                    }
+                }
+                // Buffering and seek completion also toggle isPlaying. Relay intent only.
+                if (connectedRoomCode == null || programmaticGuard.changingPlayWhenReady ||
+                    reason != Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
+                ) return
                 val now = System.currentTimeMillis()
                 if (!watchPartySyncController.shouldBroadcastLocalEvent(now)) return
                 val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                watchPartySyncController.onLocalUserEvent(now, isPlaying, pos)
+                watchPartySyncController.onLocalUserEvent(now, playWhenReady, pos)
                 watchPartyClient.sendSync(
-                    action = if (isPlaying) "play" else "pause",
+                    action = if (playWhenReady) "play" else "pause",
                     positionMs = pos,
                 )
             }
 
             override fun onPositionDiscontinuity(
+                eventTime: AnalyticsListener.EventTime,
                 oldPosition: Player.PositionInfo,
                 newPosition: Player.PositionInfo,
                 reason: Int,
             ) {
-                if (reason != Player.DISCONTINUITY_REASON_SEEK || !currentMedia()) return
+                if (reason != Player.DISCONTINUITY_REASON_SEEK || !accepts(eventTime)) return
                 if (!progress.isCurrent(newPosition.mediaItem?.localConfiguration?.tag)) return
                 // Room seeks are classified below by the existing broadcast gate (it is stateful).
                 exoPlayer.observeFrames(
@@ -824,16 +974,12 @@ fun PlayerScreen(
                 if (!watchPartySyncController.shouldBroadcastLocalEvent(now)) return
                 startMeasurement?.interrupt()
                 val targetMs = newPosition.positionMs.coerceAtLeast(0L)
-                watchPartySyncController.onLocalUserEvent(now, exoPlayer.isPlaying, targetMs)
+                watchPartySyncController.onLocalUserEvent(now, exoPlayer.playWhenReady, targetMs)
                 watchPartyClient.sendSync(action = "seek", positionMs = targetMs)
             }
         }
-        exoPlayer.addAnalyticsListener(frames)
-        exoPlayer.addListener(listener)
-        onDispose {
-            exoPlayer.removeAnalyticsListener(frames)
-            exoPlayer.removeListener(listener)
-        }
+        exoPlayer.addAnalyticsListener(listener)
+        onDispose { exoPlayer.removeAnalyticsListener(listener) }
     }
 
     // Auto-scroll room chat when new message arrives
@@ -851,34 +997,43 @@ fun PlayerScreen(
         }
     }
 
-    // Connect real-time episode danmaku WebSocket & load heatmap (skipped in pure offline mode)
-    LaunchedEffect(activeEpisodeId, profileId, isPureOfflineSession) {
-        heatmap = null
-        scheduledDanmakus.clear()
-        loadedBuckets.clear()
-        if (isPureOfflineSession) return@LaunchedEffect
-        socketClient.connect()
-        if (payload.watchRoomCode.isNullOrBlank()) {
-            val savedProgress = syncRepository.getProgress(activeEpisodeId, profileId)
-            if (savedProgress != null) {
-                syncVersion = savedProgress.version
-            }
+    // Auto-clear double-tap seek target hint after 900ms; cleared immediately on media/lifecycle interrupts.
+    LaunchedEffect(doubleTapFeedbackSeq) {
+        if (doubleTapFeedbackText != null) {
+            delay(900L)
+            doubleTapFeedbackText = null
         }
-        launch {
-            val allRes = danmakuRepository.getAllEpisodeDanmakus(activeEpisodeId)
-            if (allRes is CatalogResult.Success && allRes.data.isNotEmpty()) {
-                allRes.data.forEach { item ->
-                    loadedBuckets.add(DanmakuConstants.bucketForPosition(item.timeMs.toLong()))
-                    scheduler.scheduleOne(item)?.let { scheduledDanmakus.add(it) }
+    }
+
+    // A repeated episode key can use a different route. Never reuse a closed socket or
+    // share a scheduler, in-flight bucket, or version with a previous selection.
+    if (online) {
+        val socketClient = remember(apiBaseUrl, request) { DanmakuSocketClient(apiBaseUrl, activeEpisodeId) }
+        DisposableEffect(socketClient) { onDispose { socketClient.close() } }
+        LaunchedEffect(socketClient, profileId) {
+            if (!stillSelected()) return@LaunchedEffect
+            socketClient.connect()
+            if (payload.watchRoomCode.isNullOrBlank()) {
+                val saved = syncRepository.getProgress(activeEpisodeId, profileId)
+                if (!stillSelected()) return@LaunchedEffect
+                if (saved != null) syncVersion = saved.version
+            }
+            launch {
+                if (!stillSelected()) return@launch
+                val all = danmakuRepository.getAllEpisodeDanmakus(activeEpisodeId)
+                if (stillSelected() && all is CatalogResult.Success) {
+                    all.data.forEach { item ->
+                        loadedBuckets.add(DanmakuConstants.bucketForPosition(item.timeMs.toLong()))
+                        scheduler.scheduleOne(item)?.let { scheduledDanmakus.add(it) }
+                    }
                 }
             }
-        }
-        val hmRes = danmakuRepository.getHeatmap(activeEpisodeId)
-        if (hmRes is CatalogResult.Success) {
-            heatmap = hmRes.data
-        }
-        socketClient.incoming.collect { item ->
-            scheduler.scheduleOne(item)?.let { scheduledDanmakus.add(it) }
+            val result = danmakuRepository.getHeatmap(activeEpisodeId)
+            if (!stillSelected()) return@LaunchedEffect
+            if (result is CatalogResult.Success) heatmap = result.data
+            socketClient.incoming.collect { item ->
+                if (stillSelected()) scheduler.scheduleOne(item)?.let { scheduledDanmakus.add(it) }
+            }
         }
     }
 
@@ -892,7 +1047,7 @@ fun PlayerScreen(
         val dur = exoPlayer.duration.coerceAtLeast(0L)
         if (pos > 1_000L || payload.bgmId > 0L) {
             val (epIdx, epTitle) = OfflinePlaybackPolicy.resolveWatchHistoryEpisode(
-                activeOfflinePayload = activeOfflinePayload,
+                activeOfflinePayload = (route as? PlaybackExecutionRoute.PureOffline)?.payload,
                 launchPayload = payload,
                 selectedEpisodeIndex = selectedEpisodeIndex,
                 activeRoadEpisodeTitle = activeEpisodeObj?.title,
@@ -913,13 +1068,14 @@ fun PlayerScreen(
     }
 
     // Periodic 5-second local persistence + 10-second cloud progress sync (cloud skipped in pure offline mode)
-    LaunchedEffect(exoPlayer, progress, activeEpisodeId, profileId, episode, roadIndex, attempt, isPureOfflineSession) {
+    LaunchedEffect(exoPlayer, request, profileId, route) {
+        if (!online && route !is PlaybackExecutionRoute.PureOffline) return@LaunchedEffect
         var tick = 0
         while (true) {
             delay(5_000L)
             tick++
             persistLocalWatchSnapshot()
-            if (!isPureOfflineSession && tick % 2 == 0) {
+            if (online && tick % 2 == 0) {
                 val pos = positionForSave() ?: continue
                 val dur = exoPlayer.duration.coerceAtLeast(0L)
                 if (pos > 0L) {
@@ -930,7 +1086,7 @@ fun PlayerScreen(
                         expectedVersion = syncVersion,
                         profileId = profileId,
                     )
-                    if (updated != null) {
+                    if (stillSelected() && updated != null) {
                         syncVersion = updated.version
                     }
                 }
@@ -939,16 +1095,17 @@ fun PlayerScreen(
     }
 
     // 60/120Hz position clock + sharded bucket pre-fetching (skipped in pure offline mode).
-    LaunchedEffect(exoPlayer, activeEpisodeId, isPureOfflineSession) {
+    LaunchedEffect(exoPlayer, request, online) {
         while (true) {
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
             currentPositionMs = pos
-            if (!isPureOfflineSession) {
+            if (online && stillSelected()) {
                 val bucket = DanmakuConstants.bucketForPosition(pos)
                 if (loadedBuckets.add(bucket)) {
                     launch {
+                        if (!stillSelected()) return@launch
                         val res = danmakuRepository.getBucket(activeEpisodeId, bucket, null)
-                        if (res is CatalogResult.Success) {
+                        if (stillSelected() && res is CatalogResult.Success) {
                             res.data.forEach { item ->
                                 scheduler.scheduleOne(item)?.let { scheduledDanmakus.add(it) }
                             }
@@ -961,20 +1118,39 @@ fun PlayerScreen(
     }
 
     // Advance parallel HLS prefetch window ahead of playback position every 1.5s.
-    LaunchedEffect(exoPlayer, hlsPrefetcher, resolvedStreamUrl) {
-        while (true) {
+    LaunchedEffect(exoPlayer, request, online, resolvedStreamUrl) {
+        while (online && stillSelected()) {
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
             hlsPrefetcher.onPlaybackPosition(pos)
             delay(1_500L)
         }
     }
 
-    // Close danmaku socket when switching episodes
-    DisposableEffect(socketClient) {
-        onDispose { socketClient.close() }
+    var exoPlaybackState by remember { mutableIntStateOf(exoPlayer.playbackState) }
+    var exoPlayWhenReady by remember { mutableStateOf(exoPlayer.playWhenReady) }
+    var exoDurationMs by remember { mutableLongStateOf(exoPlayer.duration.coerceAtLeast(0L)) }
+    var exoSeekable by remember { mutableStateOf(exoPlayer.isCurrentMediaItemSeekable) }
+    var controlsVisible by remember { mutableStateOf(!isFullscreen) }
+    LaunchedEffect(isFullscreen) { controlsVisible = !isFullscreen }
+
+    DisposableEffect(exoPlayer) {
+        val stateMirror = object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                exoPlaybackState = player.playbackState
+                exoPlayWhenReady = player.playWhenReady
+                exoDurationMs = player.duration.coerceAtLeast(0L)
+                exoSeekable = player.isCurrentMediaItemSeekable
+            }
+        }
+        exoPlayer.addListener(stateMirror)
+        onDispose { exoPlayer.removeListener(stateMirror) }
     }
 
     val saveCurrentProgress by androidx.compose.runtime.rememberUpdatedState { persistLocalWatchSnapshot() }
+
+    DisposableEffect(selection) {
+        onDispose { selection.close() }
+    }
 
     // Lifecycle-safe teardown
     DisposableEffect(lifecycleOwner, exoPlayer, watchPartyClient, hlsPrefetcher) {
@@ -984,8 +1160,15 @@ fun PlayerScreen(
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
                     saveCurrentProgress()
                     if (!inPip) {
+                        // Record pause intent even if already paused or still loading so late prepare
+                        // or returning to foreground cannot auto-start playback. Only promote passive
+                        // backgrounding to a sticky user pause when media isn't already on an error screen.
+                        coordinator.onNonPipBackgroundPause(hasActivePlayback = playerErrorMsg == null)
+                        endTemporaryHoldSpeed()
+                        doubleTapFeedbackText = null
                         // Suppress sync broadcast when pausing passively due to backgrounding (e.g., QQ share sheet).
                         watchPartySyncController.onLocalPauseForBackground(System.currentTimeMillis(), 1_500L)
+                        setPlayerPlayWhenReadyProgrammatically(false)
                         exoPlayer.pause()
                         hlsPrefetcher.stop()
                     }
@@ -999,6 +1182,7 @@ fun PlayerScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             saveCurrentProgress()
+            endTemporaryHoldSpeed()
             hlsPrefetcher.release()
             lifecycleOwner.lifecycle.removeObserver(observer)
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -1013,9 +1197,29 @@ fun PlayerScreen(
     var isInPipMode by remember(activity) { mutableStateOf(activity?.isInPictureInPictureMode == true) }
     var isExitingPlayer by remember { mutableStateOf(false) }
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+
+    LaunchedEffect(isFullscreen, isInPipMode, playerErrorMsg != null, isExitingPlayer) {
+        if (shouldClearTouchLock(isFullscreen, isInPipMode, playerErrorMsg != null, isExitingPlayer)) {
+            isTouchLocked = false
+        }
+        if (!isFullscreen || isInPipMode || isExitingPlayer) {
+            closeEpisodeDrawer()
+        }
+        if (isInPipMode || isExitingPlayer) {
+            endTemporaryHoldSpeed()
+            doubleTapFeedbackText = null
+        }
+    }
+
     val handleExitBack: () -> Unit = {
         if (!isExitingPlayer) {
             startMeasurement?.interrupt()
+            saveCurrentProgress()
+            closeEpisodeDrawer()
+            isTouchLocked = false
+            endTemporaryHoldSpeed()
+            doubleTapFeedbackText = null
+            selection.close()
             isExitingPlayer = true
             runCatching {
                 exoPlayer.pause()
@@ -1028,8 +1232,32 @@ fun PlayerScreen(
             onBack()
         }
     }
-    PlayerWindow(activity, exoPlayer, isFullscreen, isInPipMode) { isInPipMode = it }
-    BackHandler(enabled = isFullscreen && !isInPipMode) { toggleFullscreen() }
+    PlayerWindow(
+        activity = activity,
+        player = exoPlayer,
+        fullscreen = isFullscreen,
+        inPip = isInPipMode,
+        wantsPlayOverride = {
+            if (currentMedia() && exoPlayer.playbackState != Player.STATE_IDLE) {
+                exoPlayer.wantsPlay()
+            } else {
+                coordinator.desiredPlayIntentForCurrentRequest()
+            }
+        },
+        onPipTogglePlayback = { toggleUserPlayback() },
+    ) { inPip ->
+        if (inPip) {
+            closeEpisodeDrawer()
+            selection.cancelChoice()
+            isTouchLocked = false
+            endTemporaryHoldSpeed()
+            doubleTapFeedbackText = null
+        }
+        isInPipMode = inPip
+    }
+    BackHandler(enabled = isFullscreen && !isInPipMode && !isTouchLocked && !showEpisodeDrawer && !showPanel) {
+        toggleFullscreen()
+    }
     BackHandler(enabled = !isFullscreen && !isInPipMode) {
         if (showPanel) {
             showPanel = false
@@ -1039,7 +1267,17 @@ fun PlayerScreen(
     }
     val videoOnly = isFullscreen || isInPipMode
     val enterPip: () -> Unit = {
-        if (activity?.enterPlayerPip(exoPlayer) == true) {
+        val currentWantsPlay = if (currentMedia() && exoPlayer.playbackState != Player.STATE_IDLE) {
+            exoPlayer.wantsPlay()
+        } else {
+            coordinator.desiredPlayIntentForCurrentRequest()
+        }
+        if (activity?.enterPlayerPip(exoPlayer, currentWantsPlay) == true) {
+            closeEpisodeDrawer()
+            selection.cancelChoice()
+            isTouchLocked = false
+            endTemporaryHoldSpeed()
+            doubleTapFeedbackText = null
             isInPipMode = true
         } else {
             gestureHudText = "画中画不可用，请检查系统权限"
@@ -1051,6 +1289,50 @@ fun PlayerScreen(
         exoPlayer.seekTo(if (exoPlayer.duration > 0) target.coerceAtMost(exoPlayer.duration) else target)
         gestureHudText = "已跳过片头"
     }
+    val canOpenDrawer = canOpenEpisodeDrawer(
+        hasRule = rule != null,
+        isOfflinePlayback = payload.isOfflinePlayback,
+        roads = roads,
+        activeRoadIndex = selectedRoadIndex,
+    )
+    val canStartHoldSpeed = !inRoomOrConnecting &&
+        !isInPipMode &&
+        !isTouchLocked &&
+        playerErrorMsg == null &&
+        !showPanel &&
+        !showEpisodeDrawer &&
+        !composeMessage &&
+        selection.choice == null &&
+        windowFocused &&
+        !isSniffing &&
+        !isAutoRetrying &&
+        exoPlaybackState == Player.STATE_READY &&
+        exoPlayWhenReady
+    val canDoubleTapSeek = !isInPipMode &&
+        !isTouchLocked &&
+        playerErrorMsg == null &&
+        !showPanel &&
+        !showEpisodeDrawer &&
+        !composeMessage &&
+        selection.choice == null &&
+        windowFocused &&
+        !isSniffing &&
+        !isAutoRetrying &&
+        exoDurationMs > 0L &&
+        exoSeekable
+    val gestureInterruptKey = listOf(
+        request.serial,
+        isTouchLocked,
+        inRoomOrConnecting,
+        isInPipMode,
+        playerErrorMsg != null,
+        showPanel,
+        showEpisodeDrawer,
+        composeMessage,
+        selection.choice != null,
+        windowFocused,
+        isExitingPlayer,
+    )
 
     Scaffold(
         topBar = {
@@ -1084,7 +1366,7 @@ fun PlayerScreen(
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                         }
                     },
-                    actions = { PlayerActions(enterPip, skipIntro, { resolveNonce++ }) },
+                    actions = { PlayerActions(enterPip, skipIntro, { selection.retry(request) }) },
                 )
             }
         },
@@ -1094,58 +1376,9 @@ fun PlayerScreen(
                 .fillMaxSize()
                 .padding(if (videoOnly) PaddingValues(0.dp) else innerPadding),
         ) {
-            var accumulatedSeekMs by remember { mutableLongStateOf(0L) }
             Box(
                 modifier = (if (videoOnly) Modifier.fillMaxSize() else Modifier.fillMaxWidth().aspectRatio(16f / 9f))
-                    .background(Color.Black)
-                    .pointerInput(exoPlayer, connectedRoomCode) {
-                        detectHorizontalDragGestures(
-                            onDragStart = { accumulatedSeekMs = 0L },
-                            onHorizontalDrag = { _, dragAmount ->
-                                accumulatedSeekMs += (dragAmount * 120f).toLong()
-                                val sec = accumulatedSeekMs / 1000L
-                                val sign = if (sec >= 0) "+" else ""
-                                gestureHudText = "进度 ${sign}${sec}s"
-                            },
-                            onDragEnd = {
-                                if (abs(accumulatedSeekMs) >= 1_000L) {
-                                    val target = (exoPlayer.currentPosition + accumulatedSeekMs)
-                                        .coerceAtLeast(0L)
-                                        .let { pos ->
-                                            val dur = exoPlayer.duration
-                                            if (dur > 0L) pos.coerceAtMost(dur) else pos
-                                        }
-                                    startMeasurement?.interrupt()
-                                    exoPlayer.seekTo(target)
-                                }
-                                accumulatedSeekMs = 0L
-                            },
-                        )
-                    }
-                    .pointerInput(activity, audioManager) {
-                        detectVerticalDragGestures { change, dragAmount ->
-                            val isLeftHalf = change.position.x < size.width / 2f
-                            if (isLeftHalf) {
-                                val win = activity?.window ?: return@detectVerticalDragGestures
-                                val lp = win.attributes
-                                val cur = if (lp.screenBrightness < 0f) 0.5f else lp.screenBrightness
-                                val next = (cur - dragAmount / size.height).coerceIn(0.05f, 1.0f)
-                                lp.screenBrightness = next
-                                win.attributes = lp
-                                gestureHudText = "亮度 ${(next * 100).toInt()}%"
-                            } else {
-                                val am = audioManager ?: return@detectVerticalDragGestures
-                                val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                                val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-                                val delta = if (dragAmount < -18f) 1 else if (dragAmount > 18f) -1 else 0
-                                if (delta != 0) {
-                                    val nextVol = (curVol + delta).coerceIn(0, maxVol)
-                                    am.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0)
-                                    gestureHudText = "音量 ${(nextVol * 100 / maxVol)}%"
-                                }
-                            }
-                        }
-                    },
+                    .background(Color.Black),
             ) {
                 if (!isExitingPlayer) {
                     AndroidView(
@@ -1223,15 +1456,16 @@ fun PlayerScreen(
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
-                                    onClick = { resolveNonce++ },
+                                    onClick = { selection.retry(request) },
                                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                 ) {
                                     Text("重试", style = MaterialTheme.typography.labelMedium)
                                 }
-                                if (roads.size > 1) {
+                                val nextRoad = selection.nextRoad
+                                if (nextRoad != null && (online || route == PlaybackExecutionRoute.Unavailable)) {
                                     OutlinedButton(
                                         onClick = {
-                                            selectedRoadIndex = (selectedRoadIndex + 1) % roads.size
+                                            selection.switch(request, nextRoad)
                                         },
                                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                                     ) {
@@ -1241,38 +1475,210 @@ fun PlayerScreen(
                             }
                         }
                     }
-                    gestureHudText?.let { hud ->
+                    if (holdSpeedHintVisible) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .padding(top = 14.dp)
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(Color(0xB3000000))
-                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                                .background(Color(0xCC000000))
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                                .testTag("hold_speed_pill"),
                         ) {
-                            Text(hud, color = Color.White, style = MaterialTheme.typography.labelMedium)
+                            Text("2× 加速中", color = Color.White, style = MaterialTheme.typography.labelMedium)
+                        }
+                    } else if (doubleTapFeedbackText != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 14.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0xCC000000))
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                                .testTag("double_tap_seek_pill"),
+                        ) {
+                            Text(
+                                text = doubleTapFeedbackText.orEmpty(),
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    } else {
+                        gestureHudText?.let { hud ->
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .padding(top = 14.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(Color(0xB3000000))
+                                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Text(hud, color = Color.White, style = MaterialTheme.typography.labelMedium)
+                            }
                         }
                     }
-                    if (playerErrorMsg == null && !showPanel && !composeMessage) {
+                    if (isFullscreen && isTouchLocked && playerErrorMsg == null) {
+                        FullscreenTouchLockOverlay(
+                            onUnlock = {
+                                isTouchLocked = false
+                                controlsVisible = true
+                            },
+                        )
+                    } else if (playerErrorMsg == null && !showPanel && !showEpisodeDrawer && !composeMessage) {
                         VideoControls(
                             player = exoPlayer,
                             title = displayTitle,
                             fullscreen = isFullscreen,
-                            busy = isBuffering || isSniffing || isAutoRetrying || showDebouncedBuffering,
+                            busy = route == null || isBuffering || isSniffing || isAutoRetrying || showDebouncedBuffering,
                             speed = playbackSpeed,
                             danmaku = danmakuVisible,
+                            requestSerial = request.serial,
+                            canDoubleTapSeek = canDoubleTapSeek,
+                            canHoldSpeed = canStartHoldSpeed,
+                            gestureInterruptKey = gestureInterruptKey,
+                            visibleOverride = controlsVisible,
+                            onVisibleChanged = { controlsVisible = it },
+                            onMenuVisibilityChanged = { controlsMenuOpen = it },
                             onSpeed = { selected ->
-                                playbackSpeed = selected
-                                exoPlayer.setPlaybackSpeed(playbackSpeed)
+                                val applied = coordinator.selectUserSpeed(selected)
+                                playbackSpeed = applied
+                                holdSpeedHintVisible = false
+                                exoPlayer.setPlaybackSpeed(applied)
                             },
                             onDanmaku = { danmakuVisible = !danmakuVisible },
-                            onSettings = { showPanel = true }, onSend = { composeMessage = true },
-                            onPrevious = if (selectedEpisodeIndex > 0) ({ selectedEpisodeIndex-- }) else null,
-                            onNext = if (hasNextEpisode) ({ selectedEpisodeIndex += 1 }) else null,
+                            onSettings = {
+                                closeEpisodeDrawer()
+                                endTemporaryHoldSpeed()
+                                doubleTapFeedbackText = null
+                                showPanel = true
+                            },
+                            onSend = {
+                                closeEpisodeDrawer()
+                                endTemporaryHoldSpeed()
+                                doubleTapFeedbackText = null
+                                composeMessage = true
+                            },
+                            onEpisodes = if (isFullscreen && canOpenDrawer) {
+                                {
+                                    showPanel = false
+                                    composeMessage = false
+                                    endTemporaryHoldSpeed()
+                                    doubleTapFeedbackText = null
+                                    drawerSessionSeq++
+                                    showEpisodeDrawer = true
+                                }
+                            } else null,
+                            onLock = if (isFullscreen) {
+                                {
+                                    closeEpisodeDrawer()
+                                    showPanel = false
+                                    composeMessage = false
+                                    endTemporaryHoldSpeed()
+                                    doubleTapFeedbackText = null
+                                    gestureHudText = null
+                                    controlsVisible = false
+                                    isTouchLocked = true
+                                }
+                            } else null,
+                            onPrevious = if (selectedEpisodeIndex > 0) ({ selection.selectRow(request, selectedEpisodeIndex - 1) }) else null,
+                            onNext = if (hasNextEpisode) ({ selection.selectRow(request, selectedEpisodeIndex + 1) }) else null,
                             onFullscreen = { toggleFullscreen() },
                             onPip = enterPip,
                             onSkip = skipIntro,
-                            onRetry = { resolveNonce++ },
+                            onRetry = { selection.retry(request) },
+                            onSeek = { targetMs ->
+                                if (stillSelected() && !isTouchLocked) {
+                                    startMeasurement?.interrupt()
+                                    exoPlayer.seekTo(targetMs)
+                                }
+                            },
+                            onTogglePlayback = { toggleUserPlayback() },
+                            onDoubleTapSeek = { zone ->
+                                if (stillSelected() && !isTouchLocked && !isInPipMode && playerErrorMsg == null) {
+                                    val livePos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                    val liveDur = exoPlayer.duration
+                                    val target = computeDoubleTapSeekTarget(
+                                        zone = zone,
+                                        currentPositionMs = livePos,
+                                        durationMs = liveDur,
+                                        isSeekable = exoPlayer.isCurrentMediaItemSeekable,
+                                    )
+                                    if (target != null) {
+                                        startMeasurement?.interrupt()
+                                        exoPlayer.seekTo(target)
+                                        doubleTapFeedbackText = formatDoubleTapFeedback(zone, target)
+                                        doubleTapFeedbackSeq++
+                                    }
+                                }
+                            },
+                            onHoldSpeedStart = { pressId, reqSerial ->
+                                val applied = coordinator.beginHoldSpeed(
+                                    pressId = pressId,
+                                    requestSerial = reqSerial,
+                                    eligible = canStartHoldSpeed && !controlsMenuOpen,
+                                )
+                                if (applied != null) {
+                                    holdSpeedHintVisible = true
+                                    exoPlayer.setPlaybackSpeed(applied)
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
+                            onHoldSpeedEnd = { pressId ->
+                                endTemporaryHoldSpeed(pressId)
+                            },
+                            onHorizontalDragDelta = { deltaMs ->
+                                if (!isTouchLocked) {
+                                    val sec = deltaMs / 1000L
+                                    val sign = if (sec >= 0) "+" else ""
+                                    gestureHudText = "进度 ${sign}${sec}s"
+                                }
+                            },
+                            onHorizontalDragCommit = { deltaMs, reqSerial ->
+                                if (stillSelected() && request.serial == reqSerial && !isTouchLocked && abs(deltaMs) >= 1_000L) {
+                                    val target = (exoPlayer.currentPosition + deltaMs)
+                                        .coerceAtLeast(0L)
+                                        .let { pos ->
+                                            val dur = exoPlayer.duration
+                                            if (dur > 0L) pos.coerceAtMost(dur) else pos
+                                        }
+                                    startMeasurement?.interrupt()
+                                    exoPlayer.seekTo(target)
+                                }
+                            },
+                            onHorizontalDragCancel = {
+                                if (gestureHudText?.startsWith("进度 ") == true) {
+                                    gestureHudText = null
+                                }
+                            },
+                            onVerticalDrag = { isLeftHalf, dragAmount, viewportHeight ->
+                                if (!isTouchLocked && viewportHeight > 0f) {
+                                    if (isLeftHalf) {
+                                        val win = activity?.window
+                                        if (win != null) {
+                                            val lp = win.attributes
+                                            val cur = if (lp.screenBrightness < 0f) 0.5f else lp.screenBrightness
+                                            val next = (cur - dragAmount / viewportHeight).coerceIn(0.05f, 1.0f)
+                                            lp.screenBrightness = next
+                                            win.attributes = lp
+                                            gestureHudText = "亮度 ${(next * 100).toInt()}%"
+                                        }
+                                    } else {
+                                        val am = audioManager
+                                        if (am != null) {
+                                            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                            val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                            val delta = if (dragAmount < -18f) 1 else if (dragAmount > 18f) -1 else 0
+                                            if (delta != 0) {
+                                                val nextVol = (curVol + delta).coerceIn(0, maxVol)
+                                                am.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0)
+                                                gestureHudText = "音量 ${(nextVol * 100 / maxVol)}%"
+                                            }
+                                        }
+                                    }
+                                }
+                            },
                         )
                     } else if (isFullscreen && playerErrorMsg != null) {
                         IconButton(onClick = { toggleFullscreen() }) {
@@ -1323,32 +1729,7 @@ fun PlayerScreen(
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 Text(if (episodes.isEmpty()) "当前视频没有选集" else "共 ${episodes.size} 集",
                                     Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
-                                if (roads.size > 1) {
-                                    var open by remember { mutableStateOf(false) }
-                                    Box {
-                                        TextButton(onClick = { open = true }) {
-                                            Text("线路 ${selectedRoadIndex + 1}")
-                                            Icon(Icons.Default.KeyboardArrowDown, "切换线路")
-                                        }
-                                        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-                                            roads.forEachIndexed { idx, road ->
-                                                DropdownMenuItem(
-                                                    text = { Text("线路 ${idx + 1} · ${road.episodes.size} 集") },
-                                                    enabled = road.episodes.isNotEmpty(),
-                                                    onClick = {
-                                                        open = false
-                                                        selectedRoadIndex = idx
-                                                        selectedEpisodeIndex = road.episodes.indices.singleOrNull { i ->
-                                                            io.github.red060324.kirastream.domain.model.resolveEpisode(
-                                                                payload.bgmId, road.episodes[i].title, i, payload.catalogEpisodes
-                                                            ).key == activeEpisodeId
-                                                        } ?: selectedEpisodeIndex.coerceAtMost(road.episodes.lastIndex)
-                                                    },
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
+                                if (selection.canSwitch) RoadDropdown(roads, selection, request)
                             }
                             LazyVerticalGrid(
                                 columns = GridCells.Fixed(4),
@@ -1361,7 +1742,7 @@ fun PlayerScreen(
                                     val isCurrent = idx == selectedEpisodeIndex
                                     val colors = MaterialTheme.colorScheme
                                     Surface(
-                                        onClick = { if (isCurrent) resolveNonce++ else selectedEpisodeIndex = idx },
+                                        onClick = { selection.selectRow(request, idx) },
                                         shape = RoundedCornerShape(8.dp),
                                         color = if (isCurrent) colors.primary else colors.surfaceContainerHigh,
                                         contentColor = if (isCurrent) colors.onPrimary else colors.onSurface,
@@ -1402,24 +1783,29 @@ fun PlayerScreen(
                                             enabled = resolvedStreamUrl.isNotBlank(),
                                             onClick = {
                                                 partyErrorMsg = null
+                                                isCreatingRoom = true
                                                 scope.launch {
-                                                    watchPartyClient.createRoom(
-                                                        CreateWatchPartyRequestDto(
-                                                            hostName = myNickname,
-                                                            episodeId = activeEpisodeId,
-                                                            title = displayTitle,
-                                                            streamUrl = resolvedStreamUrl,
-                                                            referer = resolvedReferer,
-                                                            userAgent = resolvedUserAgent,
-                                                            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
-                                                            isPlaying = exoPlayer.isPlaying,
-                                                        ),
-                                                    ).onSuccess { created ->
-                                                        lastShareText = created.shareText
-                                                        watchPartyClient.connectRoom(created.roomCode, myNickname)
-                                                        shareInviteText(created.shareText)
-                                                    }.onFailure { err ->
-                                                        partyErrorMsg = err.message ?: "创建房间失败"
+                                                    try {
+                                                        watchPartyClient.createRoom(
+                                                            CreateWatchPartyRequestDto(
+                                                                hostName = myNickname,
+                                                                episodeId = activeEpisodeId,
+                                                                title = displayTitle,
+                                                                streamUrl = resolvedStreamUrl,
+                                                                referer = resolvedReferer,
+                                                                userAgent = resolvedUserAgent,
+                                                                positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                                                                isPlaying = exoPlayer.isPlaying,
+                                                            ),
+                                                        ).onSuccess { created ->
+                                                            lastShareText = created.shareText
+                                                            watchPartyClient.connectRoom(created.roomCode, myNickname)
+                                                            shareInviteText(created.shareText)
+                                                        }.onFailure { err ->
+                                                            partyErrorMsg = err.message ?: "创建房间失败"
+                                                        }
+                                                    } finally {
+                                                        isCreatingRoom = false
                                                     }
                                                 }
                                             },
@@ -1513,6 +1899,7 @@ fun PlayerScreen(
                                                     saveCurrentProgress()
                                                     watchPartySyncController.reset()
                                                     watchPartyClient.disconnectRoom()
+                                                    coordinator.onRoomSessionEnded(exoPlayer.playWhenReady)
                                                     gestureHudText = "已退出房间，进度已保存，可继续单独观看"
                                                 },
                                             ) {
@@ -1587,6 +1974,16 @@ fun PlayerScreen(
         }
     }
 
+    if (isFullscreen && showEpisodeDrawer && !isInPipMode && !isExitingPlayer && playerErrorMsg == null && canOpenDrawer) {
+        FullscreenEpisodeDrawer(
+            sessionToken = drawerSessionSeq,
+            origin = request,
+            roads = roads,
+            selection = selection,
+            onDismiss = { closeEpisodeDrawer() },
+        )
+    }
+    if (!isInPipMode && !isExitingPlayer) RoadPicker(roads, selection)
     if (showPanel && !isInPipMode) {
         val close = { showPanel = false }
         val panel: @Composable () -> Unit = {
