@@ -4,16 +4,23 @@ data class ResolvedEpisode(val key: Long, val episode: EpisodeItem?, val index: 
 
 private val numbered = Regex("""(?i)^\s*(?:第\s*|EP\.?\s*|#)?(\d+(?:\.\d+)?)(?:[话話集]|[\s:：_-]|$)""")
 private val extra = Regex("""(?i)^(SP|OVA|OAD|特别篇|特別篇|番外)""")
-private fun normalized(value: String) = value.lowercase().filter { it.isLetterOrDigit() }
+internal fun normalizedEpisodeName(value: String) = value.lowercase().filter { it.isLetterOrDigit() }
 
-fun resolveEpisode(subject: Long, title: String, index: Int, episodes: List<EpisodeItem>): ResolvedEpisode {
+internal data class EpisodeLabel(val special: Boolean, val number: Double?, val name: String)
+
+internal fun parseEpisodeLabel(title: String): EpisodeLabel {
     val special = extra.containsMatchIn(title.trim())
     val text = title.trim().replaceFirst(extra, "").trim()
     val number = numbered.find(text)?.groupValues?.get(1)?.toDoubleOrNull()
-    val name = normalized(text.replaceFirst(numbered, ""))
+    val name = normalizedEpisodeName(text.replaceFirst(numbered, ""))
+    return EpisodeLabel(special, number, name)
+}
+
+fun resolveEpisode(subject: Long, title: String, index: Int, episodes: List<EpisodeItem>): ResolvedEpisode {
+    val (special, number, name) = parseEpisodeLabel(title)
     val candidates = episodes.filter { (it.episodeType != 0) == special }
     val named = if (name.isBlank()) emptyList() else candidates.filter {
-        name == normalized(it.title) || name == normalized(it.titleCn)
+        name == normalizedEpisodeName(it.title) || name == normalizedEpisodeName(it.titleCn)
     }
     val ep = if (number == null) named.singleOrNull() else {
         named.ifEmpty { candidates }.singleOrNull {

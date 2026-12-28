@@ -1,0 +1,31 @@
+2026-12-27 macOS arm64，JDK 17。只运行 3f13389 中独立的 PlaybackProgress，未播放真实内容。
+下面给出独立复查命令，从仓库根目录执行。
+启动目标为 420000 ms，未确认时重开同集。模拟目标帧和就绪并确认，保存 430000 ms，再用新媒体标签重开同集。
+initial=420000
+pending retry=420000
+confirmed=true save=430000
+reopen after confirm=null
+
+D=$(mktemp -d)
+G=$(brew --prefix gradle)/libexec/lib
+git show 3f13389:apps/android/app/src/main/java/io/github/red060324/kirastream/ui/player/PlaybackProgress.kt > "$D/PlaybackProgress.kt"
+cat > "$D/Probe.kt" <<'EOF'
+import io.github.red060324.kirastream.ui.player.PlaybackProgress
+fun main() {
+    val p = PlaybackProgress(4205L,420000)
+    val tag = Any()
+    p.open(4205L,tag)
+    println("initial=${p.requestResume()}")
+    p.open(4205L,tag)
+    println("pending retry=${p.requestResume()}")
+    val op = p.onSeek(0L,420000L)
+    op.onFrameMetadata(420000L,10L)
+    p.onRenderedFrame(tag,11L,420000L)
+    println("confirmed=${p.confirm(420000L,true)} save=${p.positionForSave(tag,430000L)}")
+    p.open(4205L,Any())
+    println("reopen after confirm=${p.requestResume()}")
+}
+EOF
+K="$G/kotlin-stdlib-2.4.21.jar"
+java -cp "$G/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -classpath "$K" -d "$D/classes" "$D"/*.kt
+java -cp "$D/classes:$K" ProbeKt
