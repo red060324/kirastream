@@ -20,7 +20,7 @@
 
 Digest: 5118026fd328fc827a76faf79d03d985bbf832fbe19e216ed3d0c01eecf93a73
 
-**待真机补验。** 已完成全屏防误触锁层 `FullscreenTouchLockOverlay`、纯生命周期判定与无障碍解锁节点、Robolectric 受控时钟 UI 测试及 Android 16 模拟器真机级回归（含系统小窗、双端房间与硬件音量键）。未接入实体 Android 真机，状态保留 `APPROVED`。
+**已完成本地验证并同步最新主干 `5fbfa85`。** 已完成全屏防误触锁层 `FullscreenTouchLockOverlay`、纯生命周期判定与无障碍解锁节点、全仓 7 个 Android/KMP 测试目标 508/508 通过（含 Robolectric 受控时钟 UI 测试）、Android 16 模拟器全量 117/117 回归（含系统小窗、双端房间与硬件音量键）、Debug 与 Release（R8）构建审计及 `make pre-merge`。本机未接入实体 Android 真机，实测均在受控单测与模拟器完成。
 
 |测试 ID|环境|输入|实际输出|证据|结果|
 |---|---|---|---|---|---|
