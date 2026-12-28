@@ -22,7 +22,7 @@
 
 Digest: d2603b0f6fbdd74298c1324714ce8ebf4937fc8b1d22e0df8a555c493870ee5a
 
-**待真机补验。** 已完成右侧抽屉与会话隔离、JVM 策略单测、Robolectric UI 测试与 Android 16 模拟器真实 Media3 回归（114 例全通）。未接入实体 Android 真机，状态保留 `APPROVED`。
+**已完成本地验证并同步最新主干 `5fbfa85`。** 已完成右侧抽屉与会话隔离、全仓 7 个 Android/KMP 测试目标 508/508 通过（含 JVM 策略单测与 Robolectric UI 测试）、Android 16 模拟器全量 117/117 回归、Debug 与 Release（R8）构建审计及 `make pre-merge`。本机未接入实体 Android 真机，实测均在受控单测与模拟器完成。
 
 |测试 ID|环境|输入|实际输出|证据|结果|
 |---|---|---|---|---|---|
