@@ -20,7 +20,7 @@
 
 Digest: ab6785d7e8ecd2cbae3267c4c30c86a7b216c49bb25afdfcb18707960515ec1c
 
-**待真机补验。** 已完成 `SliderPreviewSession` 单一毫秒目标与会话隔离、上方不遮挡预览浮层、JVM 单测、320dp 1.3× 字号 Robolectric 几何与取消测试及 Android 16 模拟器端到端回归。未接入实体 Android 真机，状态保留 `APPROVED`。
+**已完成本地验证并同步最新主干 `5fbfa85`。** 已完成 `SliderPreviewSession` 单一毫秒目标与会话隔离、上方不遮挡预览浮层、全仓 7 个 Android/KMP 测试目标 508/508 通过（含 320dp 1.3× 字号 Robolectric 几何与取消测试）、Android 16 模拟器全量 117/117 回归、Debug 与 Release（R8）构建审计及 `make pre-merge`。本机未接入实体 Android 真机，实测均在受控单测与模拟器完成。
 
 |测试 ID|环境|输入|实际输出|证据|结果|
 |---|---|---|---|---|---|

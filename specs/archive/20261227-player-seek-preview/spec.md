@@ -4,7 +4,7 @@ Format: 2
 Spec ID: 20261227-player-seek-preview
 Tier: Lite
 Risk: elevated
-Status: APPROVED
+Status: IMPLEMENTED
 Branch: feat/android-player-interactions
 Base: 3f13389fcdee39fa5a38171311af577f0708bac2
 
