@@ -1,5 +1,7 @@
 package io.github.red060324.kirastream.desktop.shared.port
 
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import io.github.red060324.kirastream.core.domain.port.OfflineDownloadStore
 import io.github.red060324.kirastream.data.rule.CandidateResult
@@ -159,6 +161,9 @@ data class DesktopPlayerSnapshot(
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
     val errorMessage: String? = null,
+    val isBuffering: Boolean = false,
+    val bufferedPositionMs: Long = 0L,
+    val loadGeneration: Long = 0L,
 )
 
 data class DesktopVideoFrame(
@@ -171,6 +176,10 @@ data class DesktopVideoFrame(
 interface DesktopAudioPlayerPort {
     val state: StateFlow<DesktopPlayerSnapshot>
     fun load(url: String, autoPlay: Boolean = true)
+    fun load(url: String, autoPlay: Boolean = true, startPositionMs: Long) {
+        load(url, autoPlay)
+        if (startPositionMs > 0L) seekTo(startPositionMs)
+    }
     fun play()
     fun pause()
     fun seekTo(positionMs: Long)
@@ -192,6 +201,19 @@ interface DesktopVideoPlayerPort {
     fun release()
 }
 
+interface DesktopWindowChromePort {
+    val titleBarTopInsetDp: Float
+    val captionButtonsLeadingInsetDp: Float
+    val isNativeFullscreen: StateFlow<Boolean>
+
+    @Composable
+    fun WindowDragArea(modifier: Modifier, content: @Composable () -> Unit)
+}
+
+fun interface DesktopFilePickerPort {
+    suspend fun pickFile(title: String, allowedExtensions: List<String>): Path?
+}
+
 data class DesktopPlatformPorts(
     val appDirs: DesktopAppDirsPort,
     val nativeMediaHost: DesktopNativeMediaHost,
@@ -202,6 +224,8 @@ data class DesktopPlatformPorts(
     val animeOfflineFactory: ((DesktopStoragePaths, OfflineDownloadStore, UpstreamAddressValidator?, CoroutineScope) -> DesktopAnimeOfflineManager)? = null,
     val defaultApiBaseUrl: String = DEFAULT_DESKTOP_API_BASE_URL,
     val audioOutputDriver: String? = null,
+    val windowChrome: DesktopWindowChromePort? = null,
+    val filePicker: DesktopFilePickerPort? = null,
 ) {
     companion object {
         const val DEFAULT_DESKTOP_API_BASE_URL: String = "http://127.0.0.1:8080/"

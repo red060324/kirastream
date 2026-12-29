@@ -1,5 +1,6 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 import java.io.File
+import java.net.URI
 import java.security.MessageDigest
 
 plugins {
@@ -11,6 +12,12 @@ plugins {
 kotlin {
     jvmToolchain(17)
 }
+
+// Ktor requests a newer patch. Keep this local to the resolved classpaths so
+// downstream shells can still resolve their own platform test dependencies.
+val desktopStdlib = "org.jetbrains.kotlin:kotlin-stdlib:${libs.versions.kotlin.get()}"
+configurations.matching { it.name in setOf("compileClasspath", "runtimeClasspath", "testCompileClasspath", "testRuntimeClasspath") }
+    .configureEach { resolutionStrategy.force(desktopStdlib) }
 
 val libmpvVersion = "v0.7.3"
 val libmpvAssetName = "libmpv-libs_v0.7.3_macos-arm64-video-full.tar.gz"
@@ -268,3 +275,25 @@ fun runChecked(vararg cmd: String) {
     val exit = proc.waitFor()
     check(exit == 0) { "Command failed (exit=$exit): ${cmd.joinToString(" ")}\n$output" }
 }
+
+// A reproducible generated resource. A property change must invalidate an incremental package build.
+val rawApiUrl = providers.gradleProperty("KIRASTREAM_API_URL").orElse("")
+val generatedConfig = layout.buildDirectory.dir("generated/desktop-config")
+val generateDesktopBuildConfig = tasks.register("generateDesktopBuildConfig") {
+    inputs.property("apiBaseUrl", rawApiUrl)
+    outputs.dir(generatedConfig)
+    doLast {
+        val raw = rawApiUrl.get().ifEmpty { "http://127.0.0.1:8080/" }
+        val uri = runCatching { URI(raw) }.getOrNull()
+        require(
+            uri != null && uri.scheme?.lowercase() in listOf("http", "https") && !uri.host.isNullOrBlank() &&
+                (uri.port == -1 || uri.port in 1..65535) && uri.userInfo == null &&
+                uri.fragment == null && uri.query == null && raw.none(Char::isISOControl),
+        ) { "KIRASTREAM_API_URL must be an absolute HTTP(S) base URL without credentials, a query or a fragment" }
+        val normalized = uri.toASCIIString().trimEnd('/') + "/"
+        val output = generatedConfig.get().file("kira-desktop-build.properties").asFile
+        output.parentFile.mkdirs()
+        output.writeText("apiBaseUrl=$normalized\n", Charsets.US_ASCII)
+    }
+}
+sourceSets["main"].resources.srcDir(generateDesktopBuildConfig)

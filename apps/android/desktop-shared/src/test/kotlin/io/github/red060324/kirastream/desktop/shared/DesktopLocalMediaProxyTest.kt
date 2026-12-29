@@ -25,11 +25,14 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -94,6 +97,69 @@ class DesktopLocalMediaProxyTest {
     }
 
     @Test
+    fun `audio prefix is checked before headers with split BOM and exact Range cache admission`() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val valid = ByteArray(512) { (it * 5).toByte() }
+        val fake = byteArrayOf(-17, -69, -65) + "  <!doctype html>blocked".toByteArray()
+        val requests = AtomicInteger()
+        server.createContext("/") { exchange ->
+            requests.incrementAndGet()
+            val path = exchange.requestURI.path
+            val range = exchange.requestHeaders.getFirst("Range")
+            val bytes = if (path.contains("fake")) fake else valid
+            if (!path.contains("empty")) {
+                exchange.responseHeaders.add("Content-Type", if (path.contains("text")) "text/html" else "application/octet-stream")
+            }
+            val start = range?.substringAfter("=")?.substringBefore("-")?.toInt() ?: 0
+            val end = range?.substringAfter("-")?.toIntOrNull() ?: (start + bytes.lastIndex)
+            if (range != null) {
+                exchange.responseHeaders.add("Content-Range", "bytes $start-$end/${maxOf(bytes.size, end + 1)}")
+            }
+            exchange.sendResponseHeaders(if (range != null) 206 else 200, (end - start + 1).toLong())
+            exchange.responseBody.use {
+                val split = minOf(3, end - start + 1)
+                it.write(bytes, 0, split)
+                it.flush()
+                it.write(bytes, split, end - start + 1 - split)
+            }
+        }
+        server.start()
+        val client = OkHttpClient()
+        try {
+            withTempProxyEnv(setOf(server.address.port)) { _, cache, proxy, _ ->
+                fun get(name: String, range: String?, status: Int, isMusic: Boolean = true): ByteArray {
+                    val domain = if (isMusic) MusicDomainId else AnimeDomainId
+                    val url = proxy.registerRemoteStream(domain, "http://127.0.0.1:${server.address.port}/$name", cacheKey = name)
+                    val req = Request.Builder().url(url).apply { if (range != null) header("Range", range) }.build()
+                    return client.newCall(req).execute().use {
+                        assertEquals(name, status, it.code)
+                        it.body!!.bytes()
+                    }
+                }
+                for (name in listOf("fake", "fake-empty", "fake-text")) {
+                    get(name, null, 502)
+                    get(name, "bytes=0-", 502)
+                    assertNull(cache.lookup(MusicDomainId, name))
+                    assertArrayEquals(fake, get(name, null, 200, isMusic = false))
+                }
+                assertArrayEquals(fake, get("fake-offset", "bytes=100-", 206))
+                assertNull(cache.lookup(MusicDomainId, "fake-offset"))
+                assertEquals(2, get("tiny", "bytes=0-1", 206).size)
+                assertNull(cache.lookup(MusicDomainId, "tiny"))
+                for (name in listOf("audio", "audio-empty")) {
+                    val initial = requests.get()
+                    repeat(2) { assertArrayEquals(valid, get(name, "bytes=0-", 206)) }
+                    assertEquals(initial + 1, requests.get())
+                }
+            }
+        } finally {
+            server.stop(0)
+            client.connectionPool.evictAll()
+            client.dispatcher.executorService.shutdown()
+        }
+    }
+
+    @Test
     fun `V-6a production DefaultUpstreamAddressValidator blocks loopback RFC1918 CGNAT ULA link-local and self-port`() {
         val validator = DefaultUpstreamAddressValidator(proxyPortProvider = { 54321 })
         val blockedUrls = listOf(
@@ -146,11 +212,13 @@ class DesktopLocalMediaProxyTest {
                 upstreamHits.incrementAndGet()
                 // Upstream intentionally ignores Range and returns 200 OK
                 ex.responseHeaders.add("Content-Type", "audio/mpeg")
-                ex.sendResponseHeaders(200, fullPayload.size.toLong())
-                if (ex.requestMethod != "HEAD") {
-                    ex.responseBody.use { it.write(fullPayload) }
+                if (ex.requestMethod == "HEAD") {
+                    ex.responseHeaders.set("Content-Length", fullPayload.size.toString())
+                    ex.sendResponseHeaders(200, -1)
+                    ex.close()
                 } else {
-                    ex.responseBody.close()
+                    ex.sendResponseHeaders(200, fullPayload.size.toLong())
+                    ex.responseBody.use { it.write(fullPayload) }
                 }
             }
             stub1.createContext("/redir-cross") { ex ->
@@ -214,6 +282,8 @@ class DesktopLocalMediaProxyTest {
                     // 4. HEAD request & 416 out-of-bounds Range
                     client.newCall(Request.Builder().url(okUrl).head().build()).execute().use { r ->
                         assertEquals(200, r.code)
+                        assertEquals(fullPayload.size.toString(), r.header("Content-Length"))
+                        assertEquals(0, r.body!!.bytes().size)
                     }
                     val url416 = proxy.registerRemoteStream(MusicDomainId, "$base1/range416.wav")
                     client.newCall(Request.Builder().url(url416).header("Range", "bytes=999-1000").build()).execute().use { r ->
@@ -447,6 +517,16 @@ class DesktopLocalMediaProxyTest {
         val slowBytesSentByUpstream = AtomicLong(0L)
         val server = ServerSocket(0, 16, InetAddress.getLoopbackAddress())
         val serverRunning = java.util.concurrent.atomic.AtomicBoolean(true)
+        val disconnected = CountDownLatch(2)
+
+        // The two abandoned responses must also unblock their writers on the upstream side.
+        fun writeUntilDisconnected(send: () -> Unit) {
+            try {
+                send()
+            } catch (_: SocketException) {
+                disconnected.countDown()
+            }
+        }
 
         val acceptThread = Thread {
             while (serverRunning.get()) {
@@ -472,7 +552,7 @@ class DesktopLocalMediaProxyTest {
                                     out.flush()
                                 }
                             }
-                            reqLine.contains("/trickle.bin") -> {
+                            reqLine.contains("/trickle.bin") -> writeUntilDisconnected {
                                 out.write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n".toByteArray())
                                 out.flush()
                                 val piece = ByteArray(1024) { 0x2A }
@@ -482,7 +562,7 @@ class DesktopLocalMediaProxyTest {
                                     Thread.sleep(60L)
                                 }
                             }
-                            reqLine.contains("/backpressure.bin") -> {
+                            reqLine.contains("/backpressure.bin") -> writeUntilDisconnected {
                                 runCatching { s.sendBufferSize = 64 * 1024 }
                                 val totalBytes = 16L * 1024L * 1024L
                                 out.write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: $totalBytes\r\nConnection: close\r\n\r\n".toByteArray())
@@ -563,6 +643,7 @@ class DesktopLocalMediaProxyTest {
                         aheadWhileStalled <= 2L * 1024L * 1024L,
                     )
                 }
+                assertTrue("Both abandoned upstream writers must be released", disconnected.await(3, TimeUnit.SECONDS))
             }
         } finally {
             serverRunning.set(false)

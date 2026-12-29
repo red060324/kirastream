@@ -1,0 +1,41 @@
+Scan-Base: 75c9264341296d70927157d2ff4b779a44203aa0
+Branch: feat/desktop-ui-feature-parity
+
+Desktop UI Kotlin files: 4 (total lines: 1467)
+  - apps/android/desktop-shared/src/main/kotlin/io/github/red060324/kirastream/desktop/shared/ui/AnimeDesktopTab.kt (530 lines)
+  - apps/android/desktop-shared/src/main/kotlin/io/github/red060324/kirastream/desktop/shared/ui/DesktopShellUi.kt (154 lines)
+  - apps/android/desktop-shared/src/main/kotlin/io/github/red060324/kirastream/desktop/shared/ui/MusicDesktopTab.kt (501 lines)
+  - apps/android/desktop-shared/src/main/kotlin/io/github/red060324/kirastream/desktop/shared/ui/OfflineAndSettingsTabs.kt (282 lines)
+Android UI Kotlin files: 59 (total lines: 19387)
+
+Pattern Counts (verifiable gap evidence):
+  - AsyncImage calls in desktop-shared UI: 0
+  - DynamicMaterialTheme calls in desktop-shared: 0
+  - Bare MaterialTheme { in desktop-shared UI: 1
+  - CoverFallbackInterceptor refs in desktop-shared: 0
+  - BilibiliAudioProvider refs in desktop-shared: 0
+  - AudioResolutionPipeline refs in desktop-shared: 0
+  - CrossPlatformTrackMatcher refs in desktop-shared: 0
+  - MusicLyricsRepository refs in desktop-shared: 0
+  - OneClickRecommendedSourceUseCase refs in desktop-shared: 0
+  - LocalLibraryStore refs in desktop-shared: 0
+  - Danmaku refs in desktop-shared: 0
+  - AiRepository refs in desktop-shared: 0
+  - SyncRepository refs in desktop-shared: 0
+  - probeScript refs in desktop-shared: 0
+  - getPopular refs in desktop-shared: 0
+  - getAnimeRelations refs in desktop-shared: 0
+  - getAnimeCharacters refs in desktop-shared: 0
+  - apple.awt.fullWindowContent refs in desktop-macos: 0
+
+:core-anime commonMain files: 45
+:core-music commonMain files: 32
+
+Default Rule Repo Audit (red060324/kirastream-rules/main/index.json, observed 2026-12-26):
+  - Total indexed rules: 8
+  - useWebview=true (7/8 = 87.5%): AGE (api=5), giriGiriLove (api=9), LMM (api=7), mgnacg (api=9), moonci (api=9), cyfz (api=10), mifun (api=5)
+  - useWebview=false (1/8 = 12.5%): lzizy (api=10)
+
+Sibling PR #76 (feat/windows-client-shell @ f77ca2f9c1) :desktop-shared diff vs 75c9264:
+  - 10 files changed, +1491 / -36 lines
+  - Key overlapping files: DesktopAppContainer.kt (+17/-), DesktopPlaybackControllers.kt (+302/-), DesktopPlatformPorts.kt (+13/-), DesktopAnimeOfflineManager.kt (+518 new), DesktopCookieStore.kt (+159 new), AnimeDesktopTab.kt, MusicDesktopTab.kt, OfflineAndSettingsTabs.kt

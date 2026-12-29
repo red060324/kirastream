@@ -2,6 +2,8 @@ package io.github.red060324.kirastream.desktop.shared.proxy
 
 import io.github.red060324.kirastream.core.domain.model.DomainId
 import io.github.red060324.kirastream.desktop.shared.storage.DomainStreamCache
+import io.github.red060324.kirastream.music.domain.MusicDomainId
+import io.github.red060324.kirastream.music.provider.AudioResponseGuard
 import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -66,6 +68,7 @@ class DesktopLocalMediaProxy(
     upstreamReadTimeoutMs: Long = DEFAULT_UPSTREAM_READ_TIMEOUT_MS,
     private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
     private val logger: (String) -> Unit = {},
+    okHttpClientConfigurer: (OkHttpClient.Builder.() -> Unit)? = null,
 ) : AutoCloseable {
 
     private sealed interface ProxyTarget {
@@ -99,6 +102,17 @@ class DesktopLocalMediaProxy(
     private val activeUpstreamCalls = AtomicInteger(0)
 
     private val registryLock = ReentrantLock()
+    private val failures = LinkedHashMap<String, ProxyUpstreamFailure>(16, 0.75f, true)
+
+    fun consumeFailure(mediaId: String): ProxyUpstreamFailure? = registryLock.withLock { failures.remove(mediaId) }
+
+    private fun recordFailure(mediaId: String, failure: ProxyUpstreamFailure) = registryLock.withLock {
+        if (mediaId in targetRegistry) {
+            failures[mediaId] = failure
+            if (failures.size > maxEntries) failures.remove(failures.keys.first())
+        }
+    }
+
     private val targetRegistry: LinkedHashMap<String, ProxyTarget> =
         object : LinkedHashMap<String, ProxyTarget>(64, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ProxyTarget>?): Boolean =
@@ -121,6 +135,7 @@ class DesktopLocalMediaProxy(
         addressValidator ?: DefaultUpstreamAddressValidator(proxyPortProvider = { port })
 
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .apply { okHttpClientConfigurer?.invoke(this) }
         .followRedirects(false)
         .followSslRedirects(false)
         .dns(validator)
@@ -230,6 +245,10 @@ class DesktopLocalMediaProxy(
         runCatching { workers.awaitTermination(1_500L, TimeUnit.MILLISECONDS) }
         runCatching { okHttpClient.dispatcher.executorService.shutdown() }
         runCatching { okHttpClient.connectionPool.evictAll() }
+        registryLock.withLock {
+            failures.clear()
+            targetRegistry.clear()
+        }
     }
 
     private fun nextMediaId(): String = "m${mediaIdSeq.incrementAndGet()}"
@@ -524,7 +543,15 @@ class DesktopLocalMediaProxy(
 
         when (target) {
             is LocalFileTarget -> serveLocalTarget(conn, req, target)
-            is RemoteTarget -> serveRemoteTarget(conn, req, target)
+            is RemoteTarget -> try {
+                serveRemoteTarget(conn, req, target, mediaId)
+            } catch (e: SsrfBlockedException) {
+                recordFailure(mediaId, ProxyUpstreamFailure.SsrfBlocked)
+                throw e
+            } catch (e: IOException) {
+                if (!conn.isAborted()) recordFailure(mediaId, ProxyUpstreamFailure.NetworkError(e.javaClass.simpleName))
+                throw e
+            }
         }
     }
 
@@ -550,9 +577,9 @@ class DesktopLocalMediaProxy(
         serveFileWithRange(conn, req, realPath, target.contentType)
     }
 
-    private fun serveRemoteTarget(conn: ClientConnection, req: ParsedRequest, target: RemoteTarget) {
+    private fun serveRemoteTarget(conn: ClientConnection, req: ParsedRequest, target: RemoteTarget, mediaId: String) {
         if (target.extension == "m3u8") {
-            serveRemoteM3u8(conn, req, target)
+            serveRemoteM3u8(conn, req, target, mediaId)
             return
         }
 
@@ -570,9 +597,8 @@ class DesktopLocalMediaProxy(
 
         val rangeHeader = req.headers["range"]
         val isTinyProbe = isTinyProbeRange(rangeHeader)
-        val canCacheFullResponse = cacheKey != null && req.method == "GET" && rangeHeader == null
 
-        val response = executeUpstreamWithRedirects(
+        val (response, _) = executeUpstreamWithRedirects(
             conn = conn,
             initialUrl = target.url,
             initialHeaders = target.headers,
@@ -587,6 +613,9 @@ class DesktopLocalMediaProxy(
             val contentRange = resp.header("Content-Range")
             val acceptRanges = resp.header("Accept-Ranges")
 
+            if (!resp.isSuccessful && req.method != "HEAD") {
+                recordFailure(mediaId, ProxyUpstreamFailure.HttpStatus(statusCode))
+            }
             if (statusCode == 416) {
                 val headers = buildMap {
                     contentRange?.let { put("Content-Range", it) }
@@ -616,28 +645,45 @@ class DesktopLocalMediaProxy(
                 respHeaders["Content-Range"] = contentRange
             }
 
-            sendHeaders(conn, statusCode, statusText, respHeaders, contentLength)
-            if (req.method == "HEAD") {
-                conn.finishWriting()
-                return
-            }
-
+            val range = contentRange?.let(UpstreamRange::parse)
             val bodyStream = resp.body?.byteStream()
-            if (bodyStream == null) {
+            val guard = target.domainId == MusicDomainId && req.method != "HEAD" &&
+                (statusCode == 200 || statusCode == 206)
+            // Consult the actual response MIME before filling in the extension-based default.
+            val mime = resp.header("Content-Type")
+            val prefix = if (guard && (statusCode == 200 || range?.start == 0L) &&
+                AudioResponseGuard.requiresMagicSniff(mime)
+            ) {
+                bodyStream?.readNBytes(AudioResponseGuard.MAX_MAGIC_SNIFF_BYTES) ?: byteArrayOf()
+            } else {
+                byteArrayOf()
+            }
+            if (guard && (AudioResponseGuard.isRejectedContentType(mime) ||
+                    AudioResponseGuard.isTextPayloadSignature(prefix))
+            ) {
+                recordFailure(mediaId, ProxyUpstreamFailure.NonAudio)
+                sendError(conn, 502, "Bad Gateway")
+                return
+            }
+            sendHeaders(conn, statusCode, statusText, respHeaders, contentLength)
+            if (req.method == "HEAD" || bodyStream == null) {
                 conn.finishWriting()
                 return
             }
 
-            val cacheBuffer = if (canCacheFullResponse && statusCode == 200 && !isTinyProbe &&
+            val wholeRange = statusCode == 206 && rangeHeader == "bytes=0-" &&
+                range?.isComplete == true && range.total <= MAX_CACHEABLE_IN_MEMORY_BYTES
+            val canCache = (statusCode == 200 && rangeHeader == null) || wholeRange
+            val cacheBuffer = if (cacheKey != null && canCache && !isTinyProbe &&
                 (contentLength == null || contentLength <= MAX_CACHEABLE_IN_MEMORY_BYTES)
-            ) {
-                ByteArrayOutputStream()
-            } else {
-                null
-            }
+            ) ByteArrayOutputStream() else null
             var cacheOverflow = false
             val buf = ByteArray(STREAM_CHUNK_BYTES)
-            var bytesReadTotal = 0L
+            var bytesReadTotal = prefix.size.toLong()
+            if (prefix.isNotEmpty()) {
+                conn.enqueueBuffer(ByteBuffer.wrap(prefix))
+                cacheBuffer?.write(prefix)
+            }
 
             while (!conn.isAborted()) {
                 val read = bodyStream.read(buf)
@@ -656,7 +702,8 @@ class DesktopLocalMediaProxy(
             }
 
             if (!conn.isAborted() && cacheBuffer != null && !cacheOverflow && cacheBuffer.size() > 0 &&
-                (contentLength == null || bytesReadTotal == contentLength)
+                (contentLength == null || bytesReadTotal == contentLength) &&
+                (!wholeRange || bytesReadTotal == range?.total)
             ) {
                 streamCache.putComplete(
                     domainId = target.domainId,
@@ -669,8 +716,8 @@ class DesktopLocalMediaProxy(
         }
     }
 
-    private fun serveRemoteM3u8(conn: ClientConnection, req: ParsedRequest, target: RemoteTarget) {
-        val response = executeUpstreamWithRedirects(
+    private fun serveRemoteM3u8(conn: ClientConnection, req: ParsedRequest, target: RemoteTarget, mediaId: String) {
+        val (response, effectiveHeaders) = executeUpstreamWithRedirects(
             conn = conn,
             initialUrl = target.url,
             initialHeaders = target.headers,
@@ -679,6 +726,7 @@ class DesktopLocalMediaProxy(
         )
         response.use { resp: Response ->
             if (!resp.isSuccessful) {
+                recordFailure(mediaId, ProxyUpstreamFailure.HttpStatus(resp.code))
                 sendError(conn, resp.code, resp.message.ifBlank { "Upstream Error" })
                 return
             }
@@ -703,10 +751,13 @@ class DesktopLocalMediaProxy(
                 out.write(chunk, 0, n)
             }
             val effectiveUrl = resp.request.url
-            val effectiveHeaders = if (UpstreamAddressValidator.isCrossOrigin(target.url, effectiveUrl)) {
-                UpstreamAddressValidator.stripSensitiveHeaders(target.headers)
-            } else {
-                target.headers
+            if (target.domainId == MusicDomainId && req.method != "HEAD" &&
+                (AudioResponseGuard.isRejectedContentType(resp.header("Content-Type")) ||
+                    AudioResponseGuard.isTextPayloadSignature(out.toByteArray()))
+            ) {
+                recordFailure(mediaId, ProxyUpstreamFailure.NonAudio)
+                sendError(conn, 502, "Bad Gateway")
+                return
             }
             val rewritten = rewriteM3u8Playlist(
                 domainId = target.domainId,
@@ -725,7 +776,7 @@ class DesktopLocalMediaProxy(
         initialHeaders: Map<String, String>,
         method: String,
         rangeHeader: String?,
-    ): Response {
+    ): Pair<Response, Map<String, String>> {
         var currentUrl = initialUrl
         var currentHeaders = initialHeaders
 
@@ -766,9 +817,7 @@ class DesktopLocalMediaProxy(
                 val nextUrl = currentUrl.resolve(location)
                     ?: throw SsrfBlockedException("非法重定向地址")
                 validator.validateUrl(nextUrl, port)
-                if (UpstreamAddressValidator.isCrossOrigin(currentUrl, nextUrl)) {
-                    currentHeaders = UpstreamAddressValidator.stripSensitiveHeaders(currentHeaders)
-                }
+                currentHeaders = forwardedMediaHeaders(currentUrl, nextUrl, currentHeaders)
                 currentUrl = nextUrl
                 continue
             }
@@ -776,7 +825,7 @@ class DesktopLocalMediaProxy(
             val originalBody = resp.body
             if (originalBody == null) {
                 activeUpstreamCalls.decrementAndGet()
-                return resp
+                return resp to currentHeaders
             }
             val counted = AtomicBoolean(false)
             val wrappedBody = object : okhttp3.ResponseBody() {
@@ -793,7 +842,7 @@ class DesktopLocalMediaProxy(
                     }
                 }
             }
-            return resp.newBuilder().body(wrappedBody).build()
+            return resp.newBuilder().body(wrappedBody).build() to currentHeaders
         }
         throw IOException("重定向次数过多")
     }
@@ -867,10 +916,8 @@ class DesktopLocalMediaProxy(
         }
         if (resolvedHttp != null) {
             validator.validateUrl(resolvedHttp, port)
-            val childHeaders = if (baseHttpUrl != null && UpstreamAddressValidator.isCrossOrigin(baseHttpUrl, resolvedHttp)) {
-                UpstreamAddressValidator.stripSensitiveHeaders(baseHeaders)
-            } else {
-                baseHeaders
+            val childHeaders = if (baseHttpUrl == null) baseHeaders else {
+                forwardedMediaHeaders(baseHttpUrl, resolvedHttp, baseHeaders)
             }
             val ext = canonicalExtension(extractExtension(resolvedHttp.encodedPath) ?: defaultExt)
             val cacheKey = if (ext != "m3u8") "hls:${domainId.value}:${resolvedHttp}" else null

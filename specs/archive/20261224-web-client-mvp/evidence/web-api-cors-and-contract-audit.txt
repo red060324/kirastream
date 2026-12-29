@@ -1,0 +1,101 @@
+# KiraStream Web Client (Direction C) — Local API, CORS, WS, RateLimit & Contract Audit
+
+Date: 2026-12-24
+Commit: 0817e0a8d2e1efa735c80197b8b105990bbb52dd (feat/web-client-shell == origin/main)
+Environment: macOS ARM64, Go 1.22.12, Node v26.0.0, npm 11.12.1 (local alternative env; no Playwright/Chromium installed)
+
+## 1. Baseline Verification (`make test-quick` & `npm run test`)
+Commands:
+```bash
+make test-quick
+npm run test
+```
+Observed results:
+- `cd services/api && go vet ./...`: PASS
+- `cd services/api && go test -race -ldflags="-linkmode=external" -count=1 ./...`: PASS (acfilter, rag, spoiler, repository, service, transport all ok)
+- `npm run typecheck`: PASS (`@kirastream/shared-types`, `@kirastream/admin`, `@kirastream/desktop`)
+- `npm run test`: PASS (`@kirastream/admin` 2 tests, `@kirastream/desktop` 4 tests)
+
+## 2. Live Local Go API Probe (`services/api/cmd/server` memory mode, full prod middleware chain)
+Reproducible commands (run against ephemeral local port, memory mode):
+```bash
+# Build & launch local API server (memory mode, full WithAccessLog -> WithCORS -> IPRateLimiter(15, 30) -> ServeMux chain)
+(cd services/api && go build -ldflags="-linkmode=external" -o /tmp/kirastream-web-probe ./cmd/server)
+KIRASTREAM_API_ADDR=127.0.0.1:18080 /tmp/kirastream-web-probe &
+PID=$!
+
+# 1. Health & CORS Preflight
+curl -i -s http://127.0.0.1:18080/healthz
+curl -i -s -X OPTIONS http://127.0.0.1:18080/api/v1/sync/progress/100101 \
+  -H 'Origin: https://web.kirastream.example' \
+  -H 'Access-Control-Request-Method: PUT' \
+  -H 'Access-Control-Request-Headers: Content-Type'
+
+# 2. AI Recommend (local-hybrid fallback without KIRASTREAM_DASHSCOPE_API_KEY)
+curl -i -s -X POST http://127.0.0.1:18080/api/v1/ai/recommend \
+  -H 'Origin: https://web.kirastream.example' -H 'Content-Type: application/json' \
+  -d '{"query":"治愈 日常 冒险","topK":3}'
+
+# 3. Sync Progress CAS (200 create -> 409 conflict on stale expectedVersion=0)
+curl -s -X PUT http://127.0.0.1:18080/api/v1/sync/progress/100101 \
+  -H 'Content-Type: application/json' \
+  -d '{"profileId":"web-test","positionMs":123000,"durationMs":1440000,"deviceName":"Web Chrome","expectedVersion":0}'
+curl -i -s -X PUT http://127.0.0.1:18080/api/v1/sync/progress/100101 \
+  -H 'Content-Type: application/json' \
+  -d '{"profileId":"web-test","positionMs":10000,"durationMs":1440000,"deviceName":"Web Safari","expectedVersion":0}'
+
+# 4. WatchParty create (http/https streamUrl required; referer/userAgent preserved) & Danmaku POST
+curl -s -X POST http://127.0.0.1:18080/api/v1/watch-party/rooms \
+  -H 'Content-Type: application/json' \
+  -d '{"hostName":"WebUser","episodeId":100101,"title":"Test Ep 1","streamUrl":"https://example.com/video.mp4","referer":"https://private.example.com/","userAgent":"CustomUA/1.0","positionMs":5000,"isPlaying":true}'
+curl -s -X POST http://127.0.0.1:18080/api/v1/danmaku/100101 \
+  -H 'Content-Type: application/json' \
+  -d '{"timeMs":12000,"mode":1,"color":"#FFFFFF","content":"测试Web弹幕","senderName":"WebUser"}'
+
+# 5. Cross-origin WS handshake (Origin: https://web.kirastream.example) & 35-request burst rate limit
+# (Executed via Python raw TCP WS upgrade for /api/v1/ws/danmaku/100101 & /api/v1/watch-party/ws?room=<CODE>&user=WebGuest&clientId=web-1,
+#  followed by 2.1s refill and 35 sequential GET /api/v1/sync/history?profileId=web-test calls)
+kill $PID && rm -f /tmp/kirastream-web-probe
+```
+
+Observed results:
+- `GET /healthz`: HTTP 200 `{"status":"ok","service":"kirastream-api","version":"1.5.11"}`
+- `OPTIONS /api/v1/sync/progress/100101`: HTTP 204, `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS`, `Access-Control-Allow-Headers: Content-Type, Authorization, X-Admin-Token`
+- `POST /api/v1/ai/recommend`: HTTP 200, `mode="local-hybrid"`, `items.length=3`, `Access-Control-Allow-Origin: *`
+- `PUT /api/v1/sync/progress/100101` (`expectedVersion: 0`):
+  - First write: HTTP 200, `version=1`, `positionMs=123000`
+  - Second stale write (`expectedVersion: 0`): HTTP 409, `code="VERSION_CONFLICT"`, `latest.version=1`
+- `POST /api/v1/watch-party/rooms` (with `referer` and `userAgent`):
+  - HTTP 201, `roomCode="GUK93D"`, `room.referer="https://private.example.com/"`, `shareUrl="http://127.0.0.1:<port>/api/v1/watch-party/join?room=GUK93D"`
+- Cross-origin WebSocket handshake (`Origin: https://web.kirastream.example`):
+  - `GET /api/v1/ws/danmaku/100101`: `HTTP/1.1 101 Switching Protocols`
+  - `GET /api/v1/watch-party/ws?room=GUK93D&user=WebGuest&clientId=web-1`: `HTTP/1.1 101 Switching Protocols`
+- `POST /api/v1/danmaku/100101`: HTTP 201, `id=1`, `source="kirastream"`
+- Rate-limit burst probe (35 rapid sequential GETs after 2.1s bucket refill):
+  - `200s=31`, `429s=4`, `first_429_at=32` (confirms `IPRateLimiter(15, 30)` throttles bursts >30 per IP with HTTP 429)
+
+## 3. Contract Drift Audit (`services/api` vs `docs/api/openapi.yaml` vs `packages/shared-types`)
+Total Go routes registered in `services/api`: 33; missing from `docs/api/openapi.yaml`: 22 routes.
+- User-facing routes relevant to Web Client MVP (11 routes + 2 query-param extensions on existing routes):
+  1. `GET /api/v1/catalog/popular` (also missing `PopularResponse` in `packages/shared-types`)
+  2. `GET /api/v1/catalog/calendar` query params `year` & `season` (route exists, params missing)
+  3. `GET /api/v1/danmaku/{episodeId}` query params `all` & `dandanEpisodeId` (route exists, params missing)
+  4. `GET /api/v1/ws/danmaku/{episodeId}` (WS frame types also missing in `packages/shared-types`)
+  5. `GET /api/v1/sync/progress/{episodeId}` & `PUT /api/v1/sync/progress/{episodeId}` (409 `ProgressConflictResponse` missing in `packages/shared-types`)
+  6. `GET /api/v1/sync/history`
+  7. `POST /api/v1/ai/recommend` (`AiRecommendRequest` missing in `packages/shared-types`)
+  8. `POST /api/v1/watch-party/rooms`, `GET /api/v1/watch-party/rooms/{code}`, `POST /api/v1/watch-party/rooms/{code}/leave`, `GET /api/v1/watch-party/join`, `GET /api/v1/watch-party/ws` (all WatchParty DTOs & WS frames including inbound `"leave"` missing in `packages/shared-types`)
+- Optional external danmaku-source routes (out of Web MVP scope; 2 routes):
+  - `GET /api/v1/danmaku-sources/search` & `GET /api/v1/danmaku-sources/anime/{animeId}`
+- Field drifts in existing DTOs:
+  - `AnimeDetail.aliases?: string[]` present in Go `domain/catalog.go#L67`, missing from `openapi.yaml` & `shared-types`.
+  - `DanmakuItem.source?: string` present in Go `domain/danmaku.go#L42`, missing from `openapi.yaml` & `shared-types`.
+- Non-Web routes also missing from `openapi.yaml` (out of Web scope, owned by Admin/Desktop/Native; 9 routes):
+  - `/api/v1/app/version`, `GET/PUT /api/v1/media/fingerprints/{hash}`, 6 `/api/v1/admin/*` routes.
+
+## 4. Workspace & Tooling Check
+- Root `package.json`: `"workspaces": ["packages/*", "apps/*"]`; `package-lock.json` exists (111 KB).
+- `Makefile#L38-L39` (`pre-merge`): runs `compliance-scan`, `vet-go`, `test-go`, `typecheck`, `test-ts` (does NOT run `npm run build`).
+- `.github/workflows/ci.yml#L33-L65` (`pre-merge-gate`): runs `npm ci` then `make pre-merge`.
+- `.agents/skills/kirastream-test-guard/scripts/compliance_scan.sh#L26`: excludes `*.test.ts` and `*.spec.ts` (does not exclude `*.test.tsx`).
+- Local browser E2E binaries: `playwright`, `chromium`, `google-chrome` not present in PATH or `node_modules/.bin`.

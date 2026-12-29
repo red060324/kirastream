@@ -330,3 +330,75 @@ public func kira_nowplaying_dispatch_command(_ handleId: Int64, _ commandCode: I
 public func kira_nowplaying_destroy(_ handleId: Int64) {
     BridgeRegistry.shared.destroy(handleId: handleId)
 }
+
+// AWT's GraphicsDevice.fullScreenWindow does not track a green-button Space.
+// Own observers on AppKit's main queue. The JVM only samples the last small value.
+private final class WindowChromeState {
+    static let shared = WindowChromeState()
+    private var tokens: [NSObjectProtocol] = []
+    private weak var window: NSWindow?
+    private let lock = NSLock()
+    private var lastValue: Int32 = 0
+
+    func read() -> Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastValue
+    }
+
+    private func publish(_ value: Int32) {
+        lock.lock()
+        lastValue = value
+        lock.unlock()
+    }
+
+    private func update(_ candidate: NSWindow) {
+        if window == nil {
+            guard candidate.title == "KiraStream", !(candidate is NSPanel) else { return }
+            window = candidate
+        }
+        guard candidate === window else { return }
+        if candidate.styleMask.contains(.fullScreen) {
+            publish(2)
+        } else if candidate.styleMask.contains(.fullSizeContentView) &&
+                    candidate.titleVisibility == .hidden && candidate.titlebarAppearsTransparent {
+            publish(1)
+        } else {
+            publish(0)
+        }
+    }
+
+    func start() {
+        stop()
+        let center = NotificationCenter.default
+        for name in [NSWindow.didBecomeMainNotification, NSWindow.didResizeNotification,
+                     NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
+            tokens.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                if let win = note.object as? NSWindow { self?.update(win) }
+            })
+        }
+        NSApp.windows.forEach(update)
+    }
+
+    func stop() {
+        tokens.forEach { NotificationCenter.default.removeObserver($0) }
+        tokens.removeAll()
+        window = nil
+        publish(0)
+    }
+}
+
+@_cdecl("kira_chrome_start")
+public func kira_chrome_start() {
+    DispatchQueue.main.async { WindowChromeState.shared.start() }
+}
+
+@_cdecl("kira_chrome_state")
+public func kira_chrome_state() -> Int32 {
+    WindowChromeState.shared.read()
+}
+
+@_cdecl("kira_chrome_stop")
+public func kira_chrome_stop() {
+    DispatchQueue.main.async { WindowChromeState.shared.stop() }
+}

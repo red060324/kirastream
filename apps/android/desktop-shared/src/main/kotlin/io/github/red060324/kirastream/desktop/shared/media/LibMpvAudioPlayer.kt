@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -31,6 +32,13 @@ class LibMpvAudioPlayer(
     private var handle: Pointer? = null
     private var eventThread: Thread? = null
 
+    // A command reply can precede END_FILE for the *previous* playlist entry.
+    // Mutate both halves of the association on the same lock as load and stop.
+    private var requested = 0L
+    private var confirmed = -1L
+    private var playing = -1L
+    private var entryId = -1L
+
     private fun ensureInitializedLocked(): Pair<LibMpvApi, Pointer> {
         check(!closed.get()) { "LibMpvAudioPlayer has been released" }
         val existingApi = api
@@ -45,6 +53,9 @@ class LibMpvAudioPlayer(
             loadedApi.mpv_set_option_string(mpv, "vid", "no")
             loadedApi.mpv_set_option_string(mpv, "vo", "null")
             loadedApi.mpv_set_option_string(mpv, "keep-open", "no")
+            // Each load replaces the entry. A reused AO can report the previous entry's
+            // buffered duration as part of the new start position after rapid replacements.
+            loadedApi.mpv_set_option_string(mpv, "gapless-audio", "no")
             loadedApi.mpv_set_option_string(mpv, "terminal", "no")
             loadedApi.mpv_set_option_string(mpv, "msg-level", "all=error")
             loadedApi.mpv_set_option_string(mpv, "demuxer-max-bytes", "32MiB")
@@ -53,6 +64,8 @@ class LibMpvAudioPlayer(
             }
             val rc = loadedApi.mpv_initialize(mpv)
             check(rc >= 0) { "mpv_initialize() failed for audio player: ${loadedApi.mpv_error_string(rc)} (rc=$rc)" }
+            loadedApi.mpv_observe_property(mpv, PROP_BUFFERING, "paused-for-cache", LibMpvLoader.MPV_FORMAT_FLAG)
+            loadedApi.mpv_observe_property(mpv, PROP_BUFFER_END, "demuxer-cache-time", LibMpvLoader.MPV_FORMAT_DOUBLE)
             loadedApi.mpv_observe_property(mpv, PROP_TIME_POS, "time-pos", LibMpvLoader.MPV_FORMAT_DOUBLE)
             loadedApi.mpv_observe_property(mpv, PROP_DURATION, "duration", LibMpvLoader.MPV_FORMAT_DOUBLE)
             loadedApi.mpv_observe_property(mpv, PROP_PAUSE, "pause", LibMpvLoader.MPV_FORMAT_FLAG)
@@ -70,39 +83,41 @@ class LibMpvAudioPlayer(
         return loadedApi to mpv
     }
 
-    override fun load(url: String, autoPlay: Boolean) {
-        if (closed.get()) return
+    override fun load(url: String, autoPlay: Boolean) = load(url, autoPlay, 0L)
+
+    override fun load(url: String, autoPlay: Boolean, startPositionMs: Long) {
         controlLock.withLock {
             if (closed.get()) return
+            val generation = ++requested
+            val offset = startPositionMs.coerceAtLeast(0L)
+            _state.value = DesktopPlayerSnapshot(
+                state = DesktopPlaybackState.LOADING,
+                positionMs = offset,
+                volume = _state.value.volume,
+                loadGeneration = generation,
+            )
             runCatching {
                 val (a, h) = ensureInitializedLocked()
-                _state.update {
-                    it.copy(
-                        state = DesktopPlaybackState.LOADING,
-                        positionMs = 0L,
-                        durationMs = 0L,
-                        errorMessage = null,
-                    )
-                }
                 val target = LibMpvLoader.normalizeMpvLoadTarget(url)
+                val start = if (offset > 0L) String.format(Locale.ROOT, "+%.3f", offset / 1000.0) else "none"
+                check(a.mpv_set_property_string(h, "start", start) >= 0)
                 LibMpvLoader.setPropertyFlag(a, h, "pause", !autoPlay)
-                val rc = a.mpv_command(h, arrayOf("loadfile", target, "replace", null))
-                if (rc < 0) {
-                    _state.update {
-                        it.copy(
-                            state = DesktopPlaybackState.ERROR,
-                            errorMessage = "音频加载失败（${a.mpv_error_string(rc) ?: rc}）",
-                        )
-                    }
-                }
-            }.onFailure { err ->
-                _state.update {
-                    it.copy(
-                        state = DesktopPlaybackState.ERROR,
-                        errorMessage = err.message ?: "音频引擎初始化失败",
-                    )
-                }
+                LibMpvLoader.setPropertyDouble(a, h, "volume", _state.value.volume * 100.0)
+                val rc = a.mpv_command_async(h, generation, arrayOf("loadfile", target, "replace", null))
+                if (rc < 0) failLoad(a, rc)
+            }.onFailure {
+                _state.update { it.copy(state = DesktopPlaybackState.ERROR, errorMessage = "音频引擎初始化失败") }
             }
+        }
+    }
+
+    private fun failLoad(a: LibMpvApi, rc: Int) {
+        _state.update {
+            it.copy(
+                state = DesktopPlaybackState.ERROR,
+                isBuffering = false,
+                errorMessage = "音频无法播放（${a.mpv_error_string(rc) ?: rc}）",
+            )
         }
     }
 
@@ -163,19 +178,11 @@ class LibMpvAudioPlayer(
     override fun stop() {
         controlLock.withLock {
             if (closed.get()) return
+            ++requested
             val a = api
             val h = handle
-            if (a != null && h != null) {
-                runCatching { a.mpv_command(h, arrayOf("stop", null)) }
-            }
-            _state.update {
-                it.copy(
-                    state = DesktopPlaybackState.IDLE,
-                    positionMs = 0L,
-                    durationMs = 0L,
-                    errorMessage = null,
-                )
-            }
+            if (a != null && h != null) runCatching { a.mpv_command(h, arrayOf("stop", null)) }
+            _state.value = DesktopPlayerSnapshot(volume = _state.value.volume, loadGeneration = requested)
         }
     }
 
@@ -209,67 +216,72 @@ class LibMpvAudioPlayer(
                 break
             } ?: continue
             if (closed.get()) break
-            when (ev.event_id) {
-                LibMpvLoader.MPV_EVENT_SHUTDOWN -> break
-                LibMpvLoader.MPV_EVENT_FILE_LOADED -> {
-                    val durMs = ((LibMpvLoader.readPropertyDouble(loadedApi, mpv, "duration") ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L)
-                    val paused = LibMpvLoader.readPropertyFlag(loadedApi, mpv, "pause") ?: false
-                    _state.update {
-                        it.copy(
-                            state = if (paused) DesktopPlaybackState.PAUSED else DesktopPlaybackState.PLAYING,
-                            durationMs = durMs,
-                            errorMessage = null,
-                        )
-                    }
-                }
-                LibMpvLoader.MPV_EVENT_END_FILE -> {
-                    // Read mpv_event_end_file { int reason; int error; ... }
-                    val reason = ev.data?.getInt(0) ?: 0
-                    val errCode = ev.data?.getInt(4) ?: 0
-                    if (reason == END_FILE_REASON_ERROR || errCode < 0) {
-                        val msg = loadedApi.mpv_error_string(errCode) ?: "音频解码失败"
-                        _state.update {
-                            it.copy(
-                                state = DesktopPlaybackState.ERROR,
-                                errorMessage = "音频无法播放（$msg）",
-                            )
-                        }
-                    } else if (reason == END_FILE_REASON_EOF) {
-                        _state.update {
-                            it.copy(
-                                state = DesktopPlaybackState.ENDED,
-                                positionMs = it.durationMs,
-                            )
+            if (ev.event_id == LibMpvLoader.MPV_EVENT_SHUTDOWN) break
+            controlLock.withLock {
+                if (closed.get()) return
+                when (ev.event_id) {
+                    LibMpvLoader.MPV_EVENT_COMMAND_REPLY -> {
+                        if (ev.reply_userdata == requested) {
+                            if (ev.error < 0) failLoad(loadedApi, ev.error) else confirmed = requested
                         }
                     }
-                }
-                LibMpvLoader.MPV_EVENT_PROPERTY_CHANGE -> {
-                    when (ev.reply_userdata) {
-                        PROP_TIME_POS -> {
-                            val posSec = LibMpvLoader.readPropertyDouble(loadedApi, mpv, "time-pos") ?: continue
-                            val posMs = (posSec * 1000.0).toLong().coerceAtLeast(0L)
-                            _state.update { it.copy(positionMs = posMs) }
-                        }
-                        PROP_DURATION -> {
-                            val durSec = LibMpvLoader.readPropertyDouble(loadedApi, mpv, "duration") ?: continue
-                            val durMs = (durSec * 1000.0).toLong().coerceAtLeast(0L)
-                            _state.update { it.copy(durationMs = durMs) }
-                        }
-                        PROP_PAUSE -> {
-                            val paused = LibMpvLoader.readPropertyFlag(loadedApi, mpv, "pause") ?: continue
-                            _state.update { cur ->
-                                when (cur.state) {
-                                    DesktopPlaybackState.PLAYING,
-                                    DesktopPlaybackState.PAUSED,
-                                    DesktopPlaybackState.READY,
-                                    -> cur.copy(state = if (paused) DesktopPlaybackState.PAUSED else DesktopPlaybackState.PLAYING)
-                                    else -> cur
-                                }
-                            }
-                        }
+                    LibMpvLoader.MPV_EVENT_START_FILE -> {
+                        playing = confirmed
+                        entryId = ev.data?.getLong(0) ?: -1L
+                    }
+                    else -> if (playing == requested && confirmed == requested) {
+                        handleEvent(loadedApi, mpv, ev)
                     }
                 }
             }
+        }
+    }
+
+    private fun handleEvent(a: LibMpvApi, h: Pointer, ev: MpvEvent) {
+        fun millis(name: String): Long? = LibMpvLoader.readPropertyDouble(a, h, name)
+            ?.takeIf { it.isFinite() }?.let { (it * 1000).toLong().coerceAtLeast(0) }
+        fun pauseState() = if (LibMpvLoader.readPropertyFlag(a, h, "pause") == true) {
+            DesktopPlaybackState.PAUSED
+        } else {
+            DesktopPlaybackState.PLAYING
+        }
+
+        val cur = _state.value
+        _state.value = when (ev.event_id) {
+            LibMpvLoader.MPV_EVENT_FILE_LOADED -> cur.copy(
+                state = pauseState(),
+                durationMs = millis("duration") ?: cur.durationMs,
+                errorMessage = null,
+            )
+            LibMpvLoader.MPV_EVENT_END_FILE -> {
+                val data = ev.data ?: return
+                if (entryId < 0 || data.getLong(8) != entryId) return
+                val reason = data.getInt(0)
+                val code = data.getInt(4)
+                playing = -1L
+                when {
+                    reason == END_FILE_REASON_ERROR || code < 0 -> return failLoad(a, code)
+                    reason == END_FILE_REASON_EOF -> cur.copy(
+                        state = DesktopPlaybackState.ENDED,
+                        positionMs = cur.durationMs,
+                        isBuffering = false,
+                    )
+                    else -> return
+                }
+            }
+            LibMpvLoader.MPV_EVENT_PROPERTY_CHANGE -> when (ev.reply_userdata) {
+                PROP_TIME_POS -> cur.copy(positionMs = millis("time-pos") ?: return)
+                PROP_DURATION -> cur.copy(durationMs = millis("duration") ?: return)
+                PROP_BUFFERING -> cur.copy(isBuffering = LibMpvLoader.readPropertyFlag(a, h, "paused-for-cache") == true)
+                PROP_BUFFER_END -> cur.copy(bufferedPositionMs = millis("demuxer-cache-time") ?: 0)
+                PROP_PAUSE -> when (cur.state) {
+                    DesktopPlaybackState.PLAYING, DesktopPlaybackState.PAUSED,
+                    DesktopPlaybackState.READY -> cur.copy(state = pauseState())
+                    else -> return
+                }
+                else -> return
+            }
+            else -> return
         }
     }
 
@@ -277,6 +289,8 @@ class LibMpvAudioPlayer(
         private const val PROP_TIME_POS = 1L
         private const val PROP_DURATION = 2L
         private const val PROP_PAUSE = 3L
+        private const val PROP_BUFFERING = 4L
+        private const val PROP_BUFFER_END = 5L
         private const val END_FILE_REASON_EOF = 0
         private const val END_FILE_REASON_ERROR = 4
     }
