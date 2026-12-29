@@ -14,7 +14,7 @@ import type {
   WatchHistoryResponse,
   WatchPartyRoomView,
 } from '@kirastream/shared-types';
-import { AppRoutes, createWebQueryClient } from '../App';
+import { App, AppRoutes, createWebQueryClient } from '../App';
 import { AppServicesProvider, type AppServices } from '../context/AppServicesContext';
 import { WebApiClient } from '../api/webClient';
 import { createSafeStorage } from '../domain/safeStorage';
@@ -112,6 +112,7 @@ function collectSourceFiles(dir: string): string[] {
 
 afterEach(() => {
   cleanup();
+  window.history.replaceState(null, '', '/');
   MockDomWebSocket.instances = [];
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -369,7 +370,7 @@ describe('V-10.b / V-11.a / V-11.b / V-12.a: WatchPage player, HLS teardown, dan
 });
 
 describe('V-13.a / V-14.a / V-14.b / V-15.a: WatchParty end-to-end video wiring, XSS, Autoplay, restricted rooms & teardown', () => {
-  it('keeps the new route when the user navigates during the leave handshake', async () => {
+  it.each(['before', 'after'])('keeps the new route when leave finishes %s unmount', async (timing) => {
     const apiClient = new WebApiClient();
     vi.spyOn(apiClient, 'getWatchPartyRoom').mockResolvedValue({
       roomCode: 'LIVE04',
@@ -382,20 +383,28 @@ describe('V-13.a / V-14.a / V-14.b / V-15.a: WatchParty end-to-end video wiring,
       memberCount: 1,
       members: ['房主'],
     });
-    renderWithRouter(['/watch-party/LIVE04'], {
+    window.history.replaceState(null, '', '/watch-party/LIVE04');
+    const services = {
       apiClient,
       sessionStorage: makeMemoryStorage('session'),
       WebSocketCtor: MockDomWebSocket as unknown as typeof WebSocket,
-    });
+    };
+    render(React.createElement(App, { services }));
     const leave = await screen.findByRole('button', { name: '退出房间' });
     const ws = MockDomWebSocket.instances[0];
     ws.emitOpen();
     vi.useFakeTimers();
     fireEvent.click(leave);
     expect(ws.sent).toEqual([JSON.stringify({ type: 'leave' })]);
-    fireEvent.click(screen.getAllByRole('link', { name: '搜索' })[0]);
+    await act(async () => {
+      fireEvent.click(screen.getAllByRole('link', { name: '搜索' })[0]);
+      // BrowserRouter writes history before React commits the new screen.
+      expect(window.location.pathname).toBe('/search');
+      if (timing === 'before') ws.close();
+    });
     expect(screen.getByLabelText('搜索输入框')).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    expect(window.location.pathname).toBe('/search');
     expect(screen.queryByLabelText('搜索输入框')).toBeTruthy();
     expect(ws.closed).toBe(true);
   });

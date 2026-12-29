@@ -464,8 +464,10 @@ function WatchPartyRoomScreen({ roomCode }: { roomCode: string }) {
     setLeaving(true);
     teardownMedia();
     if (sock) {
+      const roomPath = window.location.pathname;
       await sock.leaveRoom();
-      if (socketRef.current !== sock) return;
+      // A fast server close can beat React's cleanup after BrowserRouter changes the URL.
+      if (socketRef.current !== sock || window.location.pathname !== roomPath) return;
     }
     navigate('/watch-party');
   };
