@@ -40,10 +40,19 @@ make pre-merge
 
 ```bash
 cd apps/android
-gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
+gradle :core-common:desktopTest :core-common:testDebugUnitTest \
+  :core-anime:desktopTest :core-anime:testDebugUnitTest \
+  :core-music:desktopTest :core-music:testDebugUnitTest \
+  :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
+cd ../..
+python3 -B .agents/scripts/ci_results.py android
 ```
 
-变更流程脚本时运行 `make test-agent-check`。每个验收项记录命令、结果和未测范围。仅有构建成功不能证明真机交互通过，必测项未验证时保留 `BLOCKED`。
+### 桌面、共享层和流程脚本
+
+在仓库根目录运行 `make test-agent-check test-lifecycle` 和 `python3 -B .agents/scripts/ci_changes.py binaries`。工作流变更另用 `actionlint` 检查 YAML。`ci_results.py` 核对具体任务的 XML 和标记用例，缺少执行记录会失败。共享核心改动另按[各端影响与验证指南](ci-impact.md)检查两桌面及适用的 iOS 任务。主干与本地全量 `make pre-merge` 不受 PR 免跑影响。
+
+每个验收项记录命令、结果和未测范围。仅有构建成功不能证明真机交互通过，必测项未验证时保留 `BLOCKED`。
 
 ## 3. 专项性能与流媒体基准验证
 
