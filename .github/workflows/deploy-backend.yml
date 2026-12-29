@@ -14,6 +14,11 @@ concurrency:
   group: deploy-backend-ecs
   cancel-in-progress: false
 
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
 env:
   DELIVERY_MODE: ${{ vars.DELIVERY_MODE }}
   DELIVERY_SIGNERS: ${{ vars.DELIVERY_SIGNERS }}
@@ -21,131 +26,148 @@ env:
   DELIVERY_REPLACEMENT: ${{ vars.DELIVERY_REPLACEMENT }}
   DELIVERY_BOOTSTRAP: ${{ vars.DELIVERY_BOOTSTRAP }}
   DELIVERY_MANUAL_ECS: ${{ vars.DELIVERY_MANUAL_ECS }}
+  ECS_HOST_KEY: ${{ vars.ECS_HOST_KEY }}
+  API_URL: ${{ vars.KIRASTREAM_API_URL }}
   ACR_PUBLIC_REGISTRY: crpi-80dvxw9gjxwditzc.cn-hangzhou.personal.cr.aliyuncs.com
   ACR_VPC_REGISTRY: crpi-80dvxw9gjxwditzc-vpc.cn-hangzhou.personal.cr.aliyuncs.com
   ACR_REPO: red-1/kirastream-api
 
 jobs:
   preflight:
-    if: github.ref == 'refs/heads/main' && vars.DELIVERY_MODE == 'merge'
+    if: github.repository == 'red060324/kirastream' && github.ref == 'refs/heads/main' && vars.DELIVERY_MODE == 'merge'
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     permissions:
       contents: read
+      actions: read
       pull-requests: read
-    outputs:
-      ship: ${{ steps.gate.outputs.ship }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - id: gate
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B .agents/scripts/delivery_guard.py ecs
-  build-and-deploy:
-    needs: preflight
-    environment: ecs-production
-    permissions:
-      contents: read
-      pull-requests: read
-    name: Build Go API Image & Deploy to Hangzhou ECS
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
 
+  build-image:
+    needs: preflight
+    if: github.ref == 'refs/heads/main'
+    environment: ecs-production
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      content: ${{ steps.candidate.outputs.content }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check pinned host and OCI tooling
+        run: |
+          [[ "$ECS_HOST_KEY" =~ ^ssh-ed25519\ [A-Za-z0-9+/]+=*$ ]]
+          command -v skopeo
       - name: Run Go unit tests
         working-directory: services/api
         run: go test ./...
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to Alibaba Cloud ACR (Hangzhou)
+      - name: Login to ACR for recovery
+        if: github.run_attempt != '1'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.ACR_PUBLIC_REGISTRY }}
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
-
-      - name: Compute image tags
+      - name: Resolve prior pushes before building
+        id: prior
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .agents/scripts/delivery_image.py restore
+      - uses: docker/setup-buildx-action@v3
+        if: steps.prior.outputs.restored == 'false'
+      - name: Bind image to Compose revision
         id: meta
-        run: |
-          SHORT_SHA="${GITHUB_SHA::7}"
-          TAGS="${ACR_PUBLIC_REGISTRY}/${ACR_REPO}:latest,${ACR_PUBLIC_REGISTRY}/${ACR_REPO}:sha-${SHORT_SHA}"
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAGS="${TAGS},${ACR_PUBLIC_REGISTRY}/${ACR_REPO}:${GITHUB_REF_NAME}"
-          fi
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
-          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-
-      - name: Build and push image to ACR
-        id: image
+        run: echo "compose_sha=$(sha256sum deploy/docker-compose.ecs.yml | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Build one local image without registry access
+        if: steps.prior.outputs.restored == 'false'
         uses: docker/build-push-action@v6
         with:
           context: services/api
           file: services/api/Dockerfile
           platforms: linux/amd64
-          push: true
+          push: false
+          outputs: type=oci,dest=${{ runner.temp }}/image.tar
           provenance: false
           sbom: false
-          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            io.kirastream.compose-sha256=${{ steps.meta.outputs.compose_sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-      - name: Sync docker-compose.ecs.yml to ECS
-        uses: appleboy/scp-action@v0.1.7
+      - name: Inspect immutable manifest and image labels
+        id: candidate
+        run: python3 -B .agents/scripts/delivery_image.py inspect
+      - name: Login to Alibaba Cloud ACR (Hangzhou)
+        if: github.run_attempt == '1'
+        uses: docker/login-action@v3
         with:
-          host: ${{ secrets.ECS_HOST }}
-          username: root
-          key: ${{ secrets.ECS_SSH_KEY }}
-          source: "deploy/docker-compose.ecs.yml"
-          target: "/opt/kirastream"
-          strip_components: 1
-
-      - name: Pull image via VPC & recreate kirastream-api on ECS
-        uses: appleboy/ssh-action@v1.2.0
+          registry: ${{ env.ACR_PUBLIC_REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+      - name: ECS candidate sha256:${{ steps.candidate.outputs.content }}
         env:
-          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
-          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
-          ACR_VPC_REGISTRY: ${{ env.ACR_VPC_REGISTRY }}
-          KIRASTREAM_IMAGE: ${{ env.ACR_VPC_REGISTRY }}/${{ env.ACR_REPO }}@${{ steps.image.outputs.digest }}
+          CONTENT: ${{ steps.candidate.outputs.content }}
+        run: '[[ "$CONTENT" =~ ^[a-f0-9]{64}$ ]]'
+      - name: Push on strict current main only
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_CONTENT: ${{ steps.candidate.outputs.content }}
+        run: python3 -B .agents/scripts/delivery_image.py push
+      - name: Clean up candidate
+        if: always()
+        run: rm -f "$RUNNER_TEMP/image.tar"
+
+  build-and-deploy:
+    name: Build Go API Image & Deploy to Hangzhou ECS
+    needs: [preflight, build-image]
+    if: github.ref == 'refs/heads/main' && needs.build-image.outputs.digest != ''
+    environment: ecs-production
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      digest: ${{ steps.deployed.outputs.verified_digest }}
+      image_id: ${{ steps.deployed.outputs.verified_image_id }}
+    steps:
+      - uses: actions/checkout@v4
         with:
-          host: ${{ secrets.ECS_HOST }}
-          username: root
-          key: ${{ secrets.ECS_SSH_KEY }}
-          envs: ACR_USERNAME,ACR_PASSWORD,ACR_VPC_REGISTRY,KIRASTREAM_IMAGE
-          script: |
-            set -euo pipefail
-            echo "$ACR_PASSWORD" | docker login --username "$ACR_USERNAME" --password-stdin "$ACR_VPC_REGISTRY"
-            cd /opt/kirastream
-            [[ "$KIRASTREAM_IMAGE" =~ @sha256:[a-f0-9]{64}$ ]]
-            export KIRASTREAM_IMAGE
-            docker compose -f docker-compose.ecs.yml pull api
-            expected=$(docker image inspect --format '{{.Id}}' "$KIRASTREAM_IMAGE")
-            docker tag "$KIRASTREAM_IMAGE" "${KIRASTREAM_IMAGE%%@*}:latest" || true
-            if [ -f /opt/kirastream/.env ]; then
-              grep -v '^KIRASTREAM_IMAGE=' /opt/kirastream/.env > /opt/kirastream/.env.tmp || true
-            else
-              : > /opt/kirastream/.env.tmp
-            fi
-            printf 'KIRASTREAM_IMAGE=%s\n' "$KIRASTREAM_IMAGE" >> /opt/kirastream/.env.tmp
-            chmod 600 /opt/kirastream/.env.tmp
-            mv /opt/kirastream/.env.tmp /opt/kirastream/.env
-            docker compose -f docker-compose.ecs.yml up -d --no-deps api
-            for i in $(seq 1 15); do
-              if curl -fsS http://127.0.0.1:8080/healthz; then
-                echo ""
-                container=$(docker compose -f docker-compose.ecs.yml ps -q api)
-                test -n "$container"
-                test "$(docker inspect --format '{{.Image}}' "$container")" = "$expected"
-                echo "kirastream-api healthy!"
-                docker image prune -f >/dev/null 2>&1 || true
-                exit 0
-              fi
-              sleep 1
-            done
-            echo "ERROR: kirastream-api failed healthcheck"
-            docker logs --tail 50 kirastream-api || true
-            exit 1
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Deploy and verify API image
+        id: deployed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          KIRASTREAM_IMAGE: ${{ env.ACR_VPC_REGISTRY }}/${{ env.ACR_REPO }}@${{ needs.build-image.outputs.digest }}
+        run: python3 -B .agents/scripts/ota_remote.py deploy
+
+  receipt:
+    name: API verified ${{ needs.build-and-deploy.outputs.digest }} ${{ needs.build-and-deploy.outputs.image_id }}
+    needs: [preflight, build-image, build-and-deploy]
+    if: always() && !cancelled() && !failure() && needs.preflight.result == 'success'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Verify deployed image
+        env:
+          EXPECTED: ${{ needs.build-image.outputs.content }}
+          DEPLOYED: ${{ needs.build-and-deploy.outputs.digest }}
+          IMAGE: ${{ needs.build-and-deploy.outputs.image_id }}
+        run: |
+          [[ "$DEPLOYED" =~ ^sha256:[a-f0-9]{64}$ && "$IMAGE" =~ ^sha256:[a-f0-9]{64}$ ]]
+          test "$DEPLOYED" = "sha256:$EXPECTED"

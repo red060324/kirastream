@@ -1,0 +1,28 @@
+2026-12-28 +08，基线 c56ad2f85a1776fe51822da19a3cbc103d069536。在仓库根目录执行，每段从根目录重新开始。
+本地单测和合成实验只用临时仓或替身，日志中的线上字样来自模拟输入。未访问主机、未写入远端。
+
+$ python3 -B - <<'PY'
+import sys,io,json
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0,'.agents/scripts')
+import ota
+def read(url,timeout):
+    return io.BytesIO(json.dumps(dict(status='ok') if url.endswith('healthz') else dict(latestVersion='1.5.12',downloadUrl=ota.download_url('1.5.12'),changelog='ok')).encode())
+for fail in [False,True]:
+    with patch.object(Path,'read_text',return_value='KIRASTREAM_LATEST_APP_VERSION=1.5.11\n'), patch.object(ota,'current_api_image',return_value='fake'), patch.object(ota,'replace') as write, patch.object(ota,'urlopen',side_effect=read), patch.object(ota.subprocess,'check_call',side_effect=[RuntimeError(),None] if fail else [None]) as run:
+        try: ota.apply('1.5.12','ok')
+        except RuntimeError: assert fail
+        print('simulatedFailure=',fail,'writes=',write.call_count,'compose=',run.call_count,'recreateApi=',all('--force-recreate' in c.args[0] and c.args[0][-1]=='api' for c in run.call_args_list))
+PY
+simulatedFailure= False writes= 1 compose= 1 recreateApi= True
+simulatedFailure= True writes= 2 compose= 2 recreateApi= True
+
+$ cd .agents/scripts && python3 -B -m unittest test_lifecycle.ReleaseTests.test_verify_ota_dual_state_and_mismatch test_lifecycle.ReleaseTests.test_ota_python36_syntax_and_api_compliance test_lifecycle.ReleaseTests.test_failed_ota_restores_original test_lifecycle.ReleaseTests.test_ota test_delivery_recovery.ReleaseVerification.test_incorrect_checksum_or_certificate_aborts_before_ota
+.....
+----------------------------------------------------------------------
+Ran 5 tests in 0.029s
+
+OK
+线上健康和 OTA 通过 · 1.8.0
+线上健康和 OTA 通过 · 1.8.1

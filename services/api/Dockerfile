@@ -7,6 +7,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/kirastream-api ./cmd/server
 
 FROM alpine:3.20
+LABEL io.kirastream.ota-format="1"
 RUN apk add --no-cache ca-certificates tzdata && adduser -D -u 10001 kirastream
 WORKDIR /app
 COPY --from=builder /out/kirastream-api /usr/local/bin/kirastream-api
