@@ -1,0 +1,89 @@
+Android 番剧选集基线实验，2026-12-27（本地时间）
+macOS arm64，JDK 17，Homebrew Gradle 9.9.4 所带 Kotlin CLI 2.4.21。
+取指定提交的两个点击分支赋值语句、规则集列表类型和完整匹配及进度类，在临时目录独立编译。
+原线路为第1集到第5集，选中第5集，下标从0起。manual=false 为报错换线，true 为下拉换线。
+两个分支各自从相同初态独立执行。后半段独立测试请求续播、模拟对应帧确认、再次打开同集。
+仅测赋值、取项与进度对象，不运行 Compose、异步解析、媒体或网络。null 表示列表中无该项。
+下列样本为自造标签，均无实际媒体地址。复查前需确认工具版本及摘取行号。
+
+实测输出
+B=[第1集, 第2集, 第3集, 第4集, 第5集] manual=false index=4 title=第5集
+B=[第1集, 第2集, 第3集, 第4集, 第5集] manual=true index=4 title=第5集
+B=[SP1, 第1集, 第2集, 第3集, 第4集, 第5集] manual=false index=4 title=第4集
+B=[SP1, 第1集, 第2集, 第3集, 第4集, 第5集] manual=true index=5 title=第5集
+B=[第1集, 第2集, 第3集] manual=false index=4 title=null
+B=[第1集, 第2集, 第3集] manual=true index=2 title=第3集
+B=[第1集, 第2集, 第3集, 第4集, EP6] manual=false index=4 title=EP6
+B=[第1集, 第2集, 第3集, 第4集, EP6] manual=true index=4 title=EP6
+B=[EP5, 第5集, EP6] manual=false index=4 title=null
+B=[EP5, 第5集, EP6] manual=true index=2 title=EP6
+B=[第1集, 第2集, 第3集, 第4集, EP5] manual=false index=4 title=EP5
+B=[第1集, 第2集, 第3集, 第4集, EP5] manual=true index=4 title=EP5
+initial=420000
+pending retry=420000
+confirmed=true save=430000
+reopen after confirm=null
+
+复查命令（仓库根目录）
+python3 -B - <<'PY'
+import subprocess,tempfile
+with tempfile.TemporaryDirectory() as d:
+    subprocess.run(['bash','-ec',r'''set -e
+D="$1"
+G=$(brew --prefix gradle)/libexec/lib
+P=apps/android/app/src/main/java/io/github/red060324/kirastream/ui/player
+B=apps/android/core-anime/src/commonMain/kotlin/io/github/red060324/kirastream
+REV=3f13389fcdee39fa5a38171311af577f0708bac2
+git show "$REV:$P/PlayerScreen.kt" > "$D/screen.txt"
+for n in ResolvedEpisode CatalogModels; do git show "$REV:$B/domain/model/$n.kt" > "$D/$n.kt"; done
+git show "$REV:$P/PlaybackProgress.kt" > "$D/PlaybackProgress.kt"
+{
+cat <<'EOF'
+import io.github.red060324.kirastream.domain.model.*
+import io.github.red060324.kirastream.ui.player.PlaybackProgress
+EOF
+git show "$REV:$B/data/rule/KazumiHtmlExtractor.kt" | sed -n '13,21p'
+cat <<'EOF'
+data class Payload(val bgmId: Long, val catalogEpisodes: List<EpisodeItem>)
+fun main() {
+    val payload = Payload(42L,(1..6).map { EpisodeItem(it.toLong(), it.toDouble(), "Story $it", "", "", "") })
+    val a = (1..5).map { "第${it}集" }
+    val samples = listOf(a, listOf("SP1")+a, a.take(3), a.take(4)+"EP6", listOf("EP5", "第5集", "EP6"), a.take(4)+"EP5")
+    for (b in samples) {
+        val roads = listOf(a,b).map { cols -> RuleChapterRoad("R", cols.mapIndexed { i,t -> RuleEpisode(t, "item-$i") }) }
+        val idx = 1
+        val road = roads[idx]
+        val activeEpisodeId = resolveEpisode(payload.bgmId, a[4], 4, payload.catalogEpisodes).key
+        for (manual in listOf(false,true)) {
+            var selectedRoadIndex = 0
+            var selectedEpisodeIndex = 4
+            if (manual) {
+EOF
+sed -n '1322,1327p' "$D/screen.txt"
+echo '            } else {'
+sed -n '1216p' "$D/screen.txt"
+cat <<'EOF'
+            }
+            val choice = roads[selectedRoadIndex].episodes.getOrNull(selectedEpisodeIndex)
+            println("B=$b manual=$manual index=$selectedEpisodeIndex title=${choice?.title}")
+        }
+    }
+    val p = PlaybackProgress(4205L,420000)
+    val tag = Any()
+    p.open(4205L,tag)
+    println("initial=${p.requestResume()}")
+    p.open(4205L,tag)
+    println("pending retry=${p.requestResume()}")
+    val op = p.onSeek(0L,420000L)
+    op.onFrameMetadata(420000L,10L)
+    p.onRenderedFrame(tag,11L,420000L)
+    println("confirmed=${p.confirm(420000L,true)} save=${p.positionForSave(tag,430000L)}")
+    p.open(4205L,Any())
+    println("reopen after confirm=${p.requestResume()}")
+}
+EOF
+} > "$D/Probe.kt"
+K="$G/kotlin-stdlib-2.4.21.jar"
+java -cp "$G/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -classpath "$K" -d "$D/classes" "$D"/*.kt
+java -cp "$D/classes:$K" ProbeKt''','probe',d], check=True)
+PY

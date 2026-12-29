@@ -18,6 +18,7 @@ sealed interface PlaybackExecutionRoute {
         val payload: AnimeOfflinePayload,
     ) : PlaybackExecutionRoute
 
+    data object OfflineUnavailable : PlaybackExecutionRoute
     data object OnlineRuleSniff : PlaybackExecutionRoute
     data object OnlineDirectStream : PlaybackExecutionRoute
     data object Unavailable : PlaybackExecutionRoute
@@ -66,6 +67,8 @@ object OfflinePlaybackPolicy {
             )
         }
         return when {
+            // A completed record is a hit even when its local metadata cannot be read.
+            completedOfflineItem?.state == DownloadState.COMPLETED -> PlaybackExecutionRoute.OfflineUnavailable
             hasActiveRuleEpisode -> PlaybackExecutionRoute.OnlineRuleSniff
             launchPayload.streamUrl.isNotBlank() -> PlaybackExecutionRoute.OnlineDirectStream
             else -> PlaybackExecutionRoute.Unavailable

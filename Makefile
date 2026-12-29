@@ -44,13 +44,32 @@ sync-icons: ## 从单一矢量母版一键同步全平台（Android/Desktop/Admi
 agent-check: ## 查看当前分支的 Spec 状态与下一步
 	@python3 -B "$(dir $(firstword $(MAKEFILE_LIST))).agents/scripts/agent_check.py"
 
+.PHONY: project-status parallel-check test-project-status
+project-status: ## 只读汇总登记工作区、主干活动需求与 PR（OFFLINE=1 仅本地）
+	@python3 -IB "$(dir $(firstword $(MAKEFILE_LIST))).agents/scripts/project_status.py" status
+
+parallel-check: ## 只读对照主干与并行任务的路径、规则和共享依赖
+	@python3 -IB "$(dir $(firstword $(MAKEFILE_LIST))).agents/scripts/project_status.py" parallel
+
+test-project-status: ## 在临时仓及离线响应中验证工作区查询
+	@python3 -B -m unittest discover -s .agents/scripts -p 'test_project*.py'
+
 test-agent-check: ## 在独立 Git 仓库中验证通用检查和 Hook
 	@python3 -B .agents/scripts/test_agent_check.py
 	@python3 -B .agents/scripts/test_spec_flow.py
+	@python3 -B .agents/scripts/test_spec_rules.py
+	@python3 -B .agents/scripts/test_spec_archive.py
+	@python3 -B -m unittest discover -s .agents/scripts -p 'test_spec_verify*.py'
 	@python3 -B .agents/scripts/test_research.py
 	@python3 -B .agents/scripts/test_scope.py
 
-.PHONY: spec-check spec-diff spec-archive research-check spec-review-check
+.PHONY: spec-check spec-diff spec-archive spec-rules spec-rollback-preview research-check spec-review-check
+spec-rules: ## 定位能力规则和来源，可指定 DOMAIN 或 RULE
+	@python3 -B .agents/scripts/spec_flow.py rules
+
+spec-rollback-preview: ## 只读预览能力规则回退条件
+	@python3 -B .agents/scripts/spec_flow.py rollback
+
 research-check: ## 只读核对指定 CHANGE 的证据、引用和结论
 	@python3 -B "$(dir $(firstword $(MAKEFILE_LIST))).agents/scripts/spec_flow.py" research
 
@@ -82,6 +101,7 @@ test-lifecycle: test-delivery ## 在临时仓库回归分支清理、发版、�
 	@python3 -B .agents/scripts/test_lifecycle.py
 	@python3 -B .agents/scripts/test_platform_release.py
 	@python3 -B .agents/scripts/test_ci_split.py
+	@python3 -B -m unittest discover -s .agents/scripts -p 'test_ota*.py'
 	@python3 -B .agents/scripts/test_local_branch_cleanup.py
 
 .PHONY: test-delivery

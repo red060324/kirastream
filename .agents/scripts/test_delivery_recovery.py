@@ -17,6 +17,7 @@ class Recovery(unittest.TestCase):
         good = dict(
             status="ok",
             latestVersion=version,
+            minSupportedVersion="0.1.0",
             downloadUrl="https://github.com/red060324/kirastream/releases/download/android-v1.5.14/KiraStream-android-v1.5.14.apk",
             changelog=notes,
         )

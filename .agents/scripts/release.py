@@ -1,5 +1,4 @@
 """Plan, verify and publish one Android release at a trusted main commit."""
-import base64
 import hashlib
 import json
 import os
@@ -8,8 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
-from urllib.parse import urlsplit, urljoin
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 import zipfile
 
@@ -139,7 +137,7 @@ def metadata(tag, *, published_sha=None):
     ver, _ = parsed
     if tag == "v" + BASELINE:
         return dict(version=BASELINE, code=161, tag=tag)
-    data = json.loads(run("curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
+    data = ota.parse(run("curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
                           "--max-time", "30", "--retry", "3", "--retry-all-errors",
                           f"https://github.com/{REPO}/releases/download/{tag}/release.json"))
     if ver != data["version"]:
@@ -199,7 +197,7 @@ def plan():
         if approved["policy"] == "skip":
             return
         sha = os.environ["GITHUB_SHA"]
-        old = metadata(latest())
+        old = metadata(latest(), published_sha=sha)
         if old.get("sha") == sha:
             if (old["version"], old["code"], old["previous"], old["text"], delivery.digest(old["changes"])) != (
                     approved["version"], approved["code"], approved["previous"],
@@ -279,36 +277,173 @@ def check_apk(path, data, sdk, url):
             raise ValueError("APK production API missing")
 
 
-def publish(data, sdk, url):
-    guard(data["sha"])
+def signed_candidate(data, sdk, url, source):
     tag = android_tag(data["version"])
-    if latest() != data["previous"]:
-        raise ValueError("release baseline changed")
     apk = Path(asset_name(tag))
-    apk.write_bytes(Path("apps/android/app/build/outputs/apk/release/app-release.apk").read_bytes())
+    apk.write_bytes(source.read_bytes())
     check_apk(apk, data, sdk, url)
     digest = hashlib.sha256(apk.read_bytes()).hexdigest()
     checksum = Path(str(apk) + ".sha256")
     checksum.write_text(f"{digest}  {apk.name}\n")
-    data["sha256"] = digest
-    data["tag"] = tag
-    PLAN.write_text(json.dumps(data, ensure_ascii=False))
-    body = "\n".join("- " + line for line in data["changes"])
-    # A draft can be resumed only when it belongs to this exact commit.
+    data.update(sha256=digest, tag=tag)
+    PLAN.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return apk, checksum, PLAN
+
+
+def draft_state(data):
+    tag = android_tag(data["version"])
     drafts = [r for r in api_pages("releases?per_page=100") if r.get("tag_name") == tag]
     if run("git", "ls-remote", "--tags", "origin", "refs/tags/" + tag):
         raise ValueError("tag already exists")
-    if drafts:
-        if len(drafts) != 1 or not drafts[0].get("draft") or drafts[0].get("target_commitish") != data["sha"]:
-            raise ValueError("conflicting release")
-        run("gh", "release", "upload", tag, str(apk), str(checksum), str(PLAN), "--clobber")
+    if not drafts:
+        return None
+    if (len(drafts) != 1 or drafts[0].get("draft") is not True or drafts[0].get("prerelease")
+            or drafts[0].get("target_commitish") != data["sha"]):
+        raise ValueError("conflicting release")
+    return drafts[0]
+
+
+def assets(draft, files):
+    """Verify all previously uploaded assets before filling any missing one."""
+    entries = draft["assets"]
+    remaining = {f.name: f for f in files}
+    for asset in entries:
+        file = remaining.pop(asset["name"], None)
+        if not file or asset["state"] != "uploaded" or asset["size"] != file.stat().st_size:
+            raise ValueError("unexpected draft asset")
+        digest = "sha256:" + hashlib.sha256(file.read_bytes()).hexdigest()
+        if asset.get("digest") != digest:
+            raise ValueError("draft asset digest mismatch or unavailable")
+    return [str(f) for f in remaining.values()]
+
+
+def draft_identity(draft):
+    """Counters and presentation fields can change as a result of downloading an asset."""
+    import delivery
+    if draft is None:
+        return None
+    rid = draft["id"]
+    url = f"https://uploads.github.com/repos/{REPO}/releases/{rid}/assets" + "{?name,label}"
+    if (type(rid) is not int or rid <= 0 or draft["upload_url"] != url
+            or any(type(a["id"]) is not int or a["id"] <= 0 for a in draft["assets"])
+            or len(set(a["id"] for a in draft["assets"])) != len(draft["assets"])):
+        raise ValueError("invalid draft identity")
+    return delivery.digest([
+        rid, draft["tag_name"], draft["target_commitish"], draft["draft"], draft["prerelease"],
+        draft["name"], draft["body"],
+        sorted([a[k] for k in ("id", "name", "state", "size", "digest")] for a in draft["assets"])])
+
+
+def payload_for(data, draft):
+    return dict(data=data, draft=draft_identity(draft), release_id=draft["id"] if draft else None)
+
+
+def validate_operation(stage, request, tag, payload):
+    data = ota.parse(PLAN.read_bytes())
+    current = draft_state(data)
+    if (tag != android_tag(data["version"]) or payload != payload_for(data, current)
+            or (current is None) != (stage == "draft" and request == "create")):
+        raise ValueError("draft changed before write")
+
+
+def upload_asset(rid, path):
+    """Use only the checked GitHub upload endpoint for this ID. Never follow redirects."""
+    from http.client import HTTPSConnection
+    from urllib.parse import urlencode
+    endpoint = f"/repos/{REPO}/releases/{rid}/assets?" + urlencode({"name": path.name})
+    headers = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "User-Agent": "kirastream-release",
+               "Content-Type": "application/octet-stream", "Content-Length": str(path.stat().st_size)}
+    conn = HTTPSConnection("uploads.github.com", timeout=90)
+    try:
+        with path.open("rb") as body:
+            conn.request("POST", endpoint, body, headers)
+        response = conn.getresponse()
+        if response.status != 201:
+            raise ValueError("unconfirmed attachment")
+        item = json.loads(response.read(65536))
+        if assets({"assets": [item]}, [path]):
+            raise ValueError("unconfirmed bytes")
+    finally:
+        conn.close()
+
+
+def send_operation(stage, request, tag, payload):
+    data = payload["data"]
+    rid = payload["release_id"]
+    body = "\n".join("- " + row for row in data["changes"])
+    if stage == "public":
+        output("publication_attempted", "true")
+        run("gh", "api", "--method", "PATCH", f"repos/{REPO}/releases/{rid}",
+            "-f", "target_commitish=" + data["sha"], "-f", "tag_name=" + tag,
+            "-f", "body=" + body, "-F", "draft=false")
+    elif request == "create":
+        run("gh", "release", "create", tag, "--repo", REPO, "--target", data["sha"], "--draft",
+            "--title", tag, "--notes=" + body)
     else:
-        run("gh", "release", "create", tag, "--target", data["sha"], "--draft", "--title", tag,
-            "--notes=" + body, str(apk), str(checksum), str(PLAN))
+        name = asset_name(tag)
+        file = {"apk": Path(name), "checksum": Path(name + ".sha256"), "metadata": PLAN}[request]
+        upload_asset(rid, file)
+
+
+def write_draft(data, files):
+    """Each independently retryable external request gets a separate authorization."""
+    from delivery_guard import before_write
+    tag = android_tag(data["version"])
+    actions = dict(zip(("apk", "checksum", "metadata"), files))
+    for op in ("create", *actions):
+        draft = draft_state(data)
+        if draft is None and op != "create":
+            raise ValueError("draft not confirmed")
+        payload = payload_for(data, draft)
+        if draft is not None:
+            remaining = assets(draft, files)
+            if op == "create" or str(actions[op]) not in remaining:
+                continue
+        if before_write("draft", tag, request=op, payload=payload):
+            send_operation("draft", op, tag, payload)
+
+
+def public(data, sdk, url):
+    """Independently fetch and verify the original draft after the protected transition."""
+    from delivery_guard import before_write
+    tag = android_tag(data["version"])
+    draft = draft_state(data)
+    if draft is None or len(draft["assets"]) != 3:
+        raise ValueError("missing original draft assets")
+    with tempfile.TemporaryDirectory() as folder:
+        name = asset_name(tag)
+        files = [Path(folder, item) for item in (name, name + ".sha256", PLAN.name)]
+        if sorted(a["name"] for a in draft["assets"]) != sorted(f.name for f in files):
+            raise ValueError("unexpected draft assets")
+        for item in draft["assets"]:
+            if (type(item["id"]) is not int or item["id"] < 1 or
+                    not 0 < item["size"] <= (300 * 1024 * 1024 if item["name"] == name else ota.MAX_BYTES)):
+                raise ValueError("invalid draft asset")
+            with Path(folder, item["name"]).open("xb") as out:
+                subprocess.run(["gh", "api", "-H", "Accept: application/octet-stream",
+                                f"repos/{REPO}/releases/assets/{item['id']}"], stdout=out, check=True, timeout=90)
+        candidate = ota.parse(files[2].read_bytes())
+        digest = hashlib.sha256(files[0].read_bytes()).hexdigest()
+        if (assets(draft, files) or candidate != data or data.get("tag") != tag
+                or data.get("sha256") != digest or files[2].read_bytes() != PLAN.read_bytes()
+                or files[1].read_bytes() != f"{digest}  {name}\n".encode()):
+            raise ValueError("draft approval or identity mismatch")
+        check_apk(files[0], candidate, sdk, url)
+        payload = payload_for(data, draft)
+        if draft_identity(draft_state(data)) != payload["draft"]:
+            raise ValueError("draft changed during verification")
+        if before_write("public", tag, payload=payload):
+            send_operation("public", "apply", tag, payload)
+
+
+def publish(data, sdk, url):
     guard(data["sha"])
     if latest() != data["previous"]:
-        raise ValueError("another release was published")
-    run("gh", "release", "edit", tag, "--target", data["sha"], "--notes=" + body, "--draft=false")
+        raise ValueError("release baseline changed")
+    source = Path("apps/android/app/build/outputs/apk/release/app-release.apk")
+    files = signed_candidate(data, sdk, url, source)
+    write_draft(data, files)
+    public(data, sdk, url)
 
 
 def verify_remote_tag(tag, sha):
@@ -341,24 +476,89 @@ def verify(data, sdk, url):
     summary(f"{tag} 公开 APK 签名、版本、生产地址、SHA-256 通过 · {digest}")
 
 
+def verify_public_record(data):
+    """A resume must match both the original approval and the public bytes."""
+    import delivery
+    tag, _ = resolve_release_tag(data)
+    rows = data["changes"]
+    if (not isinstance(rows, list) or not rows or not all(isinstance(row, str) for row in rows)
+            or data["text"] != "；".join(rows) or data["sha"] != os.environ["GITHUB_SHA"]
+            or not re.fullmatch("[a-f0-9]{64}", data.get("sha256", ""))):
+        raise ValueError("missing original Android release proof")
+    ota.validate(data["text"])
+    if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+        import android_preview
+        approved, published = android_preview.resolve()
+        if not published or approved != data:
+            raise ValueError("published preview differs from original approval")
+    else:
+        from delivery_guard import guard as preflight
+        signed = preflight("android")
+        if (signed["policy"] == "skip" or
+                (signed["version"], signed["code"], signed["previous"], signed["aggregate"]) !=
+                (data["version"], data["code"], data["previous"], delivery.digest(rows))):
+            raise ValueError("published notes differ from original signature")
+    if latest() != tag or metadata(tag, published_sha=data["sha"]) != data:
+        raise ValueError("public release metadata mismatch")
+    check_public_assets(data)
+
+
+def check_public_assets(data):
+    """Bind the public listing to the original verified APK, checksum and release.json."""
+    tag, _ = resolve_release_tag(data)
+    name = asset_name(tag)
+    raw = PLAN.read_bytes()
+    if ota.parse(raw) != data:
+        raise ValueError("public release plan changed")
+    checksum = (data["sha256"] + "  " + name + "\n").encode()
+    expected = {name: (None, data["sha256"]),
+                name + ".sha256": (len(checksum), hashlib.sha256(checksum).hexdigest()),
+                PLAN.name: (len(raw), hashlib.sha256(raw).hexdigest())}
+    items = public_record(tag, data["changes"]).get("assets")
+    if not isinstance(items, list) or len(items) != len(expected):
+        raise ValueError("missing public release assets")
+    seen = set()
+    for item in items:
+        asset_id, size = item.get("id"), item.get("size")
+        key = item.get("name")
+        if (type(asset_id) is not int or asset_id <= 0 or asset_id in seen or key not in expected
+                or item.get("state") != "uploaded" or type(size) is not int or not 0 < size <= 300 * 1024 * 1024):
+            raise ValueError("unexpected public release asset")
+        seen.add(asset_id)
+        required_size, sha = expected.pop(key)
+        if (required_size is not None and size != required_size) or item.get("digest") != "sha256:" + sha:
+            raise ValueError("public release asset digest or size changed")
+
+
+def public_record(tag, rows):
+    public = api("releases/tags/" + tag)
+    if (public.get("tag_name") != tag or public.get("draft") is not False or
+            public.get("prerelease") is not False or
+            public.get("body") != "\n".join("- " + row for row in rows)):
+        raise ValueError("public release notes mismatch")
+    return public
+
+
 def verify_ota(data, url):
-    def get(path):
-        with urlopen(urljoin(url.rstrip("/") + "/", path), timeout=10) as response:
-            return json.load(response)
-    version = data["version"]
-    _, is_prefixed = resolve_release_tag(data)
-    expected_url = ota.download_url(version) if is_prefixed else ota.legacy_url(version)
-    info = get("api/v1/app/version")
-    if (get("healthz")["status"] != "ok" or info["latestVersion"] != version or
-            info["downloadUrl"] != expected_url or info["changelog"] != data.get("text", info["changelog"])):
-        raise ValueError("OTA mismatch")
-    summary("线上健康和 OTA 通过 · " + version)
+    tag, _ = resolve_release_tag(data)
+    expected = ota.fields(data["version"], tag, data.get("text"))
+    ota.probe(url, expected, urlopen)
+    summary("线上健康和 OTA 四字段通过 · " + data["version"])
 
 
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "plan":
+        if PLAN.exists() or PLAN.is_symlink():
+            raise ValueError("refuse existing release plan")
         plan()
+        if PLAN.exists():
+            current = ota.parse(PLAN.read_bytes())
+            output("target", resolve_release_tag(current)[0])
+            if "sha256" in current:
+                if not re.fullmatch("[a-f0-9]{64}", current["sha256"]):
+                    raise ValueError("invalid public checksum")
+                output("content", current["sha256"])
         sys.exit()
     url = os.environ["API_URL"]
     sdk = Path(os.environ.get("BUILD_TOOLS", "."))
@@ -367,13 +567,14 @@ if __name__ == "__main__":
         verify(data, sdk, url)
         verify_ota(data, url)
         sys.exit()
-    data = json.loads(PLAN.read_text())
-    if cmd in ("publish", "verify") and os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
+    data = ota.parse(PLAN.read_bytes())
+    writing = cmd == "publish"
+    if (writing or cmd in ("verify", "health")) and os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
         import android_preview
         approved, resume = android_preview.resolve()
-        if approved != data or resume != (cmd == "verify"):
+        if approved != data or resume == writing:
             raise ValueError("手工发布输入变化")
-    elif cmd in ("publish","verify") and os.getenv("GITHUB_ACTIONS") == "true":
+    elif (writing or cmd in ("verify", "health")) and os.getenv("GITHUB_ACTIONS") == "true":
         from delivery_guard import guard as preflight
         import delivery
         record = preflight("android")
@@ -383,18 +584,18 @@ if __name__ == "__main__":
                 or delivery.digest(data["changes"]) != record["aggregate"]
                 or data["text"] != "；".join(data["changes"])):
             raise ValueError("release inputs changed")
-        if cmd == "publish":
+        if writing:
             delivery.preview(record, REPO, os.environ["DELIVERY_SIGNERS"], data["sha"])
     if cmd == "publish":
         publish(data, sdk, url)
     elif cmd == "verify":
         guard(data["sha"])
         verify(data, sdk, url)
-        ota.validate(data["text"])
+        verify_public_record(data)
         output("version", data["version"])
-        output("notes", base64.b64encode(data["text"].encode()).decode())
-        output("script", base64.b64encode(Path(ota.__file__).read_bytes()).decode())
+        output("sha256", data["sha256"])
     elif cmd == "health":
+        verify_public_record(data)
         verify_ota(data, url)
     else:
         raise ValueError(cmd)

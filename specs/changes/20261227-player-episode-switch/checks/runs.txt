@@ -1,0 +1,196 @@
+Android 番剧换线修复 / 2026-12-27 本地验证摘录
+旧实现 3f13389，本地变更基于 c4098a8。macOS arm64，JDK 17，Gradle 9.9.4。Android API 35 arm64-v8a 隔离模拟器，未连接实体设备。
+项目根目录执行 make。Gradle 在 apps/android 执行。所有媒体均为本地无声编号测试片。以下保留关键原始输出，省略重复任务、用户路径和设备标识。
+
+1. 旧版对照
+独立运行基线语句，16 行结果与 ../evidence/selection.txt 一致。
+隔离构建旧版后，用两条断言记录错误选择。原线路 A 的第 5 集请求遇到 HTTP 403，下一线路实播 B 下标 4 的 EP4。下拉换到短表实播下标 2 的第 3 集。下方通过的是旧版复现测试。
+PlayerRoadBaselineTest:..
+
+Time: 21.39
+
+OK (2 tests)
+
+2. 独立复核发现的反例及定向重测
+多集、扩展名和特别篇标签。修改前的定向失败如下。
+RoadSelectionTest[desktop] > compositeLabelsCannotIdentifyOneEpisodeOnEitherRoad[desktop] FAILED
+随后加测文件扩展名和特别篇别名。
+RoadSelectionTest[desktop] > compositeLabelsCannotIdentifyOneEpisodeOnEitherRoad[desktop] FAILED
+RoadSelectionTest[desktop] > numberedSpecialWithAPrefixIsOnlyOneMarker[desktop] FAILED
+改后执行 gradle :core-anime:desktopTest --tests "*RoadSelectionTest*"
+BUILD SUCCESSFUL in 3s
+已完成记录为残缺 JSON 或播放地址为空，两项修复前都进入了目标 HLS、弹幕连接和进度写入。
+Error in blankRequestUriCannotFallback(io.github.red060324.kirastream.ui.player.PlayerRoadOfflineTest):
+Error in unreadableMetadataCannotFallback(io.github.red060324.kirastream.ui.player.PlayerRoadOfflineTest):
+Tests run: 2,  Failures: 2
+修复后整个 PlayerRoadOfflineTest 通过。
+PlayerRoadOfflineTest:..........
+
+Time: 38.013
+
+OK (10 tests)
+
+3. 共享核心、Android 单测与构建
+gradle --console=plain :core-common:desktopTest :core-common:testDebugUnitTest :core-anime:desktopTest :core-anime:testDebugUnitTest :core-music:desktopTest :core-music:testDebugUnitTest :core-anime:compileKotlinIosArm64 :core-anime:compileKotlinIosSimulatorArm64 :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:assembleDebugAndroidTest --no-daemon --max-workers=3
+> Task :core-anime:compileKotlinIosArm64
+> Task :core-anime:compileKotlinIosSimulatorArm64
+> Task :app:assembleDebug UP-TO-DATE
+> Task :app:assembleDebugAndroidTest UP-TO-DATE
+> Task :app:lintVitalRelease
+> Task :app:minifyReleaseWithR8
+> Task :app:shrinkReleaseRes
+> Task :app:assembleRelease
+BUILD SUCCESSFUL in 2m 49s
+319 actionable tasks: 28 executed, 291 up-to-date
+从 7 个目标的 JUnit XML 累加 473 次执行。跨目标重复的测试分开计数。类名后列出执行数、失败数、跳过数。
+FeatureTimingsTest 6 0 0
+   PlaybackProgressTest 9 0 0
+   PlayerSelectionTest 8 0 0
+   PlayerSourceTest 3 0 0
+   WatchPartySyncControllerTest 3 0 0
+app testDebugUnitTest tests=194 skipped=0 errors=0 failures=0
+   RoadLabelParserTest 1 0 0
+   RoadSelectionTest 8 0 0
+core-anime desktopTest tests=87 skipped=0 errors=0 failures=0
+   RoadLabelParserTest 1 0 0
+   RoadSelectionTest 8 0 0
+core-anime testDebugUnitTest tests=87 skipped=0 errors=0 failures=0
+core-common desktopTest tests=8 skipped=0 errors=0 failures=0
+core-common testDebugUnitTest tests=8 skipped=0 errors=0 failures=0
+core-music desktopTest tests=49 skipped=0 errors=0 failures=0
+core-music testDebugUnitTest tests=40 skipped=0 errors=0 failures=0
+R8 mapping PlayerSelection present
+R8 mapping RoadMatch present
+R8 mapping RoadSelectionKt present
+app-debug-androidTest.apk test assets 9 size 1820487
+app-debug.apk test assets 0 size 30214382
+app-release.apk test assets 0 size 7504547
+另查 release 的 R8 映射及应用包内全部 DEX，未发现 MockWebServer、RoadFixture、PlayerRoadHarness 和 PlayerRoadMatrixTest。测试素材只在测试包中。
+构建日志中有 SDK XML 版本和 Gradle 未来弃用警告，未影响本次结果。
+
+4. 设备端回归
+在专用 Android 设备上指定 ANDROID_SERIAL，以免覆盖现有应用或数据。从 apps/android 构建、安装两个 debug APK。
+adb install -r -t app/build/outputs/apk/debug/app-debug.apk
+adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+PKG=io.github.red060324.kirastream
+adb shell am instrument -w -e roadCapture true -e class "$PKG.ui.player.PlayerRoadEntryTest,$PKG.ui.player.PlayerRoadInteractionTest,$PKG.ui.player.PlayerRoadMatrixTest,$PKG.ui.player.PlayerRoadRaceTest,$PKG.ui.player.PlayerRoadOfflineTest,$PKG.ui.player.PlayerRoadRoomTest,$PKG.ui.player.PlayerRoadLifecycleTest" "$PKG.test/androidx.test.runner.AndroidJUnitRunner"
+截图参数仅用于保留证据，图像在测试设备的应用私有目录 files/road-checks。电脑端 ADB 在最后两个用例期间断连，设备仍继续执行，最终 TestRunner 记录如下。
+run finished: 101 tests, 0 failed, 0 ignored
+再用同一版本移除 -e roadCapture true 运行，输出如下。
+PlayerRoadEntryTest:...
+PlayerRoadRoomTest:....
+PlayerRoadInteractionTest:...............
+PlayerRoadLifecycleTest:.......
+PlayerRoadOfflineTest:..........
+PlayerRoadMatrixTest:.........................................................
+PlayerRoadRaceTest:.....
+
+Time: 184.336
+
+OK (101 tests)
+
+5. 窄屏与断网对照
+以下是同一套回归在不同设备条件下复跑的子集，不重复计入 101。
+竖横屏各点击长列表首末两项。依次为屏幕尺寸、密度、字号、动画时长、过渡和窗口动画缩放。
+Physical size: 864x1920
+Override size: 640x1400
+Physical density: 320
+1.3
+0
+0
+0
+adb shell am instrument -w -e roadCapture true -e class "$PKG.ui.player.PlayerRoadInteractionTest#longPortraitFirst,$PKG.ui.player.PlayerRoadInteractionTest#longPortraitLast,$PKG.ui.player.PlayerRoadInteractionTest#longLandscapeFirst,$PKG.ui.player.PlayerRoadInteractionTest#longLandscapeLast" "$PKG.test/androidx.test.runner.AndroidJUnitRunner"
+PlayerRoadInteractionTest:....
+
+Time: 6.275
+
+OK (4 tests)
+屏幕尺寸及字号已恢复。仅在隔离模拟器启用飞行模式、关闭 Wi-Fi 和蜂窝网络，保留回环。依次为飞行模式、Wi-Fi、蜂窝数据、默认网络。
+enabled
+0
+0
+Active default network: none
+adb shell am instrument -w -e roadCapture true -e class "$PKG.ui.player.PlayerRoadOfflineTest#blockedLookupThenHit,$PKG.ui.player.PlayerRoadOfflineTest#damagedDownloadCannotFallback,$PKG.ui.player.PlayerRoadOfflineTest#unreadableMetadataCannotFallback,$PKG.ui.player.PlayerRoadOfflineTest#blankRequestUriCannotFallback,$PKG.ui.player.PlayerRoadOfflineTest#duplicateFromSecondRow" "$PKG.test/androidx.test.runner.AndroidJUnitRunner"
+PlayerRoadOfflineTest:.....
+
+Time: 11.392
+
+OK (5 tests)
+结束时再检查网络
+enabled
+0
+0
+Active default network: none
+恢复网络后检查原测试环境
+disabled
+1
+1
+Active default network: 106
+Physical size: 864x1920
+Physical density: 320
+1.0
+0
+0
+0
+
+5.1 恢复日常设置后再次核对
+原屏幕、1.0 倍字号与三种 1.0 倍系统动画，关闭飞行模式。下列 5 例为 101 例的子集。
+Physical size: 864x1920
+Physical density: 320
+1.0
+1.0
+1.0
+1.0
+disabled
+adb shell am instrument -w -e class "$PKG.ui.player.PlayerRoadEntryTest,$PKG.ui.player.PlayerRoadRaceTest#realForbiddenStreamExhaustsFallbackThenSwitchesToCorrectRoad,$PKG.ui.player.PlayerRoadLifecycleTest#realPipDismissesPickerAndNormalButtonStillWorks" "$PKG.test/androidx.test.runner.AndroidJUnitRunner"
+PlayerRoadEntryTest:...
+PlayerRoadLifecycleTest:.
+PlayerRoadRaceTest:.
+
+Time: 40.927
+
+OK (5 tests)
+
+6. 仓库检查
+bash .agents/skills/kirastream-kmp-architecture/scripts/check_kmp_boundaries.sh && make test-quick pre-merge
+✅ KMP architecture boundary check passed.
+✅ Compliance scan passed with zero violations.
+✅ All PRE_MERGE verification gates passed.
+make test-agent-check test-lifecycle
+Ran 16 tests in 37.514s
+OK
+Ran 12 tests in 43.165s
+OK
+Ran 9 tests in 18.765s
+OK
+Ran 10 tests in 15.532s
+OK
+Ran 62 tests in 16.283s
+OK
+Ran 19 tests in 2.026s
+OK
+Ran 10 tests in 0.081s
+OK
+Ran 9 tests in 1.381s
+OK
+Ran 9 tests in 48.081s
+OK
+此前补跑 make bench-go 通过。当前变更未修改 Go 后端。
+
+7. 规格检查与复核
+逐份运行 make spec-review-check CHANGE=<id> STAGE=scope、make spec-check CHANGE=<id>、make spec-diff CHANGE=<id> 和 make spec-review-check CHANGE=<id>。Full 另跑 make research-check CHANGE=<id>。
+20261227-player-episode-switch APPROVED bbe2451640dcae5e1542e15f3f78205ccca4693c01402de69d443c1f67102fb6
+结构检查完成，2 项行为，11 个场景，38 条必测。另核对语义、实测与授权。
+20261227-player-episode-drawer DRAFT d2603b0f6fbdd74298c1324714ce8ebf4937fc8b1d22e0df8a555c493870ee5a
+结构检查完成，1 项行为，5 个场景，11 条必测。另核对语义、实测与授权。
+20261227-player-touch-lock DRAFT 5118026fd328fc827a76faf79d03d985bbf832fbe19e216ed3d0c01eecf93a73
+结构检查完成，1 项行为，4 个场景，9 条必测。另核对语义、实测与授权。
+20261227-player-seek-preview DRAFT ab6785d7e8ecd2cbae3267c4c30c86a7b216c49bb25afdfcb18707960515ec1c
+结构检查完成，1 项行为，4 个场景，9 条必测。另核对语义、实测与授权。
+20261227-player-hold-speed DRAFT b1c86d18e83c83cb0d3d3cfb76e2e6099a7618ce13b844ed00fe6a314a23d50f
+结构检查完成，1 项行为，4 个场景，10 条必测。另核对语义、实测与授权。
+20261227-player-double-seek DRAFT d4e8da73cda1417fdb258b7b9503f15671148166188edb2097393658d1c70e1a
+结构检查完成，1 项行为，4 个场景，10 条必测。另核对语义、实测与授权。
+20261227-player-road-resume DRAFT f898950099a13132b57f97365fcdf6234e06e05bb8e081a0372489c31a125d54
+结构检查完成，1 项行为，4 个场景，15 条必测。另核对语义、实测与授权。
+其余六份为独立草案，结果仅表示文档与评审检查通过。换线修复尚缺 V-1.b 实体机画面及厂商小窗复测。

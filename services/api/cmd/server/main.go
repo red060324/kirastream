@@ -279,10 +279,18 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", transport.NewHealthHandler(serverVersion))
-	mux.HandleFunc("/api/v1/app/version", transport.NewAppVersionHandler(
-		os.Getenv("KIRASTREAM_LATEST_APP_VERSION"),
-		os.Getenv("KIRASTREAM_RELEASE_URL"),
-	))
+	switch os.Getenv("KIRASTREAM_OTA_MODE") {
+	case "", "env":
+		mux.HandleFunc("/api/v1/app/version", transport.NewAppVersionHandler(
+			os.Getenv("KIRASTREAM_LATEST_APP_VERSION"), os.Getenv("KIRASTREAM_RELEASE_URL")))
+	case "live":
+		version := service.NewOTAService(repository.OTAFiles{
+			Records: "/run/kirastream-ota/state", Data: "/run/kirastream-ota/snapshots", Owner: 0,
+		})
+		mux.HandleFunc("/api/v1/app/version", transport.NewLiveAppVersionHandler(version.Current))
+	default:
+		log.Fatal("[ota] invalid metadata mode")
+	}
 	catalogHandler.RegisterRoutes(mux)
 	danmakuHandler.RegisterRoutes(mux)
 	syncHandler.RegisterRoutes(mux)

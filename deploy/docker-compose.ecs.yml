@@ -66,11 +66,24 @@ services:
     environment:
       KIRASTREAM_API_ADDR: ":8080"
       KIRASTREAM_DATA_DIR: "/data"
+      KIRASTREAM_OTA_MODE: "${KIRASTREAM_OTA_MODE:-env}"
       KIRASTREAM_DATABASE_URL: "postgres://kirastream:${KIRASTREAM_PG_PASSWORD}@kirastream-postgres:5432/kirastream?sslmode=disable"
       KIRASTREAM_REDIS_URL: "redis://kirastream-redis:6379/0"
       TZ: Asia/Shanghai
     volumes:
       - kirastream_api_data:/data
+      - type: bind
+        source: /var/lib/kirastream-ota/snapshots
+        target: /run/kirastream-ota/snapshots
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /var/lib/kirastream-ota/state
+        target: /run/kirastream-ota/state
+        read_only: true
+        bind:
+          create_host_path: false
     depends_on:
       postgres:
         condition: service_healthy
