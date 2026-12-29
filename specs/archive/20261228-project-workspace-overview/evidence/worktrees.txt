@@ -1,0 +1,63 @@
+KiraStream · 工作区只读抽查
+采样 2026-12-28 14:11–14:12（北京时间，UTC+8），先于本草稿落盘。
+环境 macOS，Git 2.50.1 (Apple Git-155)，Python 3.9.6，gh 2.98.0。
+基线 B = 5fbfa852b252f6a66315ced8af15f1ff89c093c9。采样时本地 origin/main 与远端 main 相同。
+只记同仓相对名和复核所需的公开提交与计数，排除绝对路径、原始补丁、会话、凭据和未跟踪文件正文。以下是定时点样本，不是未来命令的实跑截图。
+
+A. 盘点和对照
+git --no-optional-locks worktree list --porcelain -z 共 9 条。对每棵树取分支、HEAD H，G=merge-base B H。
+git rev-list --left-right --count B...H 得到仅 B / 仅 H 提交数。git diff --no-ext-diff --no-textconv --no-renames --name-only G H 统计任务路径数。
+git --no-optional-locks -C <工作区> status --porcelain=v1 --no-renames -uall 统计本地变动路径。另计从 G 到 H 变更的 specs/archive 下 spec.md 数量。
+别名                H         G        仅B/仅H    路径  本地  归档差
+kirastream          ac814d6   ac814d6  171/0        0     0      0
+client-admin        0817e0a   0817e0a  175/0        0     7      0
+client-ios          47e37ec   47e37ec    7/0        0     0      0
+client-macos        1217763   5fbfa85    0/1       87     0      1
+client-web          e555051   829a3b3   48/10      60     0      1
+client-windows      829a3b3   829a3b3   48/0        0     7      0
+eagleray            5fbfa85   5fbfa85    0/0        0     0      0
+m2-core-music       b44473e   b44473e    1/0        0     0      0
+music-ui-redesign   f17a9ae   5fbfa85    0/12     117     0      6
+
+用 B 版本 agent_check.inspect(工作区) 分别核对。Admin 与 Windows 分别识别 1 份 DRAFT。
+Admin 的 7 项均是未跟踪的提案材料，Windows 是两改两增的许可文件和三份未跟踪草稿。
+macOS、Web 都仅有一般交付提示，核对各自归档头部为 IMPLEMENTED。两者均有开放 PR。
+播放器只提示 1 份 APPROVED。另查 f17a9ae 的 specs/changes/20261227-player-episode-switch/report.md 第 32 行仍标 V-1.b BLOCKED。
+同分支还有 6 个新归档。报告标记只证明文档记载，不能据此决定远端交付或认定当前设备情况。
+把基线与 H 的直接差异当作任务改动，会把已纳入主干的 b44473e 等旧工作区算入在途；共同祖先至 H 的增量为零。
+本次自有工作区刚从 B 创建，没有改动。它和 Admin 在提交层面都没有独有提交，查看本地增量才可区分。
+
+B. 远端对照
+GitHub 同仓 GET pulls/{编号}，各 head 的 pull_request 运行和 commits/{head}/check-runs。
+仅摘取状态，不根据 PR 正文、标签、提交标题推定许可。GitHub 状态可随时变化，运行 ID 和提交用于历史追溯。
+#78  e5550514e78b5ea869b9316d6e6cbff506c2dd46  open，mergeable=false，PR 响应的 base=829a3b3。
+     52006072683 成功，运行对应的基线也是 829a3b3。交付检查 160797222435 action_required。与 B 已不同。
+#85  1217763d5920abe2b2dde7c042dacdc3d72035c7  open，mergeable=true，base=5fbfa85。
+     52152224362 和 52152224236 成功，交付检查 161268953616 action_required。能合并文件不等于已授权。
+#86  f17a9ae61cd638ec70122d8165c13f59b2061b97  open，mergeable=true，base=5fbfa85。
+     52236861706、52236861037 和 52236861719 仍在运行，本次查询没有返回对应交付检查；空列表不能用作否定授权的证据。
+#84  b44473e38048701868211e06402203f8ff4e564f  closed 且 merged=true。最新主干含该提交。分支目录仍在。
+样本入口 https://github.com/red060324/kirastream/pull/78 、/pull/85 、/pull/86 、/pull/84 及同仓 /actions/runs/运行ID。
+
+C. 同时改动的文件
+对每对固定提交 L、R 用唯一共同祖先 O，取 diff O L、diff O R 的同名交集，关闭改名推断。
+抽查三方均存在的普通文本。用 git rev-parse 取 L、O、R 的对应 blob ID，再用 git merge-file --object-id --stdout 按该顺序仅看退出码，丢弃合并内容。
+能力文档另用 B 的 spec_flow.sections 解析，分别取相对 O 新增、删除、改写的规则 ID，比较两组交集。
+L             R        O        共同路径  文本结果（冲突块数）                               能力 ID 交集
+5fbfa85       e555051  829a3b3  4         playback 1、resolution 1、workflow 1、navigation 0   0
+1217763       e555051  829a3b3  5         同上，另 test_platform_release.py 0                   0
+1217763       f17a9ae  5fbfa85  1         playback 1（各改 3、6 条）                           0
+f17a9ae       e555051  829a3b3  4         playback 1、resolution 1、workflow 1、navigation 0   0
+以上是两头直接比较的对照组，不能都归因于在途任务。对每个 H 先求本任务增量 diff (merge-base B H) H，再做交集。
+按这个口径，#85 与 #78 仍有 5 条，#85 与 #86 仍有 1 条，#86 与 #78 只剩 playback 一条，另三条来源于主干演进。
+各自相对任务起点的能力段落变更数为 #85 六、#78 七、#86 六，两两 ID 交集仍分别为零。此处只数能力文件，不包含活动草稿的 AC。
+旧后端工作区 ac814d6 对 B 直接比较有 466 个差异路径，按任务增量为 0。以上结论可用两个独立口径对照。
+文本实验不执行自定义合并驱动，不代表仓库级合并演练。无同名 ID 不证明语义兼容。所有对照都未写 Git 对象或修改工作区。
+
+D. 关联而非同文件
+Windows 草稿 20261227-windows-api-default/spec.md 第 16 行 F-2 引用了反引号内的 OfflineAndSettingsTabs.kt。
+git ls-tree -r --name-only 829a3b3 在 apps/android 下只找到一个同名文件，1217763 找到 0 个。
+git diff --no-renames --name-status 5fbfa85 1217763 显示 desktop-shared 的该文件被删除，新增 ui/settings/SettingsDesktopTab.kt。
+人工核对 1217763 的新文件第 114 行读取 app.ports.defaultApiBaseUrl，DesktopAppContainer.kt 第 347 行使用该参数重置。
+Windows 未改这个共享文件，单纯交叉本地修改路径会漏掉此线索。正文引用也可能仅为历史说明，不能证明 Windows 必须等 #85 或新页面完整兼容。
+若以后本地目录被清理，可用一份草稿只保留上述文件名引用，对照固定提交的树，复现“引用的文件在另一端被删除”；这属于重建样本。

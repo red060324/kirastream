@@ -1,5 +1,7 @@
 # 本地验证与门禁手册（Local Verification Guidance）
 
+多端并行开发时，先用 `make project-status` 查看各工作区的进度，准备同步时用 `make parallel-check` 对照影响。用法、离线模式和撤回步骤见[项目进度与并行检查](project-status.md)。两项查询均不决定能否合入。
+
 所有代码变更在提交或进入 SDD Delivery Gate 前，遵循 **“最窄靶点快速反馈 $\rightarrow$ 全量 `PRE_MERGE` 门禁兜底”** 的执行顺序。
 
 ## 1. 窄目标快速验证（开发迭代期）
