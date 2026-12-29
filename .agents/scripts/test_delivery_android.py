@@ -17,6 +17,25 @@ from test_delivery_draft import drafts
 
 
 class AndroidNotes(unittest.TestCase):
+    def test_manual_preflight_uses_current_ci_attempt(self):
+        from test_delivery_queue import A, History
+        history = History(A)
+        history.repo = r.REPO
+        history.add(A)
+        latest, jobs = history.add(A, attempt=2)
+        latest["path"] += "@main"
+        with (patch.dict(os.environ, GITHUB_REPOSITORY=r.REPO, GITHUB_SHA=A, DELIVERY_MODE="merge",
+                         DELIVERY_STOPPED="", DELIVERY_REPLACEMENT="", GITHUB_EVENT_NAME="workflow_dispatch"),
+              patch.object(r, "guard"), patch.object(r, "api", side_effect={"branches/main": {"protected": True}}.__getitem__),
+              patch("delivery_origin.client", return_value=history)):
+            preview.preflight()
+            for target, key, value in ((latest, "conclusion", "failure"),
+                                       (latest, "path", ".github/workflows/ci.yml@refs/tags/main"),
+                                       (latest, "workflow_id", 99), (latest, "head_branch", "fix/other"),
+                                       (jobs[0], "run_attempt", 1), (jobs[0], "conclusion", "skipped")):
+                with self.subTest(key=key, value=value), patch.dict(target, {key: value}), self.assertRaises(ValueError):
+                    preview.preflight()
+
     def test_paths_and_attribution(self):
         app = "apps/android/core-music/src/commonMain/Playback.kt"
         for path in (
@@ -210,6 +229,7 @@ class AndroidRelease(unittest.TestCase):
         event = "../event"
         Path(event).write_text("{}")
         run = dict(id=7, repository=dict(full_name=r.REPO), path=".github/workflows/android-preview.yml",
+                   head_repository=dict(full_name=r.REPO), status="completed",
                    head_branch="main", event="workflow_dispatch", conclusion="success", run_attempt=1,
                    head_sha=self.base)
         artifact = dict(id=8, workflow_run=dict(id=7), name=preview.NAME, expired=False)
@@ -234,10 +254,19 @@ class AndroidRelease(unittest.TestCase):
             self.prs[sha] = pr
             os.environ.update(GITHUB_SHA=sha, PREVIEW_BINDING=binding, ANDROID_PREVIEW_APPROVAL=binding)
             with patch.object(preview, "download", return_value=blob):
+                for suffix in ("", "@main", "@refs/heads/main", "@" + self.base):
+                    with self.subTest(suffix=suffix), patch.dict(run, path=run["path"] + suffix):
+                        self.assertEqual(preview.approved(), frozen)
+                for suffix in ("@", "@main@main", "@refs/tags/main", "@" + sha):
+                    with (self.subTest(suffix=suffix), patch.dict(run, path=run["path"] + suffix),
+                          self.assertRaises(ValueError)):
+                        preview.approved()
                 for target, key, value in [(pr, "body", pr["body"].replace("新增菜单", "新增功能")),
                                            (self.prs[self.base], "body", "## 用户更新说明\n- 合法中文"),
                                            (artifact, "id", 9), (artifact, "expired", True),
                                            (run, "conclusion", "failure"), (run, "head_branch", "other"),
+                                           (run, "head_repository", {"full_name": "other/repo"}),
+                                           (run, "status", "in_progress"), (run, "run_attempt", 2),
                                            (os.environ, "PREVIEW_BINDING", "7:9:"+binding[4:]),
                                            (os.environ, "ANDROID_PREVIEW_APPROVAL", "")]:
                     with patch.dict(target, {key: value}), self.assertRaises(ValueError):

@@ -1,0 +1,278 @@
+name: Apply one approved Android stage
+on:
+  workflow_call:
+    secrets:
+      DELIVERY_APP_KEY:
+        required: false
+      DELIVERY_STAGE_KEY:
+        required: false
+      ANDROID_PREVIEW_APPROVAL:
+        required: false
+      ECS_HOST:
+        required: false
+      ECS_SSH_KEY:
+        required: false
+    inputs:
+      stage:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
+      content:
+        type: string
+        required: true
+      grant:
+        type: string
+        required: true
+      preview:
+        type: string
+        required: false
+      artifact:
+        type: string
+        required: false
+      plain:
+        type: string
+        required: false
+      sealed:
+        type: string
+        required: false
+      resume:
+        type: string
+        required: false
+      receipt:
+        type: string
+        required: false
+    outputs:
+      receipt:
+        value: ${{ jobs.execute.outputs.receipt }}
+      tag:
+        value: ${{ jobs.execute.outputs.tag }}
+env:
+  DELIVERY_MODE: ${{ vars.DELIVERY_MODE }}
+  DELIVERY_SIGNERS: ${{ vars.DELIVERY_SIGNERS }}
+  DELIVERY_STOPPED: ${{ vars.DELIVERY_STOPPED }}
+  DELIVERY_REPLACEMENT: ${{ vars.DELIVERY_REPLACEMENT }}
+  DELIVERY_BOOTSTRAP: ${{ vars.DELIVERY_BOOTSTRAP }}
+  DELIVERY_MANUAL_ECS: ${{ vars.DELIVERY_MANUAL_ECS }}
+  DELIVERY_QUEUE_OBSERVE_ANCHOR: ${{ vars.DELIVERY_QUEUE_OBSERVE_ANCHOR }}
+  DELIVERY_QUEUE_MODE: ${{ vars.DELIVERY_QUEUE_MODE }}
+  DELIVERY_QUEUE_ANCHOR: ${{ vars.DELIVERY_QUEUE_ANCHOR }}
+  DELIVERY_APP_ID: ${{ vars.DELIVERY_APP_ID }}
+  ECS_HOST_KEY: ${{ vars.ECS_HOST_KEY }}
+  API_URL: ${{ vars.KIRASTREAM_API_URL }}
+  PREVIEW_BINDING: ${{ inputs.preview }}
+  DELIVERY_CONTENT: ${{ inputs.content }}
+
+jobs:
+  recheck:
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/delivery-current.yml
+    secrets:
+      DELIVERY_APP_KEY: ${{ secrets.DELIVERY_APP_KEY }}
+    with:
+      grant: ${{ inputs.grant }}
+      draft: ${{ inputs.stage == 'draft' }}
+      preview: ${{ inputs.preview }}
+
+  execute:
+    if: >-
+      github.repository == 'red060324/kirastream' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      vars.DELIVERY_MODE == 'merge' && vars.DELIVERY_QUEUE_ANCHOR != '' &&
+      inputs.grant != ''
+    environment: android-production
+    concurrency:
+      group: kirastream-android-release
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      receipt: ${{ steps.ota.outputs.receipt }}
+      tag: ${{ steps.confirmed.outputs.verified_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve original release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+        run: python3 -B .agents/scripts/release.py plan
+      - name: Check stage and immutable target
+        env:
+          STAGE: ${{ inputs.stage }}
+          TARGET: ${{ inputs.target }}
+          CURRENT: ${{ steps.plan.outputs.target }}
+          CONTENT: ${{ steps.plan.outputs.content }}
+          RESUME: ${{ steps.plan.outputs.resume }}
+          ARTIFACT: ${{ inputs.artifact }}
+        run: |
+          test -n "$TARGET" && test "$TARGET" = "$CURRENT" || exit 1
+          case "$STAGE" in
+            draft) [[ "$RESUME" != true && "$ARTIFACT" =~ ^[1-9][0-9]*$ ]] ;;
+            public) test "$RESUME" != true ;;
+            prepare|confirm) [[ "$RESUME" == true && "$CONTENT" == "$DELIVERY_CONTENT" ]] ;;
+            *) exit 1 ;;
+          esac
+      - name: Locate Android validation tools
+        run: |
+          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          test -x "$tools"
+          echo "BUILD_TOOLS=$(dirname "$tools")" >> "$GITHUB_ENV"
+          test -n "$API_URL"
+      - name: Download exact protected transfer
+        if: inputs.stage == 'draft'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ inputs.artifact }}
+          SEALED_SHA: ${{ inputs.sealed }}
+        run: python3 -B .agents/scripts/delivery_transfer.py android
+      - name: Recheck encrypted transfer and original SHA-256
+        if: inputs.stage == 'draft'
+        env:
+          DELIVERY_STAGE_KEY: ${{ secrets.DELIVERY_STAGE_KEY }}
+          SEALED_SHA: ${{ inputs.sealed }}
+          PLAIN_SHA: ${{ inputs.plain }}
+        run: node .agents/scripts/delivery_stage.mjs open android
+      - name: Ready for Reserve private draft
+        id: ready-create
+        if: inputs.stage == 'draft'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+        run: python3 -B .agents/scripts/release.py draft create
+      - name: Reserve private draft
+        if: inputs.stage == 'draft'
+        env:
+          READY_KEY: ${{ steps.ready-create.outputs.ready_key }}
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+        run: python3 -B .agents/scripts/delivery_submit.py create
+      - name: Ready for Attach original APK
+        id: ready-apk
+        if: inputs.stage == 'draft'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+        run: python3 -B .agents/scripts/release.py draft apk
+      - name: Attach original APK
+        if: inputs.stage == 'draft'
+        env:
+          READY_KEY: ${{ steps.ready-apk.outputs.ready_key }}
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+        run: python3 -B .agents/scripts/delivery_submit.py apk
+      - name: Ready for Attach original checksum
+        id: ready-checksum
+        if: inputs.stage == 'draft'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+        run: python3 -B .agents/scripts/release.py draft checksum
+      - name: Attach original checksum
+        if: inputs.stage == 'draft'
+        env:
+          READY_KEY: ${{ steps.ready-checksum.outputs.ready_key }}
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+        run: python3 -B .agents/scripts/delivery_submit.py checksum
+      - name: Ready for Attach original metadata
+        id: ready-metadata
+        if: inputs.stage == 'draft'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+        run: python3 -B .agents/scripts/release.py draft metadata
+      - name: Attach original metadata
+        if: inputs.stage == 'draft'
+        env:
+          READY_KEY: ${{ steps.ready-metadata.outputs.ready_key }}
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+        run: python3 -B .agents/scripts/delivery_submit.py metadata
+      - name: Ready for Verify immutable draft and publish
+        id: ready-public
+        if: inputs.stage == 'public'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+        run: python3 -B .agents/scripts/release.py public
+      - name: Verify immutable draft and publish
+        if: inputs.stage == 'public'
+        env:
+          READY_KEY: ${{ steps.ready-public.outputs.ready_key }}
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+        run: python3 -B .agents/scripts/delivery_submit.py public
+      - name: Verify public assets before OTA
+        if: inputs.stage == 'prepare' || inputs.stage == 'confirm'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+        run: python3 -B .agents/scripts/release.py verify
+      - name: Ready for Prepare OTA and check local API
+        id: ready-ota-prepare
+        if: inputs.stage == 'prepare'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          RESUME: ${{ inputs.resume }}
+        run: python3 -B .agents/scripts/ota_remote.py prepare
+      - name: Prepare OTA and check local API
+        if: inputs.stage == 'prepare'
+        id: ota
+        env:
+          READY_KEY: ${{ steps.ready-ota-prepare.outputs.ready_key }}
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+        run: python3 -B .agents/scripts/delivery_submit.py ota-prepare
+      - name: Check live API and update URL
+        if: inputs.stage == 'confirm'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+        run: python3 -B .agents/scripts/release.py health
+      - name: Ready for Confirm OTA after public and local checks
+        id: ready-ota-confirm
+        if: inputs.stage == 'confirm'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          OTA_RECEIPT: ${{ inputs.receipt }}
+        run: python3 -B .agents/scripts/ota_remote.py confirm
+      - name: Confirm OTA after public and local checks
+        if: inputs.stage == 'confirm'
+        id: confirmed
+        env:
+          READY_KEY: ${{ steps.ready-ota-confirm.outputs.ready_key }}
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+        run: python3 -B .agents/scripts/delivery_submit.py ota-confirm
+      - name: Report incomplete public release
+        if: failure() && (inputs.stage == 'prepare' || inputs.stage == 'confirm')
+        run: echo '制品已公开，核对更新信息。从原任务恢复，勿重新打标签。' >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove local candidates
+        if: always()
+        run: rm -f "$RUNNER_TEMP"/delivery-ready-* "$RUNNER_TEMP/release.apk" "$RUNNER_TEMP/android.sealed" KiraStream-android-v*.apk KiraStream-android-v*.apk.sha256 release.json

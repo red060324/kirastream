@@ -69,7 +69,7 @@ class RegistryHistory(unittest.TestCase):
 
     def make_page(self, attempt=1, producer="build-image", content=None):
         jobs = []
-        for i, (name, title) in enumerate((("build-image", image.WRITER), ("preflight", None))):
+        for i, (name, title) in enumerate(image.WRITERS.items()):
             job = dict(name=name, id=100+i, run_id=88, run_attempt=attempt, head_sha=A, status="completed",
                        conclusion="skipped", steps=[])
             if name == producer:
@@ -85,24 +85,43 @@ class RegistryHistory(unittest.TestCase):
         self.assertRegex(route, r"^actions/runs/88/attempts/\d+/jobs\?per_page=100$")
         return self.pages[int(route.split("/")[4])]
 
-    def test_strict_and_partial_attempts(self):
+    def test_strict_detached_and_partial_attempts(self):
         with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="1"):
             self.assertIsNone(image.prior_content())
             self.api.request.assert_not_called()
         self.assertEqual(image.prior_content(), self.digest)
+        self.pages[1] = self.make_page(producer="push-image")
+        self.assertEqual(image.prior_content(), self.digest)
         self.pages[2] = self.make_page(2, producer=None)
-        self.pages[2]["jobs"].pop(0)
+        self.pages[2]["jobs"].pop()
         self.pages[2]["total_count"] -= 1
         with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="3"):
             self.assertEqual(image.prior_content(), self.digest)
             self.pages[2] = self.make_page(2, content="9"*64)
             with self.assertRaises(ValueError):
                 image.prior_content()
-        self.pages[1]["jobs"][0]["steps"][-1]["conclusion"] = "skipped"
+        self.pages[1]["jobs"][1]["steps"][-1]["conclusion"] = "skipped"
         with patch.object(image, "skopeo") as remote, patch.object(release, "output") as output:
             image.restore()
             output.assert_called_once_with("restored", "false")
             remote.assert_not_called()
+
+    def test_explicit_revocation_precedes_push_unknown_is_pinned(self):
+        page = self.pages[1] = self.make_page(producer="push-image")
+        auth = dict(name="Authorize apply", number=5, status="completed", conclusion="failure")
+        guard = dict(page["jobs"][1], id=203, name="recheck-image / observe", steps=[auth])
+        page["jobs"].append(guard)
+        page["total_count"] += 1
+        self.assertIsNone(image.prior_content())
+        for obj, update in [(auth, dict(conclusion="cancelled")), (auth, dict(conclusion="success")),
+                            (guard, dict(steps=[])), (guard, dict(name="recheck-deploy / observe")),
+                            (page["jobs"][1]["steps"][-1], dict(conclusion="success"))]:
+            with patch.dict(obj, update):
+                self.assertEqual(image.prior_content(), self.digest)
+        with patch.dict(guard, run_attempt=2), self.assertRaises(ValueError):
+            image.prior_content()
+        with patch.dict(guard, steps=[auth, auth]), self.assertRaises(ValueError):
+            image.prior_content()
 
     def test_incomplete_attempt_cannot_be_rebuilt(self):
         def no_pin(jobs):

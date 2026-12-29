@@ -10,6 +10,7 @@ import ci_audit
 import ci_changes
 import ci_evidence
 import delivery as d
+import delivery_queue as queue
 from delivery import require
 from delivery_api import Api
 import release
@@ -38,7 +39,17 @@ def _tree_has_file(sha, rel_path):
     return bool(d.git("ls-tree", "--name-only", "-z", sha, "--", rel_path))
 
 
-def _job_failure_details(jobs, sha, expected_names):
+def _same_attempt(job, run):
+    return (ci_evidence.positive(job.get("run_id")) and job["run_id"] == run["id"]
+            and ci_evidence.positive(job.get("run_attempt")) and job["run_attempt"] == run["run_attempt"])
+
+
+def _jobs_passed(jobs, run, expected_names):
+    return (d.check_named_jobs(jobs, run["head_sha"], expected_names)
+            and all(_same_attempt(job, run) for job in jobs if job.get("name") in expected_names))
+
+
+def _job_failure_details(jobs, run, expected_names):
     details = []
     for name in expected_names:
         matches = [j for j in jobs if j.get("name") == name]
@@ -46,7 +57,8 @@ def _job_failure_details(jobs, sha, expected_names):
             details.append(f"{name} 缺失")
         for job in matches:
             reason = ("同名重复" if len(matches) > 1 else
-                      "提交不匹配" if job.get("head_sha") != sha else
+                      "提交不匹配" if job.get("head_sha") != run["head_sha"] else
+                      "运行或尝试不匹配" if not _same_attempt(job, run) else
                       "未完成" if job.get("status") != "completed" else
                       job.get("conclusion") or "无结果")
             if reason != "success":
@@ -87,12 +99,14 @@ def describe(branch, head, changed, data):
     return title, "\n".join(lines), "release:" + mode
 
 
-def latest_run(api, workflow, sha, event):
+def latest_run(api, workflow, sha, event, branch="main"):
     runs = api.pages(f"actions/workflows/{workflow}/runs?event={event}&head_sha={sha}", "workflow_runs")
-    return max((r for r in runs if r["head_sha"] == sha and r["event"] == event
-                and r["path"] == ".github/workflows/"+workflow
-                and r["head_repository"]["full_name"] == api.repo),
-               key=lambda r:r["id"], default=None)
+    # The endpoint already scopes the list. Filtering records first could
+    # revive an older success when the latest attempt cannot be verified.
+    run = ci_evidence.latest(runs)
+    if run and ci_evidence.valid_run(run, api.repo, workflow, event, branch, sha):
+        return run
+    return None
 
 
 def run_state(run):
@@ -117,8 +131,8 @@ def pr_ready(api, pr, changed=None):
             return "归档或能力复核失败，请刷新受信工具并按本次主干重新预览"
     if ci_changes.ROLLOUT != "shadow":
         return ci_evidence.pr_ready(api, pr, changed, _tree_has_file)
-    run = latest_run(api, "ci.yml", sha, "pull_request")
-    if not run or run["head_branch"] != pr["head"]["ref"]:
+    run = latest_run(api, "ci.yml", sha, "pull_request", pr["head"]["ref"])
+    if not run:
         return "等待 PR 检查"
     valid = any(p["number"] == pr["number"] and p["head"]["sha"] == sha
                 and p["base"]["sha"] == pr["base"]["sha"] for p in run["pull_requests"])
@@ -132,9 +146,9 @@ def pr_ready(api, pr, changed=None):
         return "等待当前 PR 和基线的检查"
     if run_state(run) == "等待":
         return "等待 PR 检查"
-    jobs = api.pages(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs")
-    if run_state(run) != "通过" or not d.check_jobs(jobs, sha):
-        details = _job_failure_details(jobs, sha, d.JOBS)
+    jobs = ci_evidence.jobs_for(api, run)
+    if run_state(run) != "通过" or not _jobs_passed(jobs, run, d.JOBS):
+        details = _job_failure_details(jobs, run, d.JOBS)
         return (f"PR 检查失败（运行 {run['id']}，第 {run['run_attempt']} 次，{run['conclusion']}）"
                 + "、".join(details))
     if info["ios_pr"]:
@@ -143,10 +157,10 @@ def pr_ready(api, pr, changed=None):
         except (subprocess.CalledProcessError, OSError):
             return "无法核对 PR 提交树中的 iOS 工作流，拒绝合入"
         if not has_workflow:
-            if d.check_named_jobs(jobs, sha, (d.IOS_JOB,)):
+            if _jobs_passed(jobs, run, (d.IOS_JOB,)):
                 return ""
             return "PR 删除了 .github/workflows/ci-ios.yml 且 ci.yml 未通过 iOS Native Gate，拒绝合入"
-        ios_run = latest_run(api, IOS_WORKFLOW, sha, "pull_request")
+        ios_run = latest_run(api, IOS_WORKFLOW, sha, "pull_request", pr["head"]["ref"])
         if not ios_run:
             if len(changed) > 300:
                 return ("PR 变更超过 300 文件且未找到对应的 ci-ios.yml 运行，"
@@ -155,15 +169,14 @@ def pr_ready(api, pr, changed=None):
         ios_valid = any(p["number"] == pr["number"] and p["head"]["sha"] == sha
                         and p["base"]["sha"] == pr["base"]["sha"] for p in ios_run["pull_requests"])
         ios_title = f"PR {pr['number']} {sha} {pr['base']['sha']}"
-        if (ios_run["head_branch"] != pr["head"]["ref"]
-                or ios_run["display_title"] != ios_title
+        if (ios_run["display_title"] != ios_title
                 or not ios_valid or ios_run["created_at"] < pr["created_at"]):
             return "等待当前 PR 和基线的 iOS 检查"
         if run_state(ios_run) == "等待":
             return "等待 iOS Native CI 检查"
-        ios_jobs = api.pages(f"actions/runs/{ios_run['id']}/attempts/{ios_run['run_attempt']}/jobs", "jobs")
-        if run_state(ios_run) != "通过" or not d.check_named_jobs(ios_jobs, sha, (d.IOS_JOB,)):
-            details = _job_failure_details(ios_jobs, sha, (d.IOS_JOB,))
+        ios_jobs = ci_evidence.jobs_for(api, ios_run)
+        if run_state(ios_run) != "通过" or not _jobs_passed(ios_jobs, ios_run, (d.IOS_JOB,)):
+            details = _job_failure_details(ios_jobs, ios_run, (d.IOS_JOB,))
             return (f"iOS Native CI 检查失败（运行 {ios_run['id']}，第 {ios_run['run_attempt']} 次，{ios_run['conclusion']}）"
                     + "、".join(details))
     return ""
@@ -174,6 +187,8 @@ class Controller:
         self.api = api
         self.call = api.request
         self.repo = api.repo
+        actions_token = os.environ.pop("DELIVERY_ACTIONS_READ_TOKEN", None)
+        self.actions_api = Api(self.repo, actions_token) if actions_token else None
         self.bot = os.environ["DELIVERY_BOT"] + "[bot]"
         self.maintainer = os.environ["DELIVERY_MAINTAINER"]
         require(re.fullmatch("[A-Za-z0-9-]+",self.maintainer), "通知对象错误")
@@ -202,12 +217,19 @@ class Controller:
             payload["title"] = "交付协调失败 "+sha[:9]
         self.call(path,"POST",payload)
 
-    def gate(self, sha, ok, reason):
+    def gate(self, sha, ok, reason, *, only_existing_success=False):
+        if ok:
+            # A cached check list can still show a green gate we just revoked.
+            return self.post_gate(sha, "success", reason)
         runs = self.api.pages(f"commits/{sha}/check-runs?check_name={quote(GATE)}","check_runs")
-        result = "success" if ok else "action_required"
         own = [x for x in runs if str(x["app"]["id"]) == os.environ["DELIVERY_APP_ID"]]
-        if own and own[0]["conclusion"] == result:
+        if only_existing_success and (not own or own[0]["conclusion"] != "success"):
             return
+        if own and own[0]["conclusion"] == "action_required":
+            return
+        self.post_gate(sha, "action_required", reason)
+
+    def post_gate(self, sha, result, reason):
         self.call("check-runs","POST",dict(name=GATE, head_sha=sha,status="completed",
                   conclusion=result,output=dict(title=reason,summary=reason)))
 
@@ -215,10 +237,8 @@ class Controller:
         status = run_state(run)
         if status != "通过":
             return status
-        jobs = self.api.pages(f"actions/runs/{run['id']}/jobs","jobs")
-        matches = [j for j in jobs if j.get("name") == required_job]
-        if len(matches) != 1 or (matches[0].get("head_sha") != self.base or
-                matches[0].get("status") != "completed" or matches[0].get("conclusion") != "success"):
+        jobs = ci_evidence.jobs_for(self.api, run)
+        if run.get("head_sha") != self.base or not _jobs_passed(jobs, run, (required_job,)):
             return "未实际完成"
         return status
 
@@ -263,8 +283,14 @@ class Controller:
         pr = next((p for p in same if p["state"] == "open"), None)
         if not pr and same:
             return
-        if pr and ((pr.get("user") or {}).get("login") != self.bot or pr["draft"] or pr["head"]["sha"] != sha):
+        if pr and ((pr.get("user") or {}).get("login") != self.bot or pr["head"]["sha"] != sha):
             return
+        if pr:
+            # A green authorization belongs to the previous merge request, not
+            # to the head forever. Invalidate it before any wait or early exit.
+            self.gate(sha, False, "重新核对当前主干、授权和最新检查", only_existing_success=True)
+            if pr["draft"]:
+                return
         root = d.git("merge-base",self.base,sha)
         changed = d.paths(root,sha)
         if not changed:
@@ -324,7 +350,13 @@ class Controller:
                 else:
                     stop(result+"，请修复后推送或重跑完整检查")
             return
-        if not settled and not replacement_allowed(self.base,sha):
+        ledger = getattr(self, "ledger", None)
+        if ledger is not None:
+            if not ledger.room(data):
+                return stop("交付历史或调用预算不足，核清未结任务后由维护者确认新起点")
+            if not ledger.candidate(sha, data, changed):
+                return stop("仍有相关生产任务、手工写入或历史证据缺口，等待核实")
+        elif not settled and not replacement_allowed(self.base,sha):
             return stop("前一单未完成，核对主干交付状态")
         try:
             d.preview(data,self.repo,self.signers,sha)
@@ -344,16 +376,44 @@ class Controller:
             d.preview(data,self.repo,self.signers,sha)
         except ValueError:
             return stop("版本或说明已过期，请核对基线并重签")
-        self.gate(sha,True,"授权与检查通过")
+        if ledger is not None:
+            try:
+                if not queue.final_candidate(self, ledger, sha, data, changed):
+                    return stop("核对时前序交付或主干变化，须重查")
+                final = self.call(f"pulls/{n}")
+                if (final["state"] != "open" or final.get("draft") or final.get("mergeable") is not True
+                        or final["body"] != body or final["head"]["sha"] != sha
+                        or final["head"]["ref"] != branch or final["head"]["repo"]["full_name"] != self.repo
+                        or final["base"]["ref"] != "main" or final["base"]["sha"] != self.base
+                        or final["base"]["repo"]["full_name"] != self.repo
+                        or [x["name"] for x in final["labels"] if x["name"].startswith("release:")] != [label]
+                        or pr_ready(self.api, final, changed) or not self.call("branches/main")["protected"]):
+                    return stop("合入条件已变化，等待重新校验")
+                d.preview(data, self.repo, self.signers, sha)
+                if self.call("commits/main")["sha"] != self.base:
+                    return stop("主干变化，重新核准")
+            except (RuntimeError, ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+                return stop("实时许可或任务链无法核实，继续等待")
         try:
+            self.gate(sha,True,"授权与检查通过")
+            self.merge_attempted = True
             merged = self.call(f"pulls/{n}/merge","PUT",dict(sha=sha,merge_method="merge"))
-            require(merged["merged"], "未合入")
-        except RuntimeError:
-            current = self.call(f"pulls/{n}")
-            if not current["merged"]:
-                if current["head"]["sha"] != sha:
-                    return stop("合入请求期间提交已变化，等待重新校验")
+            require(merged["merged"] is True, "未合入")
+        except (RuntimeError, HTTPException, ValueError, TypeError, KeyError, OSError):
+            # A lost response may already have committed the merge. Never
+            # retry the PUT here or rely on a possibly stale list of checks.
+            try:
+                current = self.call(f"pulls/{n}")
+                if current["merged"] is True and current["head"]["sha"] == sha:
+                    return True
+                reason = ("合入请求期间提交已变化，等待重新校验" if current["head"]["sha"] != sha
+                          else "合入未确认，撤回本次授权检查，等待重新校验")
+            except (RuntimeError, HTTPException, ValueError, TypeError, KeyError, OSError):
+                self.post_gate(sha, "action_required", "合入结果未知，须核对原 PR 和当前主干")
                 raise
+            self.post_gate(sha, "action_required", reason)
+            self.notify(n, sha, reason)
+            return False
         return True
 
     def check_async_ios_main(self):
@@ -367,40 +427,24 @@ class Controller:
             res = self.call(f"actions/workflows/{IOS_WORKFLOW}/runs?event=push&branch=main&per_page=20")
             if not isinstance(res, dict) or not isinstance(res.get("workflow_runs"), list):
                 raise ValueError("unexpected workflow_runs payload")
-            runs = []
+            by_sha = {}
             for run in res["workflow_runs"]:
-                require(isinstance(run, dict), "unexpected workflow run")
-                repo = run.get("head_repository")
-                if (run.get("path") != IOS_WORKFLOW_PATH or run.get("event") != "push"
-                        or run.get("head_branch") != "main" or run.get("status") != "completed"
-                        or not isinstance(repo, dict) or repo.get("full_name") != self.repo):
-                    continue
-                require(isinstance(run.get("head_sha"), str) and all(
-                    type(run.get(field)) is int and run[field] > 0 for field in ("id", "run_attempt")
-                ), "invalid iOS run identity")
-                runs.append(run)
-            if not runs:
+                require(isinstance(run, dict) and isinstance(run.get("head_sha"), str),
+                        "unexpected workflow run")
+                by_sha.setdefault(run["head_sha"], []).append(run)
+            if not by_sha:
                 return
-            ancestors = [s for s in d.git("rev-list", "--first-parent", "-n", "100", self.base).splitlines() if s]
-            rank = {sha: idx for idx, sha in enumerate(ancestors)}
-            latest_by_sha = {}
-            for run in runs:
-                head_sha = run.get("head_sha")
-                if head_sha not in rank:
-                    continue
-                key = (run["id"], run["run_attempt"])
-                prev = latest_by_sha.get(head_sha)
-                if prev is None or key > (prev["id"], prev["run_attempt"]):
-                    latest_by_sha[head_sha] = run
-            if not latest_by_sha:
+            ancestors = d.git("rev-list", "--first-parent", "-n", "100", self.base).splitlines()
+            newest_sha = next((sha for sha in ancestors if sha in by_sha), None)
+            if not newest_sha:
                 return
-            newest_sha = min(latest_by_sha, key=lambda s: rank[s])
-            latest = latest_by_sha[newest_sha]
+            latest = ci_evidence.latest(by_sha[newest_sha])
+            if (not ci_evidence.valid_run(latest, self.repo, IOS_WORKFLOW, "push", "main", newest_sha)
+                    or latest.get("status") != "completed"):
+                return
             attempt = latest["run_attempt"]
-            jobs = self.api.pages(f"actions/runs/{latest['id']}/attempts/{attempt}/jobs", "jobs")
-            require(isinstance(jobs, list) and all(isinstance(job, dict) for job in jobs),
-                    "unexpected iOS jobs payload")
-            if latest.get("conclusion") == "success" and d.check_named_jobs(jobs, newest_sha, (d.IOS_JOB,)):
+            jobs = ci_evidence.jobs_for(self.api, latest)
+            if latest.get("conclusion") == "success" and _jobs_passed(jobs, latest, (d.IOS_JOB,)):
                 return
             pr = release.merged_pr(newest_sha)
             target = None
@@ -419,13 +463,15 @@ class Controller:
 
     def run(self):
         require(re.fullmatch("[a-f0-9]{40}",os.getenv("DELIVERY_BOOTSTRAP","")), "缺少启用基线")
+        self.check_async_ios_main()
         try:
-            done = self.settled()
+            self.ledger = queue.plan_controller(self)
+            done = self.settled() if self.ledger is None else self.ledger.clear
         except Exception:
             self.notify(None,self.base,"主干状态核验失败，请核对发布、部署及修复许可")
             raise
-        self.check_async_ios_main()
         errors = []
+        self.merge_attempted = False
         existing = json.loads(os.environ["DELIVERY_EXISTING"])
         require(isinstance(existing,dict), "启用前分支快照无效")
         for b in self.api.pages("branches"):
@@ -450,6 +496,9 @@ class Controller:
                 print("::error::",sha,type(exc).__name__)
                 self.notify(None,sha,"交付协调失败，请查看 Actions 并核对权限、基线及版本")
                 errors.append(sha)
+            if self.merge_attempted:
+                # A timed-out PUT can still complete. Rebuild on the next pass.
+                break
         require(not errors,"交付协调失败")
 
 
@@ -460,6 +509,7 @@ def replacement_allowed(base, head):
 
 
 if __name__ == "__main__":
+    queue.take_control_key()
     repo = os.environ["GITHUB_REPOSITORY"]
     require(repo == release.REPO and os.environ["GITHUB_REF"] == "refs/heads/main", "非生产主干")
     Controller(Api(repo, os.environ["GH_TOKEN"])).run()

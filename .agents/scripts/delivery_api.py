@@ -20,6 +20,7 @@ class Api:
             raise ValueError("Invalid token")
         self.repo = repo
         self._token = token
+        self.remaining = None
         self._base = f"https://api.github.com/repos/{repo}/"
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
@@ -43,8 +44,13 @@ class Api:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json; charset=utf-8"
         req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
+        self.remaining = None
         try:
             with self._opener.open(req, timeout=20) as resp:
+                headers = resp.headers
+                left = headers.get("X-RateLimit-Remaining", "")
+                if headers.get("X-RateLimit-Resource") == "core" and re.fullmatch("[0-9]{1,10}", left):
+                    self.remaining = int(left)
                 status = getattr(resp, "status", resp.getcode())
                 raw = resp.read()
                 if status == 204 or not raw:

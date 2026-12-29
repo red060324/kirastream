@@ -47,8 +47,16 @@ jobs:
       - name: Reconcile from trusted main
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          DELIVERY_ACTIONS_READ_TOKEN: ${{ github.token }}
           DELIVERY_BOT: ${{ steps.app.outputs.app-slug }}
           DELIVERY_APP_ID: ${{ vars.DELIVERY_APP_ID }}
+          DELIVERY_QUEUE_OBSERVE_ANCHOR: ${{ vars.DELIVERY_QUEUE_OBSERVE_ANCHOR }}
+          ECS_HOST_KEY: ${{ vars.ECS_HOST_KEY }}
+          API_URL: ${{ vars.KIRASTREAM_API_URL }}
+          DELIVERY_QUEUE_MODE: ${{ vars.DELIVERY_QUEUE_MODE }}
+          DELIVERY_QUEUE_ANCHOR: ${{ vars.DELIVERY_QUEUE_ANCHOR }}
+          DELIVERY_MANUAL_ECS: ${{ vars.DELIVERY_MANUAL_ECS }}
+          DELIVERY_APP_KEY: ${{ (vars.DELIVERY_QUEUE_MODE == 'isolate' || vars.DELIVERY_QUEUE_MODE == 'drain' || vars.DELIVERY_QUEUE_ANCHOR != '') && secrets.DELIVERY_APP_KEY || '' }}
           DELIVERY_SIGNERS: ${{ vars.DELIVERY_SIGNERS }}
           DELIVERY_BOOTSTRAP: ${{ vars.DELIVERY_BOOTSTRAP }}
           DELIVERY_MAINTAINER: ${{ vars.DELIVERY_MAINTAINER }}

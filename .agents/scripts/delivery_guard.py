@@ -1,7 +1,8 @@
 """Main-only preflight before requesting a production environment."""
 import os
 import sys
-import re
+import delivery_queue as queue
+import delivery_origin as origin
 import time
 import delivery as d
 import release
@@ -11,6 +12,10 @@ from delivery import require
 
 
 def guard(kind):
+    policy = queue.Policy.read()
+    if policy.enforced:
+        require(kind == "android", "生产写入必须使用单阶段许可")
+        return origin.read_plan(origin.client(), policy)
     env = os.environ
     sha = env["GITHUB_SHA"]
     d.require(env["GITHUB_REPOSITORY"] == release.REPO and env["DELIVERY_MODE"]=="merge", "交付未启用")
@@ -35,69 +40,30 @@ def guard(kind):
     return data
 
 
-STAGES = {"ecs-push", "ecs-deploy", "draft", "public", "ota-prepare", "ota-recover", "ota-confirm"}
-HASH = re.compile("[0-9a-f]{64}")
-
-
-def lane_for(stage):
-    require(stage in STAGES, "未知生产阶段")
-    return "ecs" if stage.startswith("ecs-") else "android"
-
-
-def validate_target(stage, target, approved):
-    """Match the actual side effect to the original, still applicable intent."""
-    if lane_for(stage) == "ecs":
-        require(actions.DIGEST.fullmatch(target) and (approved is None or approved["deploy"]), "镜像未绑定")
-        return
-    parsed = release.parse_android_tag(target)
-    require(parsed and parsed[1], "Android 目标无效")
-    published = stage.startswith("ota-")
-    if approved is not None:
-        require(approved["policy"] != "skip" and target == release.android_tag(approved["version"]),
-                "未授权版本")
-        if not published:
-            d.preview(approved, release.REPO, os.environ["DELIVERY_SIGNERS"], os.environ["GITHUB_SHA"])
-    if published:
-        require(release.latest() == target, "公开版本已变化")
-    data = ota.parse(release.PLAN.read_bytes())
-    require(data["sha"] == os.environ["GITHUB_SHA"] and release.resolve_release_tag(data)[0] == target
-            and HASH.fullmatch(data["sha256"]) and data["text"] == "；".join(data["changes"]),
-            "本地计划与实际版本不符")
-    if approved is not None:
-        require(data["previous"] == approved["previous"] and data["code"] == approved["code"]
-                and d.digest(data["changes"]) == approved["aggregate"], "实际制品与授权不符")
-    else:
-        import android_preview
-        frozen, resume = android_preview.resolve()
-        require(resume is published and all(data.get(k) == v for k, v in frozen.items()),
-                "手工预览已变化")
-    if not published:
-        require(release.latest() == data["previous"], "发布基线已变化")
-    else:
-        require(release.metadata(target, published_sha=data["sha"]) == data, "公开制品已变化")
-
-
-def match_image(current, digest, image_id):
-    from ota_deploy import pinned
-    require(current and pinned(current["image"]).endswith("@" + digest)
-            and current["imageId"] == image_id, "当前 API 主机不是该次合入核验过的镜像")
-
-
 def before_write(stage, target, *, request="apply", installed=None, payload=None):
-    """Recheck the original signed merge or manual approval immediately before a write."""
+    """Return True for an immediate strict write. Queue work always needs a separate submit step."""
+    from delivery_permit import prepare, lane_for, validate_target
     lane = lane_for(stage)
+    policy = queue.Policy.read()
+    if policy.enforced:
+        from delivery_submit import stage_request
+        proof = prepare(policy, stage, target, request=request, installed=installed)
+        stage_request(proof, request, payload)
+        return False
+    d.require(not os.environ.get("DELIVERY_GRANT"), "不可降级使用队列授权")
     approved = None
     if lane == "android" and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
         import android_preview
         android_preview.preflight()
     else:
         approved = guard(lane)
-    validate_target(stage, target, approved)
+    validate_target(stage, target, approved, writer=True)
     if lane == "android":
         sha = os.environ["GITHUB_SHA"]
         if d.needs_ecs(d.paths(sha + "^1", sha)):
             image, image_id = wait_for_ecs(actions.client(), sha, attempts=1)
             if stage.startswith("ota-"):
+                from delivery_permit import match_image
                 match_image(installed, image, image_id)
     if stage in ("draft", "public"):
         release.validate_operation(stage, request, target, payload)
@@ -127,19 +93,47 @@ def wait_for_ecs(api, sha, attempts=90):
     raise ValueError("仍在等待同次合入的部署和健康证明")
 
 
-if __name__ == "__main__":
-    if sys.argv[1] == "dependencies":
-        sha = os.environ["GITHUB_SHA"]
-        d.require(actions.SHA.fullmatch(sha) and d.git("rev-parse", "HEAD") == sha, "部署检查提交不符")
-        if d.needs_ecs(d.paths(sha + "^1", sha)):
-            wait_for_ecs(actions.client(), sha)
-    elif sys.argv[1] == "android" and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+def wait_for_preflight(api, sha, attempts=90):
+    """ECS may build while CI runs. Never wait for the Android writer, which needs ECS."""
+    for attempt in range(attempts):
+        run = queue.checked_run(api, queue.CI, sha)
+        if (all(run.passed(n) for n in (*d.JOBS, queue.PRE)) and
+                (run.success or run.known_failure(queue.ANDROID_WRITERS, queue.ANDROID_GATES, False))):
+            return
+        d.require(run.status != "completed", "主干检查或 Android 预检未通过")
+        if attempt + 1 < attempts:
+            time.sleep(10)
+    raise ValueError("仍在等待主干检查及发布预检")
+
+
+def schedule(kind):
+    policy = queue.Policy.read()
+    release.output("isolated", "true" if policy.enforced else "false")
+    if kind == "android" and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
         import android_preview
         android_preview.preflight()
+        if policy.enforced:
+            origin.verify(origin.client(), policy, kind, scheduling=True)
         release.output("ship", "true")
-    elif (sys.argv[1] == "android" and os.environ["GITHUB_EVENT_NAME"] == "push"
-          and not any(line.startswith(d.PREFIX) for line in
-                      d.git("show", "-s", "--format=%B", "HEAD^2").splitlines())):
+    elif (kind == "android" and os.environ["GITHUB_EVENT_NAME"] == "push" and
+          not any(line.startswith(d.PREFIX) for line in
+                  d.git("show", "-s", "--format=%B", "HEAD^2").splitlines())):
         release.summary("无签署记录，跳过自动发布")
+    elif policy.enforced:
+        _, row = origin.verify(origin.client(), policy, kind, scheduling=True, allow_skip=True)
+        if kind == "android" and "android" in row.targets:
+            release.output("ship", "true")
     else:
-        guard(sys.argv[1])
+        guard(kind)
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "core":
+        wait_for_preflight(origin.client(), os.environ["GITHUB_SHA"])
+    elif sys.argv[1] == "dependencies":
+        sha = os.environ["GITHUB_SHA"]
+        d.require(queue.SHA.fullmatch(sha) and d.git("rev-parse", "HEAD") == sha, "部署检查提交不符")
+        if d.needs_ecs(d.paths(sha + "^1", sha)):
+            wait_for_ecs(actions.client(), sha)
+    else:
+        schedule(sys.argv[1])
