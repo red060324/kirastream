@@ -83,7 +83,9 @@ class Impact(unittest.TestCase):
                 self.check([path], expected)
         self.check(["apps/admin/src/app.tsx", "services/api/db.go"], "go ts")
         self.check(["apps/android/desktop-windows/src/main/Main.kt"], "go ts windows", "push")
-        self.assertIn("Web", str(ci.impact(["apps/web/src/App.tsx"], PR)["blocked"]))
+        self.check(["apps/web/src/App.tsx"], "ts")
+        self.check(["apps/web/package.json"], "ts")
+        self.check(["apps/web/Dockerfile"], "ts")
         self.assertTrue(ci.impact([".github/workflows/ci-unregistered.yml"], PR)["unknown_paths"])
 
     def test_v2b_unknown_roots_cannot_hide_under_document_extensions(self):

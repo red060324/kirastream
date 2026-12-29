@@ -40,8 +40,8 @@ BUILD_INPUTS = {
     "core-anime/build.gradle.kts": "08684346f083c776b3a659034f55ac0d104b2931",
     "core-common/build.gradle.kts": "87e06465240761435fc5ae69e2c9a65b091208cf",
     "core-music/build.gradle.kts": "357edeb7787f86810b6a4cf2594834f87373e9c8",
-    "desktop-macos/build.gradle.kts": "4abb7bf04d1a9efcb4fdb758bd5861d932fc5575",
-    "desktop-shared/build.gradle.kts": "db84a8208a00fafdba0d652caee3abe06c8a374b",
+    "desktop-macos/build.gradle.kts": "f73eaa25f75c7f994a8a744671a28ad2c53b1868",
+    "desktop-shared/build.gradle.kts": "4d13902e7110d87bc1556ff18dd117bdf9a44ab7",
     "desktop-windows/build.gradle.kts": "25859b182c4e96b24c70199bcdcd339672a287ef",
     "shared-ios/build.gradle.kts": "1612f36cd4f078845f9f2a1d489eca2778adfb94",
 }

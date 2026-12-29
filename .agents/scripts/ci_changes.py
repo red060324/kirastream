@@ -108,7 +108,7 @@ KNOWN_OTHER_PATHS = (
     "docs/**",
     "specs/**",
     "apps/admin/**",
-    "apps/web/README.md",
+    "apps/web/**",
     "apps/android/*.md",
     "apps/android/*.rst",
     *(f"apps/android/{module}/*.{ext}" for module in graph.CORE for ext in ("md", "rst")),
@@ -289,13 +289,9 @@ def impact(paths, event, *, drift=False):
             blocked.add("register contract consumers and iOS paths")
         elif path.startswith("services/api/"):
             add(("go",), "services/api")
-        elif path.startswith(("apps/admin/", "packages/shared-types/")) or _matches_any(
+        elif path.startswith(("apps/admin/", "apps/web/", "packages/shared-types/")) or _matches_any(
                 path, ("package.json", "package-lock.json", "tsconfig.json", "tsconfig.*.json")):
             add(("ts",), "npm workspaces")
-        elif path.startswith("apps/web/"):
-            if not path.endswith((".md", ".rst")):
-                add(("ts",), "Web input")
-                blocked.add("Web has no verified workspace test target")
         elif path.startswith("apps/ios/"):
             add(("ios",), "iOS application")
         elif path.startswith("apps/android/"):
@@ -460,7 +456,7 @@ def detect_ci(env=None):
             action = "run during rollout"
         lines.append("- " + name + " " + action + " · " + "; ".join(reasons))
     if "ts" in scheduled:
-        lines.append("TS covers admin and shared-types. Web has no registered test suite.")
+        lines.append("TS covers shared-types, admin, and web workspaces.")
     if plan["blocked"]:
         lines.append("Blocked: " + ", ".join(plan["blocked"]))
     return {

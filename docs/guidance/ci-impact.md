@@ -6,7 +6,7 @@
 |---|---|---|
 | 普通文档、Spec 记录 | 无 | Go、TS |
 | `services/api/**` | Go vet 和 race | TS |
-| `packages/shared-types/**`、`apps/admin/**`、根 npm 清单或锁文件、TS 配置 | TS 工作区类型和测试 | Go。`apps/web` 尚无独立工作区套件，Web 实现变化会报缺并停止 |
+| `packages/shared-types/**`、`apps/admin/**`、`apps/web/**`、根 npm 清单或锁文件、TS 配置 | TS 工作区类型和测试 | Go |
 | `docs/api/openapi.yaml`、共享品牌生成输入 | Go、TS、Android、iOS、Windows、macOS | 同一组。契约删除、移出也按旧路径判定 |
 | Android 应用源或核心 `androidMain` | Android | Go、TS |
 | iOS 应用、`shared-ios`、核心 iOS / Apple / Native 源集 | iOS | Go、TS |
