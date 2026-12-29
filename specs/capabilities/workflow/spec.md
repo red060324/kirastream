@@ -132,3 +132,34 @@ Android 用户更新说明只含客户端影响的中文内容，签署、预览
 - 正常 | 模拟受管 PR 分别触及 (a) 纯 Android+`commonMain` 路径（`ios_pr=False`）与 (b) `apps/ios/Sources/App/AnimeViews.swift` 路径（`ios_pr=True`），采用穿透真实 `ci_changes.classify()` 的夹具、实渲染 `ci-ios.yml` `run-name` 模板并严格区分 `attempts/{n}/jobs` 路由，同时校验 `ci-ios.yml` 实际 YAML `paths` 与 `ci_changes` 常量表 | 依次执行 `delivery_controller` 协调（`ci-ios.yml` 缺失/运行中 -> 失败 -> 重试成功）与纯标准库 YAML/Python 路径集合等价及变异测试 | 1) `ios_pr=False` 时零访问 `ci-ios.yml`，`ci.yml` 通过即合入；2) `ios_pr=True` 时缺失/运行中返回「等待」零失败通知，失败立即 `stop()` 带数值 job ID 阻断合并，重试成功后自动合入；3) `ci-ios.yml` 实渲染 `run-name` 精准通过 `pr_ready()`（加 1 个尾随空格被拦）；4) `on.pull_request.paths` == `IOS_PR_PATHS` 且 `on.push.paths` == `IOS_PUSH_PATHS`（注释条目或移错键变异必失败）
 - 失败 | 在受管 PR 场景下注入 9 类故障/攻击/回退样本：1) `unknown_paths` 非空（同时覆盖 `ios_pr=False` 与 `ios_pr=True`，含 `@team`/`<tag>` 异常路径字符）；2) 301 文件命中 `ios_pr`（分别测：无 `ci-ios.yml` 运行 -> `stop()`、有失败/伪造 `ci-ios.yml` 运行 -> `stop()`、有合法通过 `ci-ios.yml` 运行 -> 放行；另对照 300 文件无运行 -> 等待、301 文件 `ios_pr=False` -> 放行）；3) 伪造 `head_repository`/`path`/`head_branch`/`pull_requests`（错 PR/错 base/空）/`workflow_dispatch` 或 `push` 诱饵；4) `display_title` 错配或 `created_at < pr.created_at`；5) `ci-ios.yml` 作业缺失/同名重复/错 SHA/`skipped`/`cancelled`/`failure`；6) attempt 1 成功但 attempt 2 失败（验证查 `attempts/2/jobs` 而非裸 `/jobs`）；7) `reconcile()` 首次通过但终检 `L277` 翻红的 TOCTOU；8) 单 PR 安全回退（PR 头树已删 `ci-ios.yml` 且 `ci.yml` 通过 `d.IOS_JOB` -> 放行）；9) 恶意/残缺删除 `ci-ios.yml`（头树已删但 `ci.yml` 未通过 `d.IOS_JOB` -> 非等待 `stop()`） | 运行 `delivery_controller.py` 离线对抗单元测试 | 1)、2 缺运行、9) 均立即返回不含误导「重跑」后缀的独立非「等待」错误，路径经脱敏零 `@`/`<`，触发 `gate(sha, False)` + `notify()`；2 失败/伪造、3)–7) 全部阻断合入（`merged == []`）；8) 合法单 PR `git revert` 成功放行合入
 - 边界 | 主干合入 `M1`，`ci.yml` 通过（含 `publish / preflight`），模拟 `ci-ios.yml` `push: main`：`in_progress`、`failure`（含 attempt 1 成功 / attempt 2 失败）、非祖先/跨仓/错路径诱饵、旧提交 `M1(id=200, fail)` 早于后继新提交 `M2(id=199, ok)` 的拓扑乱序、非 iOS 新提交 `M1b` 推进主干但 `M1` 仍为最近失败提交、`merged_pr=None` 兜底建去重 Issue、以及瞬时 API 抛错；另对 `.github/workflows/delivery.yml` 验证 `jobs.coordinate.concurrency` 下沉与 10 组 `coordinate.if` 真值表 | 运行 `Controller.settled()`、`Controller.check_async_ios_main()`、`Controller.run()` 与 `delivery.yml` 真值表契约测试 | `settled()` 在 `ci-ios.yml` `in_progress`/`failure` 下均返回 `True`；`check_async_ios_main()` 走单页 `api.request(...per_page=20)`、`in_progress`/非祖先/跨仓/错路径 0 告警、按 `rev-list --first-parent` 拓扑序使 `M2(ok)` 覆盖旧 `M1(id=200, fail)` 0 告警、attempt 2 失败准确发 1 次去重告警（`M1b` 推进与多次轮询不刷屏）、`merged_pr=None` 建去重 Issue、瞬时 API 异常仅打 warning 且 `Controller.run()` 仍正常合入就绪 PR；`delivery.yml` 并发组位于作业级且 10 组事件真值表全部准确
+
+### workflow.project-status
+按需展示本仓登记工作区、端或任务、取样时段、基线、独有与本地改动。逐项保留研究、活动、归档及报告证据，主干基线的活动任务即使没有分支增量也按项目去重可见。区分确认阻塞、待核实和已知进展。标出下一核实方与动作、证据定位和未覆盖项，未知不猜测。
+- 正常 | 同仓有未推草稿、仅调研和多项归档并存的活动任务 | 查总览 | 按树对账，分项列阶段、证据和核实方，保留报告阻塞原有时点。无分支差异的主干活动材料也能找到
+- 边界 | 旧干净工作区、分离头、锁定项、无可识别任务的本地改动同在 | 查总览 | 每树有去向，无独有改动与无证据分开，未知归属不猜
+- 失败 | 局部材料损坏、工作树不可达或找不到基线 | 查总览并在恢复后重试 | 保留可读项和本地改动，指出缺口，重试可恢复，不把覆盖不足当作空项目
+
+### workflow.project-pr-evidence
+总览分别列示可对应的同仓 PR、技术检查、交付检查、合入事实和本地差异。按分支、提交、适用基线和运行版本核对。过期、不全、歧义和查询失败明示，不推断签署、许可及可交付性。
+- 正常 | 开放 PR 有技术成功和要求处理的交付检查，另一 PR 已合入 | 核对同仓记录 | 状态分列，当前 PR 不可合并的明确证据只阻塞该 PR，已合入项的本地后续改动仍可见，无授权断言
+- 边界 | 旧基线绿灯、同名分支、旧尝试成功或一项检查缺失 | 对照当前头和远端主干 | 不沿用过期结论，不串 PR，不把缺项当成功或拒绝
+- 失败 | GitHub 不可用、返回空值、分页不足或查询途中版本改变 | 请求检查记录 | 只对受影响的部分标未知及原因，仍有本地结果，重试不拼接旧响应
+
+### workflow.parallel-overlap
+按每项自己的起点区分任务与主干、任务与任务。分列路径重叠、规则编号及可复核的单文件文本结果，标出未知和受限的比较。总览的关联能在同一证据版本的详情中定位，重查时可辨别版本变化。
+- 正常 | 两任务共同改文件，规则集合不同，另有相同规则的不同改写 | 从摘要查详情 | 同一组版本与位置可追，文本冲突、干净、规则重叠独立显示
+- 边界 | 两树起点不同，其中一项随后合入主干 | 按两个时点比较 | 排除纯基线漂移，合入的交集转为主干对照，不双算旧任务，不漏仍在主干的活动记录
+- 失败 | 工作副本未提交、改名、删除、非文本、祖先或解析不可靠 | 核对重叠 | 保留可确认路径或意图，未演练与文本冲突、可干净合并分开
+
+### workflow.workspace-dependencies
+从有依据的共享模块关系或明确文件引用定位消费任务与提供方。列出方向、需求条件、双方版本、是否包含相关变更及核实方。证据不足时保留疑点，文件或模块关联不能单独判定阻塞或解除。
+- 正常 | 消费草稿明确引用另一任务删除的唯一共享文件 | 展开关联 | 定位引用和删除证据、所需条件、消费版本与核实任务，提示核实，无硬顺序
+- 边界 | 确认模块关系，提供方先通过检查，随后被消费端纳入或撤销 | 复查双方 | 分别说明提交可达与目标内容是否一致。撤销、局部改写和证据不足均不宣称可用
+- 保留 | 重名、含糊描述、仅同路径或已无活动消费任务 | 检查关联 | 不猜目标或先后，未知有解释，既有未解决冲突不会被提示覆盖
+
+### workflow.project-read-boundary
+两个入口按次只读取必要证据。隔离不可信输入、不可访问项及采样中变化，保留其他可用结果。保护本地内容，支持取消退出和重新查询，不执行其他工作区代码，不写回、不改变原有检查、分支与交付流程。
+- 保留 | 存在未提交材料、现有分支与检查配置 | 运行两个入口 | 无外发本地内容、写回和隐式刷新，既有检查与控制器行为保持
+- 失败 | 不可信路径、跨树代码、超限输入、锁定或超时 | 查项目 | 不执行或跟随不可信内容，错误脱敏，可用项继续显示
+- 边界 | 取样间发生换头、同路径改写或失去登记 | 再次核对采样身份 | 关联一起失效，指出需重查，不能把两版证据拼成结论
+- 失败 | 全仓入口不可读或用户中途取消 | 结束运行 | 明确未完成，非零退出，回收进程，无遗留写入，下一次可重查
