@@ -10,6 +10,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.red060324.kirastream.data.local.DeviceSettingsStore
 import io.github.red060324.kirastream.data.rule.*
+import io.github.red060324.kirastream.diagnostics.Measurement
+import io.github.red060324.kirastream.diagnostics.afterContentDraw
 import kotlinx.coroutines.launch
 
 
@@ -19,6 +21,7 @@ fun RuleOnboardingScreen(
     settingsStore: DeviceSettingsStore,
     ruleStore: KazumiRuleStore,
     ruleEngine: KazumiRuleEngine,
+    startup: Measurement? = null,
     onCompleted: () -> Unit,
     onOpenRuleManager: () -> Unit,
 ) {
@@ -118,7 +121,7 @@ fun RuleOnboardingScreen(
             LaunchedEffect(busy, message) {
                 if (!busy && message.isNotEmpty()) scroll.scrollTo(0)
             }
-            Column(Modifier.safeDrawingPadding().verticalScroll(scroll).padding(24.dp),
+            Column(Modifier.afterContentDraw(startup).safeDrawingPadding().verticalScroll(scroll).padding(24.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text(if (choosing) "2 / 2" else "1 / 2", color = MaterialTheme.colorScheme.primary)
                 Text(if (choosing) "选择来源" else "添加播放来源", style = MaterialTheme.typography.headlineMedium)

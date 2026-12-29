@@ -90,6 +90,8 @@ import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.data.update.AppUpdater
 import io.github.red060324.kirastream.data.update.OtaUpdateState
+import io.github.red060324.kirastream.diagnostics.FeatureTimingPanel
+import io.github.red060324.kirastream.diagnostics.FeatureTimings
 import io.github.red060324.kirastream.ui.designsystem.KiraPreferenceGroupHeader
 import io.github.red060324.kirastream.ui.designsystem.KiraPreferenceRow
 import io.github.red060324.kirastream.ui.designsystem.KiraSliderPreferenceRow
@@ -407,6 +409,7 @@ fun SettingsDetailSubScreen(
     appUpdater: AppUpdater,
     onApiBaseUrlChanged: () -> Unit,
     onOpenOfflineDownloads: (DomainId) -> Unit = {},
+    timings: FeatureTimings? = null,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -757,12 +760,13 @@ fun SettingsDetailSubScreen(
                 ) {
                     item {
                         KiraPreferenceGroupHeader("本次运行的性能记录")
-                        val timings by io.github.red060324.kirastream.data.remote.LoadTimings.lines.collectAsStateWithLifecycle()
+                        timings?.let { FeatureTimingPanel(it) }
+                        val requests by io.github.red060324.kirastream.data.remote.LoadTimings.lines.collectAsStateWithLifecycle()
                         var expandedTiming by remember { mutableStateOf(false) }
                         TextButton(onClick = { expandedTiming = !expandedTiming }) {
                             Text(if (expandedTiming) "收起" else "查看最近请求")
                         }
-                        if (expandedTiming) Text(timings.joinToString("\n"), Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+                        if (expandedTiming) Text(requests.joinToString("\n"), Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
                         val seeks by io.github.red060324.kirastream.ui.player.PlaybackTrace.records.collectAsStateWithLifecycle()
                         if (seeks.isNotEmpty()) {
                             KiraPreferenceGroupHeader("本次跳播记录")

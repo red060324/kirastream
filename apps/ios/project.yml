@@ -45,7 +45,11 @@ targets:
       - sdk: libsqlite3.tbd
       - sdk: libxml2.tbd
       - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
       - sdk: MediaPlayer.framework
+      - sdk: WebKit.framework
+      - sdk: Network.framework
+      - sdk: Security.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.red060324.kirastream.ios
@@ -61,6 +65,19 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: Tests/KiraStreamIOSTests
+    postBuildScripts:
+      - name: Generate ephemeral loopback TLS identity for WebKit tests
+        script: |
+          set -eu
+          umask 077
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s\n' '[req]' 'prompt=no' 'distinguished_name=dn' 'x509_extensions=ext' \
+            '[dn]' 'CN=127.0.0.1' '[ext]' 'subjectAltName=IP:127.0.0.1' 'extendedKeyUsage=serverAuth' > "$tmp/localhost.cnf"
+          /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 1 -sha256 -config "$tmp/localhost.cnf" \
+            -keyout "$tmp/key.pem" -out "$tmp/cert.pem"
+          /usr/bin/openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" \
+            -passout pass:localhost -out "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/localhost.p12"
     dependencies:
       - target: KiraStreamIOS
       - package: KiraIOSCore

@@ -13,6 +13,7 @@ import android_preview as preview
 import delivery as d
 import release as r
 import test_delivery as fixture
+from test_delivery_draft import drafts
 
 
 class AndroidNotes(unittest.TestCase):
@@ -121,12 +122,12 @@ class AndroidRelease(unittest.TestCase):
         apk.write_bytes(b"apk")
         expected_tag = r.android_tag(data["version"])
         with patch.object(r, "guard"), patch.object(r, "latest", return_value=previous), \
-                patch.object(r, "api_pages", return_value=[]), patch.object(r, "check_apk"), \
-                patch.object(r, "run", return_value="") as run:
+                patch.object(r, "check_apk"), drafts() as (run, gate, _, _):
             r.publish(data, Path("."), "")
-            self.assertEqual(run.call_args.args[:3], ("gh", "release", "edit"))
-            self.assertEqual(run.call_args.args[3], expected_tag)
-            self.assertIn("--notes=- " + "\n- ".join(data["changes"]), run.call_args.args)
+            self.assertEqual([c.args[0] for c in gate.call_args_list], ["draft"] * 4 + ["public"])
+            self.assertEqual(run.call_args.args[:5], ("gh", "api", "--method", "PATCH", f"repos/{r.REPO}/releases/120"))
+            self.assertIn("tag_name=" + expected_tag, run.call_args.args)
+            self.assertIn("body=- " + "\n- ".join(data["changes"]), run.call_args.args)
 
     def test_publish_paginated_draft_resume_and_conflict(self):
         self.history()
@@ -136,13 +137,13 @@ class AndroidRelease(unittest.TestCase):
         sha = "d" * 40
         data = dict(version="1.5.12", code=162, previous="v1.5.11", sha=sha, changes=["修复播放"])
         page1 = [{"tag_name": f"ios-v0.1.{i}", "draft": False} for i in range(100)]
-        draft_ok = [{"tag_name": "android-v1.5.12", "draft": True, "target_commitish": sha}]
+        draft_ok = [{"tag_name": "android-v1.5.12", "draft": True, "target_commitish": sha, "assets": []}]
         with patch.object(r, "guard"), patch.object(r, "latest", return_value="v1.5.11"), \
-                patch.object(r, "api_pages", return_value=page1 + draft_ok), patch.object(r, "check_apk"), \
-                patch.object(r, "run", return_value="") as run:
+                patch.object(r, "check_apk"), drafts(page1 + draft_ok) as (run, _, _, _):
             r.publish(dict(data), Path("."), "")
-            cmds = [c.args[:3] for c in run.call_args_list]
-            self.assertIn(("gh", "release", "upload"), cmds)
+            self.assertEqual(run.uploads.call_count, 3)
+            self.assertTrue(all(call.args[0] == 120 for call in run.uploads.call_args_list))
+            self.assertFalse(any(c.args[:3] == ("gh", "release", "create") for c in run.call_args_list))
         draft_conflict = [{"tag_name": "android-v1.5.12", "draft": True, "target_commitish": "e" * 40}]
         with patch.object(r, "guard"), patch.object(r, "latest", return_value="v1.5.11"), \
                 patch.object(r, "api_pages", return_value=page1 + draft_conflict), patch.object(r, "check_apk"), \

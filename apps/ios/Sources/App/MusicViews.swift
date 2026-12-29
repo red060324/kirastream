@@ -335,7 +335,7 @@ struct AudioTrackRowView: View {
     var body: some View {
         HStack(spacing: 12) {
             Button {
-                container.facade.musicPlaybackController.playTrack(track: track, queue: queue)
+                container.requestMusicPlayback(track: track, queue: queue)
             } label: {
                 HStack(spacing: 12) {
                     DomainCachedImage(urlString: track.coverUrl, domainId: "music", cache: container.imageCache, cornerRadius: 8)
@@ -383,14 +383,38 @@ struct AudioTrackRowView: View {
 
 // MARK: - LX Music Source Config (Self-Hosted Repo + Isolated Probe + Manual Import)
 
+/// An in-place script update can finish while a probe of the previous version is running.
+/// Keep that probe serialized, but discard its result when it returns.
+struct MusicSourceProbeState {
+    private(set) var results: [String: [LxPlatformProbeResult]] = [:]
+    private(set) var activeID: String?
+    private var invalidated = false
+
+    mutating func begin(_ id: String) -> Bool {
+        guard activeID == nil else { return false }
+        activeID = id
+        invalidated = false
+        return true
+    }
+
+    mutating func invalidate(_ id: String) {
+        results.removeValue(forKey: id)
+        if activeID == id { invalidated = true }
+    }
+
+    mutating func finish(_ response: [LxPlatformProbeResult]?) {
+        if let activeID, !invalidated, let response { results[activeID] = response }
+        activeID = nil
+    }
+}
+
 struct MusicSourceConfigView: View {
     @Bindable var container: KiraIOSContainer
     @State private var repoUrl: String = ""
     @State private var useMirror: Bool = false
     @State private var catalogItems: [MusicSourceCatalogItem] = []
     @State private var isCheckingRepo: Bool = false
-    @State private var probeResultsByScript: [String: [LxPlatformProbeResult]] = [:]
-    @State private var probingScriptId: String?
+    @State private var probes = MusicSourceProbeState()
     @State private var showImportSheet: Bool = false
     @State private var importMode: Int = 0
     @State private var importText: String = ""
@@ -435,24 +459,24 @@ struct MusicSourceConfigView: View {
                             }
 
                             HStack(spacing: 10) {
-                                Button(probingScriptId == script.id ? "测活中…" : "一键测活") {
+                                Button(probes.activeID == script.id ? "测活中…" : "一键测活") {
                                     Task { await runProbe(scriptId: script.id) }
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
-                                .disabled(probingScriptId != nil)
+                                .disabled(probes.activeID != nil)
 
                                 Button("删除", role: .destructive) {
                                     Task {
                                         try? await container.facade.lxScriptProvider.deleteScript(scriptId: script.id)
-                                        probeResultsByScript.removeValue(forKey: script.id)
+                                        probes.invalidate(script.id)
                                     }
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                             }
 
-                            if let results = probeResultsByScript[script.id], !results.isEmpty {
+                            if let results = probes.results[script.id], !results.isEmpty {
                                 HStack(spacing: 6) {
                                     ForEach(results, id: \.sourceCode) { r in
                                         Text("\(r.sourceCode.uppercased()) \(r.reachable ? "✓ \(r.latencyMs)ms" : "✗")")
@@ -574,7 +598,7 @@ struct MusicSourceConfigView: View {
                 useMirror: useMirror,
                 activateForNew: !container.lxScripts.contains(where: { $0.isActive })
             )
-            probeResultsByScript.removeValue(forKey: rec.id)
+            probes.invalidate(rec.id)
             container.showToast("已安装/更新：\(rec.metadata.name)")
         } catch {
             container.showToast(error.localizedDescription)
@@ -582,13 +606,11 @@ struct MusicSourceConfigView: View {
     }
 
     private func runProbe(scriptId: String) async {
-        probingScriptId = scriptId
-        defer { probingScriptId = nil }
+        guard probes.begin(scriptId) else { return }
+        var results: [LxPlatformProbeResult]?
+        defer { probes.finish(Task.isCancelled ? nil : results) }
         do {
-            let res = try await container.facade.probeMusicScript(scriptId: scriptId)
-            if !Task.isCancelled {
-                probeResultsByScript[scriptId] = res
-            }
+            results = try await container.facade.probeMusicScript(scriptId: scriptId)
         } catch {
             container.showToast(error.localizedDescription)
         }
@@ -602,6 +624,7 @@ struct MusicSourceConfigView: View {
             } else {
                 rec = try await container.facade.importLxScriptText(rawScript: importText, activate: true)
             }
+            probes.invalidate(rec.id)
             container.showToast("已导入音源：\(rec.metadata.name)")
             importText = ""
             showImportSheet = false

@@ -1,5 +1,7 @@
 # 本地验证与门禁手册（Local Verification Guidance）
 
+多端并行开发时，先用 `make project-status` 查看各工作区的进度，准备同步时用 `make parallel-check` 对照影响。用法、离线模式和撤回步骤见[项目进度与并行检查](project-status.md)。两项查询均不决定能否合入。
+
 所有代码变更在提交或进入 SDD Delivery Gate 前，遵循 **“最窄靶点快速反馈 $\rightarrow$ 全量 `PRE_MERGE` 门禁兜底”** 的执行顺序。
 
 ## 1. 窄目标快速验证（开发迭代期）
@@ -34,7 +36,7 @@ make pre-merge
 
 ### Android 与开发工具
 
-`make pre-merge` 不包含 Android。涉及 Android 时对齐 [.github/workflows/ci.yml](../../.github/workflows/ci.yml)，另执行
+`make pre-merge` 不包含 Android 与 iOS 原生构建。涉及 Android / KMP 时对齐 [.github/workflows/ci.yml](../../.github/workflows/ci.yml) 的 `android-gate`（该作业由 `.agents/scripts/ci_changes.py` 按变更路径决定是否执行重型 Gradle 步骤，并常驻运行 `check_kmp_boundaries.sh`），涉及 iOS 时对齐独立工作流 [.github/workflows/ci-ios.yml](../../.github/workflows/ci-ios.yml)，本地 Android 验证另执行
 
 ```bash
 cd apps/android

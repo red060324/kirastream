@@ -39,11 +39,12 @@ keytool -genkeypair -v \
 
 ### CI 和发布
 
-- 仓库配置四项 Android 签名 Secrets（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEY_ALIAS`、`ANDROID_STORE_PASSWORD`、`ANDROID_KEY_PASSWORD`）、`ECS_HOST`、`ECS_SSH_KEY` 和 Actions 变量 `KIRASTREAM_API_URL`。仓库启用合并后自动删除 PR 分支。
-- 主干流程检查、全仓门禁和 Android 构建成功后调用 release-android.yml。若本次触发了 ECS，等待相同提交部署通过。只接受最新 main 的已合入 PR。后端版本独立。发布队列串行，旧提交退出，不能覆盖新版本。
+- Android 保留六项具名输入。四项签名 Secrets 为 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEY_ALIAS`、`ANDROID_STORE_PASSWORD`、`ANDROID_KEY_PASSWORD`，两项宿主输入为 `ECS_HOST` 和 `ECS_SSH_KEY`。另配置 Actions 变量 `KIRASTREAM_API_URL` 和 `ECS_HOST_KEY`。后者为经独立渠道核对的主机公钥，格式为 `ssh-ed25519 <Base64 公钥>`，不含注释。不同生产环境分别放置只能调用各自宿主动作的密钥。先按[宿主接入与切换手册](ota-live.md)隔离旧凭据及旧任务，缺少条件时禁止切换。
+- 主干流程检查、全仓门禁和 Android 构建成功后调用 release-android.yml。若本次触发了 ECS，等待相同提交部署通过。只接受最新 main 的已合入 PR，保留串行交付。后端版本独立，旧任务不得覆盖已确认的更新。
 - 正式版从最新 Release 的 release.json 获取版本，仅 v1.5.11 以 161 引导。Gradle 通过 KIRASTREAM_VERSION_NAME / KIRASTREAM_VERSION_CODE 注入；普通本地构建保留开发基线。公开前验证正式证书指纹、包名、生产地址、版本和校验和。保留迁移基线版本的签名身份，合法轮换前先单独评审。
-- 同一任务创建草稿、上传 APK、SHA-256 和 release.json，发布时创建标签，随后下载核验。更新 ECS 的版本、链接和中文文案，重建 API，核验健康和更新接口。更新失败恢复原环境文件并重建 API。客户端可能在 OTA 同步前从 GitHub 看到正式版。
-- 失败后检查日志及 GitHub 发布状态。若仍是最新 main，重跑同一次主干工作流的失败任务。已有同提交正式版只复核并同步，匹配的未发布草稿可重新上传。遇到陌生 Tag、版本冲突或旧提交时保留现场，使用新 PR 解决，禁止覆盖已发版本。需要回退代码走 revert PR 和更高版本码，不让已安装用户降级。
+- 同一任务创建草稿、上传 APK、SHA-256 和 release.json，公开后下载核验。先对照原签署或原预览审批、原公开说明和附件，再检查 OTA。客户端可能先在 GitHub 看到正式版。出现「制品已公开，核对更新信息」时，按原任务、原标签核验，禁止再次发布或改写说明。
+- 宿主默认 `env` 模式继续更新环境和重建 API，本机验证失败时恢复原环境及原镜像。首次启用 `live` 需要独立授权并部署兼容镜像。启用后单发 Android 只更换受保护的版本快照，保持 API 容器和进程运行。混合交付仍先部署后端。内外健康和全部四字段通过后才能确认。
+- 失败后核对日志、公开状态和[当前代及恢复条件](ota-live.md#按失败阶段恢复)。只在原许可仍有效时重跑对应流程，重新取得该尝试所需的授权。已有同提交正式版只复核并补齐缺步。遇到陌生标签、版本冲突或旧任务时保留现场，使用新 PR 解决，禁止覆盖已发版本。需要回退代码走 revert PR 和更高版本码。
 
 ### 本地验收与收尾
 

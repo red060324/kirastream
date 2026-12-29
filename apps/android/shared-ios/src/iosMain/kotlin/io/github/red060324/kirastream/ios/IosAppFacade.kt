@@ -28,12 +28,15 @@ import io.github.red060324.kirastream.data.repository.AiRepositoryImpl
 import io.github.red060324.kirastream.data.repository.CatalogRepositoryImpl
 import io.github.red060324.kirastream.data.repository.DanmakuRepositoryImpl
 import io.github.red060324.kirastream.data.repository.SyncRepositoryImpl
+import io.github.red060324.kirastream.data.rule.ApiRuleExtractor
 import io.github.red060324.kirastream.data.rule.KazumiRule
 import io.github.red060324.kirastream.data.rule.KazumiRuleEngine
 import io.github.red060324.kirastream.data.rule.KazumiRuleStore
 import io.github.red060324.kirastream.data.rule.RuleChapterRoad
 import io.github.red060324.kirastream.data.rule.RuleSearchHit
 import io.github.red060324.kirastream.data.rule.RuleSnapshotStorage
+import io.github.red060324.kirastream.data.rule.VerificationRequired
+import io.github.red060324.kirastream.data.rule.sameQueryPage
 import io.github.red060324.kirastream.domain.model.AnimeCharacter
 import io.github.red060324.kirastream.domain.model.AnimeDetail
 import io.github.red060324.kirastream.domain.model.AnimeDomainId
@@ -84,6 +87,7 @@ import io.github.red060324.kirastream.music.provider.LxScriptProvider
 import io.github.red060324.kirastream.music.provider.MusicHttpGuard
 import io.github.red060324.kirastream.music.provider.QuickJsSandboxAdapter
 import io.ktor.client.HttpClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -98,6 +102,18 @@ enum class IosMiniPlayerMode {
     PLAYING_PAUSE,
     PAUSED_PLAY_AND_CLOSE_X,
 }
+
+enum class IosRuleSearchStatus {
+    SUCCESS,
+    VERIFICATION_REQUIRED,
+    ERROR,
+}
+
+data class IosRuleSearchOutcome(
+    val status: IosRuleSearchStatus,
+    val hits: List<RuleSearchHit> = emptyList(),
+    val errorMessage: String? = null,
+)
 
 /**
  * Rebuildable network container scoped strictly to the active [apiBaseUrl].
@@ -162,7 +178,7 @@ class IosAppFacade(
     val keyValueStore: KeyValueStore,
     ruleSnapshotStorage: RuleSnapshotStorage,
     htmlParserBackend: IosHtmlParserBackend,
-    cookieStore: PlatformCookieStore,
+    val cookieStore: PlatformCookieStore,
     offlineDelegate: IosOfflineDownloadCrudDelegate,
     playlistDelegate: IosMusicPlaylistCrudDelegate,
     lxScriptDelegate: IosLxScriptCrudDelegate,
@@ -368,6 +384,76 @@ class IosAppFacade(
         ruleEngine.search(rule, keyword).getOrThrow()
 
     @Throws(Throwable::class)
+    suspend fun searchRuleCandidatesResult(rule: KazumiRule, keyword: String): IosRuleSearchOutcome {
+        val result = ruleEngine.search(rule, keyword)
+        val hits = result.getOrNull()
+        if (hits != null) {
+            return IosRuleSearchOutcome(status = IosRuleSearchStatus.SUCCESS, hits = hits)
+        }
+        val err = result.exceptionOrNull()
+        if (err is CancellationException) throw err
+        if (err is VerificationRequired) {
+            return IosRuleSearchOutcome(
+                status = IosRuleSearchStatus.VERIFICATION_REQUIRED,
+                errorMessage = err.message ?: "需要网站验证",
+            )
+        }
+        return IosRuleSearchOutcome(
+            status = IosRuleSearchStatus.ERROR,
+            errorMessage = err?.message ?: "规则检索失败",
+        )
+    }
+
+    fun buildVerificationTargetUrl(rule: KazumiRule, keyword: String): String =
+        if (rule.searchMode == "api" || rule.searchURL.isBlank()) {
+            rule.baseURL
+        } else {
+            rule.searchURL.replace("@keyword", ApiRuleExtractor.encodeUriComponent(keyword.trim()))
+        }
+
+    fun canAutoHarvestVerification(rule: KazumiRule): Boolean =
+        !rule.usePost && rule.searchMode != "api" && rule.searchURL.contains("@keyword")
+
+    fun isSameQueryPage(expected: String, actual: String): Boolean =
+        sameQueryPage(expected, actual)
+
+    fun tryParseHarvestedSearch(rule: KazumiRule, html: String): List<RuleSearchHit>? =
+        ruleEngine.tryParseHarvestedSearch(rule, html)
+
+    fun resolveUserAgentFor(rule: KazumiRule, url: String): String =
+        ruleEngine.resolveUserAgentFor(rule, url)
+
+    fun recordVerifiedUserAgent(url: String, userAgent: String) {
+        cookieStore.recordVerifiedUserAgent(url, userAgent)
+    }
+
+    fun findRuleByName(ruleName: String): KazumiRule? =
+        ruleStore.getRules().firstOrNull { it.name == ruleName }
+
+    fun loadOfflineItemsJson(domainId: String? = null): String =
+        offlineDownloadStore.loadItemsJson(domainId)
+
+    fun findOfflineItemJson(id: String): String? =
+        offlineDownloadStore.findItemJsonById(id)
+
+    fun upsertOfflineItemJson(itemJson: String): Boolean =
+        offlineDownloadStore.upsertItemJson(itemJson)
+
+    fun deleteOfflineItemSync(id: String) {
+        offlineDownloadStore.deleteByIdSync(id)
+    }
+
+    fun isExclusiveForegroundActiveNow(): Boolean =
+        mediaFocusCoordinator.isExclusiveForegroundActive.value
+
+    fun requestExclusiveForeground(ownerId: String) {
+        mediaFocusCoordinator.requestExclusiveForeground(ownerId)
+    }
+
+    fun releaseExclusiveForeground(ownerId: String): Boolean =
+        mediaFocusCoordinator.release(ownerId)
+
+    @Throws(Throwable::class)
     suspend fun loadRuleChapters(rule: KazumiRule, detailUrl: String): List<RuleChapterRoad> =
         ruleEngine.fetchChapterRoads(rule, detailUrl).getOrThrow()
 
@@ -556,6 +642,9 @@ class IosAppFacade(
 
     fun watchMusicOfflineDownloads(onEach: (List<OfflineDownloadItem>) -> Unit): CancellableHandle =
         offlineDownloadStore.observeAll(MusicDomainId).asWatcher().watch(onEach)
+
+    fun watchAnimeOfflineDownloads(onEach: (List<OfflineDownloadItem>) -> Unit): CancellableHandle =
+        offlineDownloadStore.observeAll(AnimeDomainId).asWatcher().watch(onEach)
 
     fun watchExclusiveForeground(onEach: (Boolean) -> Unit): CancellableHandle =
         mediaFocusCoordinator.isExclusiveForegroundActive.asWatcher().watch(onEach)

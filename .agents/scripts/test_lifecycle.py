@@ -205,8 +205,8 @@ class ReleaseTests(unittest.TestCase):
             return _open
 
         legacy_data = dict(version="1.8.0", tag="v1.8.0", text="说明")
-        legacy_ok = dict(latestVersion="1.8.0", downloadUrl=ota.legacy_url("1.8.0"), changelog="说明")
-        legacy_bad = dict(latestVersion="1.8.0", downloadUrl=ota.download_url("1.8.0"), changelog="说明")
+        legacy_ok = dict(latestVersion="1.8.0", minSupportedVersion="0.1.0", downloadUrl=ota.legacy_url("1.8.0"), changelog="说明")
+        legacy_bad = dict(legacy_ok, downloadUrl=ota.download_url("1.8.0"))
         with patch.object(release, "urlopen", side_effect=fake_open(legacy_ok)):
             release.verify_ota(legacy_data, "https://api.example.com")
         with patch.object(release, "urlopen", side_effect=fake_open(legacy_bad)):
@@ -214,8 +214,8 @@ class ReleaseTests(unittest.TestCase):
                 release.verify_ota(legacy_data, "https://api.example.com")
 
         new_data = dict(version="1.8.1", tag="android-v1.8.1", text="说明")
-        new_ok = dict(latestVersion="1.8.1", downloadUrl=ota.download_url("1.8.1"), changelog="说明")
-        new_bad = dict(latestVersion="1.8.1", downloadUrl=ota.legacy_url("1.8.1"), changelog="说明")
+        new_ok = dict(latestVersion="1.8.1", minSupportedVersion="0.1.0", downloadUrl=ota.download_url("1.8.1"), changelog="说明")
+        new_bad = dict(new_ok, downloadUrl=ota.legacy_url("1.8.1"))
         with patch.object(release, "urlopen", side_effect=fake_open(new_ok)):
             release.verify_ota(new_data, "https://api.example.com")
         with patch.object(release, "urlopen", side_effect=fake_open(new_bad)):
@@ -261,28 +261,41 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ota.render(result, "1.5.13", "a\nOTHER=1")
 
-    def test_deploy_backend_ssh_script_env_and_syntax(self):
-        import re
-        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/deploy-backend.yml").read_text(encoding="utf-8")
-        envs_match = re.search(r"^\s*envs:\s*([A-Z0-9_,]+)\s*$", workflow, re.M)
-        self.assertIsNotNone(envs_match, "missing ssh-action envs whitelist")
-        passed_envs = {item.strip() for item in envs_match.group(1).split(",") if item.strip()}
-        script_match = re.search(r"^\s*script:\s*\|\n((?:[ \t]+.*\n?)*)", workflow[envs_match.end():], re.M)
-        self.assertIsNotNone(script_match, "missing ssh-action script block")
-        raw_lines = script_match.group(1).splitlines()
-        indent = min((len(line) - len(line.lstrip()) for line in raw_lines if line.strip()), default=0)
-        script = "\n".join(line[indent:] for line in raw_lines) + "\n"
-        # 1. Verify bash syntax
-        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
-        # 2. Verify every referenced $VAR / ${VAR...} is either passed via envs: or defined locally
-        no_single_quotes = re.sub(r"'[^']*'", "", script)
-        local_vars = set(re.findall(r"(?:^|[;\s])([A-Za-z_][A-Za-z0-9_]*)=", no_single_quotes))
-        local_vars |= set(re.findall(r"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b", no_single_quotes))
-        referenced = set(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", no_single_quotes))
-        unbound = referenced - passed_envs - local_vars
-        self.assertEqual(unbound, set(), f"unbound vars in deploy-backend.yml SSH script: {sorted(unbound)}")
-        self.assertIn("${KIRASTREAM_IMAGE%%@*}:latest", script)
-        self.assertIn("chmod 600 /opt/kirastream/.env.tmp", script)
+    def test_deploy_backend_uses_restricted_host_protocol(self):
+        root = Path(__file__).resolve().parents[2]
+        workflows = root / ".github/workflows"
+        deploy = (workflows / "deploy-backend.yml").read_text()
+        android = (workflows / "release-android.yml").read_text()
+        for source in (deploy, android):
+            for prohibited in ("appleboy/", "SCRIPT64", "username: root", "docker compose -f"):
+                self.assertNotIn(prohibited, source)
+            self.assertIn("ECS_HOST_KEY:", source)
+        self.assertIn("ota_remote.py deploy", deploy)
+        self.assertIn("org.opencontainers.image.revision=", deploy)
+        self.assertIn("io.kirastream.compose-sha256=", deploy)
+        self.assertLess(android.index("release.py verify"), android.index("ota_remote.py prepare"))
+        self.assertLess(android.index("ota_remote.py prepare"), android.index("ota_remote.py confirm"))
+        self.assertIn("OTA_RECEIPT:", android)
+        compose = (root / "deploy/docker-compose.ecs.yml").read_text()
+        self.assertEqual(compose.count("read_only: true"), 2)
+        self.assertEqual(compose.count("create_host_path: false"), 2)
+        self.assertIn("KIRASTREAM_OTA_MODE:-env", compose)
+        self.assertNotIn("source: /etc", compose)
+
+    def test_host_helpers_python36_and_windows_version_import(self):
+        import ast
+        folder = Path(ota.__file__).parent
+        for name in ("ota.py", "ota_store.py", "ota_deploy.py", "ota_host.py"):
+            src = (folder / name).read_text()
+            tree = ast.parse(src, feature_version=(3, 6))
+            for forbidden in (".removeprefix(", ".removesuffix(", "capture_output=", "missing_ok=",
+                              "from __future__ import annotations", "subprocess.run("):
+                self.assertNotIn(forbidden, src)
+            self.assertFalse(any(isinstance(node, ast.Import) and
+                                 any(i.name == "fcntl" for i in node.names) for node in tree.body))
+        script = ("import subprocess,sys;sys.modules['fcntl']=None;import ota,platform_release;"
+                  "assert ota.version('1.8.10')==(1,8,10)")
+        subprocess.run([os.sys.executable, "-B", "-c", script], cwd=folder, check=True)
 
 
 if __name__ == "__main__":

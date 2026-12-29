@@ -8,6 +8,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.red060324.kirastream.data.music.KiraMusicService
+import io.github.red060324.kirastream.diagnostics.ActivityStart
 import io.github.red060324.kirastream.ui.navigation.KiraNavGraph
 import io.github.red060324.kirastream.ui.theme.KiraStreamTheme
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,11 +18,18 @@ class MainActivity : ComponentActivity() {
     private val pendingMusicRestoreSeqFlow = MutableStateFlow(0L)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val startedMs = android.os.SystemClock.elapsedRealtime()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         handleIncomingIntent(intent)
 
         val app = application as KiraStreamApp
+        val start = ActivityStart(
+            startedMs,
+            launcher = intent?.action == Intent.ACTION_MAIN && intent?.hasCategory(Intent.CATEGORY_LAUNCHER) == true &&
+                pendingMusicRestoreSeqFlow.value == 0L && pendingWatchRoomFlow.value == null,
+            restored = savedInstanceState != null,
+        )
         setContent {
             val appContainer by app.containerFlow.collectAsStateWithLifecycle()
             val settings by app.settingsStore.settingsFlow.collectAsStateWithLifecycle()
@@ -34,6 +42,7 @@ class MainActivity : ComponentActivity() {
                 pureBlack = settings.pureBlackDarkTheme,
             ) {
                 KiraNavGraph(
+                    activityStart = start,
                     apiBaseUrl = appContainer.apiBaseUrl,
                     catalogRepository = appContainer.catalogRepository,
                     danmakuRepository = appContainer.danmakuRepository,

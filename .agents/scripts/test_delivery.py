@@ -1,7 +1,9 @@
 import os
+import re
 import subprocess
 import tempfile
 import unittest
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import patch, Mock
 from urllib.error import HTTPError
@@ -52,6 +54,17 @@ class GitFixture(unittest.TestCase):
         d.git("switch","main")
         d.git("merge","--no-ff","-qm","merged",self.sha)
         return d.git("rev-parse","HEAD")
+
+    def test_ios_workflow_lookup_distinguishes_missing_path_from_bad_tree(self):
+        workflow = Path(c.IOS_WORKFLOW_PATH)
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text("name: independent\n")
+        d.git("add", c.IOS_WORKFLOW_PATH)
+        d.git("commit", "-qm", "ci(ios): introduce standalone workflow")
+        self.assertTrue(c._tree_has_file("HEAD", c.IOS_WORKFLOW_PATH))
+        self.assertFalse(c._tree_has_file(self.sha, c.IOS_WORKFLOW_PATH))
+        with self.assertRaises(subprocess.CalledProcessError):
+            c._tree_has_file("0" * 40, c.IOS_WORKFLOW_PATH)
 
     def test_bootstrap_must_not_ship(self):
         controller = ".github/workflows/delivery.yml"
@@ -222,20 +235,43 @@ class Coordination(unittest.TestCase):
         self.merged = []
         self.pr = None
         self.jobs = [dict(name=name,head_sha=self.sha,status="completed",conclusion="success") for name in d.JOBS]
+        self.ios_jobs = [dict(id=8848,name=d.IOS_JOB,head_sha=self.sha,status="completed",conclusion="success")]
+        self.ios_jobs_by_attempt = None
+        self.ios_pr_runs = []
+        self.ios_main_runs = []
+        self.ios_main_jobs_by_attempt = None
+        self.ios_pr_queries = 0
+        self.ios_main_pages_queries = 0
+        self.head_has_ios_workflow = True
+        self.ancestors = [self.base]
         self.run_info = dict(id=1,head_sha=self.sha,head_branch=self.branch,head_repository=dict(full_name=REPO),
                              event="pull_request",path=".github/workflows/ci.yml",status="completed",
                              conclusion="success",created_at="2026",run_attempt=1,pull_requests=[],
                              display_title=f"PR 8 {self.sha} {self.base} release:skip")
+        self.ios_run_info = dict(id=201,head_sha=self.sha,head_branch=self.branch,head_repository=dict(full_name=REPO),
+                                 event="pull_request",path=".github/workflows/ci-ios.yml",status="completed",
+                                 conclusion="success",created_at="2026",run_attempt=1,pull_requests=[],
+                                 display_title=f"PR 8 {self.sha} {self.base}")
         self.info = dict(policy="skip",version=None,evidence="unit tests",notes=[])
         self.api = Mock(repo=REPO)
         self.api.request.side_effect = self.request
         self.api.pages.side_effect = self.pages
-        for key, value in (("git",self.base),("paths",["client"]),("intent",self.info)):
+        for key, value in (("git",self.base),("paths",["apps/android/app/src/main/App.kt"]),("intent",self.info)):
             p = patch.object(d,key,return_value=value)
             p.start()
             self.addCleanup(p.stop)
         self.controller = c.Controller(self.api)
-        d.git.return_value = self.sha
+        d.git.side_effect = self.git_cmd
+
+    def git_cmd(self, *args):
+        if args and args[0] == "ls-tree":
+            self.assertEqual(args[1:], ("--name-only", "-z", self.sha, "--", c.IOS_WORKFLOW_PATH))
+            return c.IOS_WORKFLOW_PATH + "\0" if self.head_has_ios_workflow else ""
+        if args and args[0] == "rev-list":
+            return "\n".join(self.ancestors)
+        if args and args[0] == "merge-base":
+            return self.base
+        return self.sha
 
     def pages(self, path, *args):
         if path=="branches":
@@ -244,10 +280,28 @@ class Coordination(unittest.TestCase):
             return [self.pr] if self.pr else []
         if "check-runs" in path:
             return []
-        if path.endswith("comments"):
+        if path.endswith("comments") or path.startswith("issues?"):
             return self.records
+        if path.startswith("actions/workflows/ci-ios.yml/runs"):
+            if "event=push" in path:
+                self.ios_main_pages_queries += 1
+            else:
+                self.ios_pr_queries += 1
+            return list(self.ios_pr_runs)
         if path.startswith("actions/workflows"):
             return [self.run_info]
+        if path.startswith(f"actions/runs/{self.ios_run_info['id']}/attempts/") and path.endswith("/jobs"):
+            attempt = int(path.split("/attempts/")[1].split("/")[0])
+            if self.ios_jobs_by_attempt is not None:
+                return self.ios_jobs_by_attempt.get(attempt, [])
+            return self.ios_jobs
+        if path.startswith(f"actions/runs/{self.ios_run_info['id']}/jobs"):
+            raise AssertionError("pr_ready must query attempt-scoped jobs, not bare /jobs")
+        if self.ios_main_jobs_by_attempt is not None and "/attempts/" in path and path.endswith("/jobs"):
+            parts = path.split("/")
+            run_id, attempt = int(parts[2]), int(parts[4])
+            if (run_id, attempt) in self.ios_main_jobs_by_attempt:
+                return self.ios_main_jobs_by_attempt[(run_id, attempt)]
         if path.endswith("/jobs"):
             return self.jobs
         raise AssertionError(path)
@@ -257,16 +311,19 @@ class Coordination(unittest.TestCase):
             return dict(sha=self.base)
         if path=="branches/main":
             return dict(protected=True)
+        if path=="actions/workflows/ci-ios.yml/runs?event=push&branch=main&per_page=20":
+            return dict(workflow_runs=list(self.ios_main_runs))
         if path=="pulls":
             self.pr = dict(user=dict(login="trusted[bot]"),draft=False,number=8,body=data["body"],
                            state="open",mergeable=True,created_at="2026",labels=[],
                            head=dict(sha=self.sha,ref=self.branch,repo=dict(full_name=REPO)),
                            base=dict(sha=self.base,ref="main"))
             self.run_info["pull_requests"] = [self.pr]
+            self.ios_run_info["pull_requests"] = [self.pr]
             return self.pr
         if path=="issues/8/labels":
             self.pr["labels"] = [dict(name=data["labels"][0])]
-        elif path=="issues/8/comments":
+        elif path in ("issues/8/comments", "issues"):
             self.records.append(dict(user=dict(login="trusted[bot]"),**data))
         elif path=="pulls/8/merge":
             self.merged.append(data["sha"])
@@ -628,3 +685,358 @@ class Coordination(unittest.TestCase):
                 patch.object(self.controller, "notify") as notify:
             self.assertFalse(self.controller.settled())
             self.assertIn("GitHub 已公开，核对 OTA 和部署，恢复原任务，勿重发", notify.call_args.args[2])
+
+    def test_v4a_conditional_ios_gate_and_run_name_cross_contract(self):
+        # 1) Pure Android + commonMain PR never queries ci-ios.yml and merges once ci.yml passes
+        d.paths.return_value = [
+            "apps/android/app/src/main/App.kt",
+            "apps/android/core-music/src/commonMain/Playback.kt",
+        ]
+        self.controller.run()
+        self.controller.run()
+        self.assertEqual(self.merged, [self.sha])
+        self.assertEqual(self.ios_pr_queries, 0)
+
+        # Reset for iOS PR lifecycle: missing -> in_progress -> failure (job #8848) -> retry success
+        self.merged.clear()
+        self.records.clear()
+        self.pr = None
+        d.paths.return_value = ["apps/ios/Sources/App/AnimeViews.swift"]
+        self.controller.run()  # opens PR & sets label
+        self.controller.run()  # ci-ios.yml missing -> waiting, zero failure notification
+        self.assertEqual(self.merged, [])
+        self.assertEqual(self.records, [])
+        self.assertGreater(self.ios_pr_queries, 0)
+
+        self.ios_pr_runs = [dict(self.ios_run_info, status="in_progress", conclusion=None)]
+        self.controller.run()
+        self.assertEqual(self.merged, [])
+        self.assertEqual(self.records, [])
+
+        self.ios_pr_runs = [dict(self.ios_run_info, status="completed", conclusion="failure")]
+        self.ios_jobs = [dict(id=8848, name=d.IOS_JOB, head_sha=self.sha, status="completed", conclusion="failure")]
+        self.controller.run()
+        self.assertEqual(self.merged, [])
+        self.assertTrue(any("8848" in r["body"] for r in self.records))
+
+        # Cross-contract test: render real ci-ios.yml run-name PR format directly into pr_ready()
+        wf_text = (Path(__file__).resolve().parents[2] / ".github/workflows/ci-ios.yml").read_text(encoding="utf-8")
+        m_fmt = re.search(r"format\('([^']+)',\s*github\.event\.pull_request\.number", wf_text)
+        self.assertIsNotNone(m_fmt)
+        rendered = m_fmt.group(1).format(self.pr["number"], self.sha, self.base)
+        self.ios_pr_runs = [dict(self.ios_run_info, display_title=rendered + " ")]
+        self.ios_jobs = [dict(id=8849, name=d.IOS_JOB, head_sha=self.sha, status="completed", conclusion="success")]
+        self.assertTrue(c.pr_ready(self.api, self.pr, d.paths.return_value).startswith("等待"))
+
+        self.ios_pr_runs = [dict(self.ios_run_info, display_title=rendered)]
+        self.assertEqual(c.pr_ready(self.api, self.pr, d.paths.return_value), "")
+        self.controller.run()
+        self.assertEqual(self.merged, [self.sha])
+
+    def test_v5a_adversarial_unknown_300_replay_toctou_and_single_pr_revert(self):
+        # 1) unknown_paths blocks for BOTH ios_pr=False and ios_pr=True with sanitized output & no retry suffix
+        for paths_case in (
+            ["unknown_dir/@bad<1>.txt"],
+            ["apps/ios/A.swift", "unknown_dir/@bad<2>.txt"],
+        ):
+            with self.subTest(unknown_case=paths_case):
+                self.merged.clear()
+                self.records.clear()
+                self.pr = None
+                d.paths.return_value = paths_case
+                self.controller.run()
+                self.controller.run()
+                self.assertEqual(self.merged, [])
+                self.assertEqual(len(self.records), 1)
+                body = self.records[0]["body"]
+                self.assertIn("存在未登记路径", body)
+                self.assertNotIn("重跑完整检查", body)
+                # Strip @maintainer mention prefix before asserting zero '@'/'<' in sanitized path text
+                msg_part = body.split("@tester ", 1)[1].split(" · [", 1)[0]
+                self.assertNotIn("@", msg_part)
+                self.assertNotIn("<", msg_part)
+
+        # 2) 300 vs 301 file boundaries
+        many_docs = [f"docs/f{i}.md" for i in range(300)]
+        # 300 files (299 docs + 1 ios) missing ci-ios.yml -> waiting, zero alerts
+        self.merged.clear()
+        self.records.clear()
+        self.pr = None
+        self.ios_pr_runs = []
+        d.paths.return_value = many_docs[:299] + ["apps/ios/A.swift"]
+        self.controller.run()
+        self.controller.run()
+        self.assertEqual(self.merged, [])
+        self.assertEqual(self.records, [])
+
+        # 301 files with ios_pr=True and NO ci-ios.yml -> non-waiting stop(), no retry suffix
+        self.records.clear()
+        self.pr = None
+        d.paths.return_value = many_docs + ["apps/ios/A.swift"]
+        self.controller.run()
+        self.controller.run()
+        self.assertEqual(self.merged, [])
+        self.assertEqual(len(self.records), 1)
+        self.assertIn("超过 300 文件", self.records[0]["body"])
+        self.assertIn("拆分", self.records[0]["body"])
+        self.assertNotIn("重跑", self.records[0]["body"])
+
+        # The file count never exempts an existing run from checking the PR snapshot.
+        self.records.clear()
+        self.ios_pr_runs = [dict(self.ios_run_info, head_branch="feat/other")]
+        self.controller.run()
+        self.assertEqual(self.merged, [])
+
+        # 301 files with ios_pr=True and failing ci-ios.yml still block delivery.
+        self.records.clear()
+        self.ios_pr_runs = [dict(self.ios_run_info, status="completed", conclusion="failure")]
+        self.ios_jobs = [dict(id=9001, name=d.IOS_JOB, head_sha=self.sha, status="completed", conclusion="failure")]
+        self.controller.run()
+        self.assertEqual(self.merged, [])
+        self.assertTrue(any("9001" in r["body"] for r in self.records))
+
+        # 301 files with ios_pr=True and PASSING valid ci-ios.yml -> merges!
+        self.ios_pr_runs = [dict(self.ios_run_info)]
+        self.ios_jobs = [dict(id=9002, name=d.IOS_JOB, head_sha=self.sha, status="completed", conclusion="success")]
+        self.controller.run()
+        self.assertEqual(self.merged, [self.sha])
+
+        # 301 files with ios_pr=False -> merges without ci-ios.yml!
+        self.merged.clear()
+        self.records.clear()
+        self.pr = None
+        self.ios_pr_runs = []
+        d.paths.return_value = many_docs + ["docs/f300.md"]
+        self.controller.run()
+        self.controller.run()
+        self.assertEqual(self.merged, [self.sha])
+
+        # 3) Anti-replay & attempt-scoped jobs on ios_pr=True
+        self.merged.clear()
+        self.records.clear()
+        self.pr = None
+        d.paths.return_value = ["apps/ios/Sources/App/AnimeViews.swift"]
+        self.controller.run()
+        base_ios = dict(self.ios_run_info)
+        for label, bad_run in (
+            ("foreign_repo", dict(base_ios, head_repository={"full_name": "attacker/repo"})),
+            ("wrong_path", dict(base_ios, path=".github/workflows/other.yml")),
+            ("wrong_branch", dict(base_ios, head_branch="feat/other")),
+            ("wrong_pr_list", dict(base_ios, pull_requests=[])),
+            ("wrong_pr_number", dict(base_ios, pull_requests=[dict(self.pr, number=999)])),
+            ("wrong_pr_head", dict(base_ios, pull_requests=[dict(self.pr, head=dict(sha="0" * 40))])),
+            ("wrong_base_in_pr", dict(base_ios, pull_requests=[dict(self.pr, base=dict(sha="0" * 40, ref="main"))])),
+            ("push_decoy", dict(base_ios, event="push")),
+            ("dispatch_decoy", dict(base_ios, event="workflow_dispatch")),
+            ("wrong_title", dict(base_ios, display_title="PR 999 " + self.sha + " " + self.base)),
+            ("stale_created_at", dict(base_ios, created_at="2025")),
+        ):
+            with self.subTest(replay_case=label):
+                self.ios_pr_runs = [bad_run]
+                self.assertNotEqual(c.pr_ready(self.api, self.pr, d.paths.return_value), "")
+
+        # Job defects + attempt 1 success / attempt 2 failure
+        self.ios_pr_runs = [dict(base_ios, run_attempt=2)]
+        self.ios_jobs_by_attempt = {
+            1: [dict(id=1, name=d.IOS_JOB, head_sha=self.sha, status="completed", conclusion="success")],
+            2: [dict(id=2, name=d.IOS_JOB, head_sha=self.sha, status="completed", conclusion="failure")],
+        }
+        res_att = c.pr_ready(self.api, self.pr, d.paths.return_value)
+        self.assertIn("#2", res_att)
+        self.ios_jobs_by_attempt = None
+        self.ios_pr_runs = [dict(base_ios)]
+        for label, bad_jobs in (
+            ("missing", []),
+            ("duplicate", [self.ios_jobs[0], dict(self.ios_jobs[0])]),
+            ("wrong_head", [dict(self.ios_jobs[0], head_sha="0" * 40)]),
+            ("skipped", [dict(self.ios_jobs[0], conclusion="skipped")]),
+            ("cancelled", [dict(self.ios_jobs[0], conclusion="cancelled")]),
+        ):
+            with self.subTest(job_case=label):
+                self.ios_jobs = bad_jobs
+                self.assertNotEqual(c.pr_ready(self.api, self.pr, d.paths.return_value), "")
+
+        # 4) A newly failing run between the initial and final checks must prevent merging.
+        self.ios_jobs = [dict(id=9003, name=d.IOS_JOB, head_sha=self.sha, status="completed", conclusion="success")]
+        orig_pr_ready = c.pr_ready
+        calls = [0]
+
+        def flip_on_second(api, pr_arg, changed_arg):
+            calls[0] += 1
+            if calls[0] == 2:
+                self.ios_pr_runs = [dict(base_ios, status="completed", conclusion="failure")]
+            return orig_pr_ready(api, pr_arg, changed_arg)
+
+        with patch.object(c, "pr_ready", side_effect=flip_on_second):
+            self.controller.run()
+        self.assertEqual(self.merged, [])
+
+        # 5) Single-PR safe git revert vs malicious deletion of ci-ios.yml
+        self.merged.clear()
+        self.records.clear()
+        self.pr = None
+        d.paths.return_value = [".github/workflows/ci-ios.yml", ".github/workflows/ci.yml"]
+        self.ios_pr_runs = []
+        self.head_has_ios_workflow = False
+        self.controller.run()
+        # Malicious deletion: ci.yml does NOT have passing d.IOS_JOB -> immediate non-waiting stop()
+        self.controller.run()
+        self.assertEqual(self.merged, [])
+        self.assertEqual(len(self.records), 1)
+        self.assertIn("PR 删除了 .github/workflows/ci-ios.yml", self.records[0]["body"])
+        self.assertNotIn("重跑完整检查", self.records[0]["body"])
+
+        # A single-PR revert restores and passes the iOS job in ci.yml.
+        self.jobs.append(dict(id=99, name=d.IOS_JOB, head_sha=self.sha, status="completed", conclusion="success"))
+        self.controller.run()
+        self.assertEqual(self.merged, [self.sha])
+
+    def test_v5a_tree_read_failure_is_not_a_verified_revert(self):
+        d.paths.return_value = [c.IOS_WORKFLOW_PATH]
+        self.controller.run()
+        self.jobs.extend(self.ios_jobs)
+        self.ios_pr_runs = [dict(self.ios_run_info, conclusion="failure")]
+
+        def unreadable_tree(*args):
+            if args[0] in ("ls-tree", "cat-file"):
+                raise subprocess.CalledProcessError(128, "git")
+            return self.git_cmd(*args)
+
+        with patch.object(d, "git", side_effect=unreadable_tree):
+            self.controller.run()
+        self.assertEqual(self.merged, [])
+        self.assertIn("无法核对", self.records[-1]["body"])
+
+    def test_v6a_settled_isolated_and_async_main_ios_alert_topological(self):
+        m2 = "2" * 40
+        m1b = "3" * 40
+        m1 = "1" * 40
+        foreign = "9" * 40
+        self.controller.base = m2
+        self.ancestors = [m2, m1b, m1]
+
+        # 1) settled() ignores ci-ios.yml in_progress or failure completely
+        ci_main = dict(id=50, head_sha=m2, event="push", path=".github/workflows/ci.yml",
+                       status="completed", conclusion="success", head_repository=dict(full_name=REPO))
+        self.ios_main_runs = [
+            dict(id=300, head_sha=m2, head_branch="main", event="push", path=".github/workflows/ci-ios.yml",
+                 status="completed", conclusion="failure", run_attempt=1, head_repository=dict(full_name=REPO))
+        ]
+        with patch.object(c, "latest_run", return_value=ci_main), \
+                patch.object(d, "paths", return_value=["apps/android/app/src/main/App.kt"]), \
+                patch.object(self.controller, "status", return_value="通过"), \
+                patch.object(c.release, "merged_pr", return_value={"number": 8}), \
+                patch.object(d, "merged_intent", return_value={"policy": "skip", "version": None}), \
+                patch.object(self.controller, "notify"):
+            self.assertTrue(self.controller.settled())
+
+        # 2) in_progress, non-ancestor, foreign repo, wrong path -> 0 alerts; never calls api.pages for runs
+        self.records.clear()
+        self.ios_main_runs = [
+            dict(id=301, head_sha=m2, head_branch="main", event="push", path=".github/workflows/ci-ios.yml",
+                 status="in_progress", conclusion=None, run_attempt=1, head_repository=dict(full_name=REPO)),
+            dict(id=302, head_sha=foreign, head_branch="main", event="push", path=".github/workflows/ci-ios.yml",
+                 status="completed", conclusion="failure", run_attempt=1, head_repository=dict(full_name=REPO)),
+            dict(id=303, head_sha=m2, head_branch="main", event="push", path=".github/workflows/ci-ios.yml",
+                 status="completed", conclusion="failure", run_attempt=1, head_repository=dict(full_name="evil/repo")),
+            dict(id=304, head_sha=m2, head_branch="main", event="push", path=".github/workflows/other.yml",
+                 status="completed", conclusion="failure", run_attempt=1, head_repository=dict(full_name=REPO)),
+            dict(id=305, head_sha=m2, head_branch="feat/other", event="push", path=c.IOS_WORKFLOW_PATH,
+                 status="completed", conclusion="failure", run_attempt=1, head_repository=dict(full_name=REPO)),
+        ]
+        with patch.object(c.release, "merged_pr", return_value={"number": 8}):
+            self.controller.check_async_ios_main()
+        self.assertEqual(self.records, [])
+        self.assertEqual(self.ios_main_pages_queries, 0)
+
+        # 3) Topological order: newer M2 (id=199, success) supersedes older M1 (id=200, failure) -> 0 alerts
+        self.ios_main_runs = [
+            dict(id=200, head_sha=m1, head_branch="main", event="push", path=".github/workflows/ci-ios.yml",
+                 status="completed", conclusion="failure", run_attempt=1, head_repository=dict(full_name=REPO)),
+            dict(id=199, head_sha=m2, head_branch="main", event="push", path=".github/workflows/ci-ios.yml",
+                 status="completed", conclusion="success", run_attempt=1, head_repository=dict(full_name=REPO)),
+        ]
+        self.ios_main_jobs_by_attempt = {
+            (199, 1): [dict(id=1, name=d.IOS_JOB, head_sha=m2, status="completed", conclusion="success")],
+        }
+        self.controller.check_async_ios_main()
+        self.assertEqual(self.records, [])
+
+        # 4) M1 failed on attempt 2 (attempt 1 succeeded), M1b non-iOS advanced main -> 1 dedup alert across 3 polls
+        self.controller.base = m1b
+        self.ancestors = [m1b, m1]
+        self.ios_main_runs = [
+            dict(id=210, head_sha=m1, head_branch="main", event="push", path=".github/workflows/ci-ios.yml",
+                 status="completed", conclusion="success", run_attempt=1, head_repository=dict(full_name=REPO)),
+            dict(id=210, head_sha=m1, head_branch="main", event="push", path=".github/workflows/ci-ios.yml",
+                 status="completed", conclusion="failure", run_attempt=2, head_repository=dict(full_name=REPO)),
+        ]
+        self.ios_main_jobs_by_attempt = {
+            (210, 1): [dict(id=1, name=d.IOS_JOB, head_sha=m1, status="completed", conclusion="success")],
+            (210, 2): [dict(id=2, name=d.IOS_JOB, head_sha=m1, status="completed", conclusion="failure")],
+        }
+        with patch.object(c.release, "merged_pr", return_value={"number": 8}):
+            for _ in range(3):
+                self.controller.check_async_ios_main()
+        self.assertEqual(len(self.records), 1)
+        self.assertIn("主干异步 iOS CI 失败", self.records[0]["body"])
+        self.assertIn("不阻塞主干交付与 Android 发版", self.records[0]["body"])
+
+        # 5) merged_pr is None -> creates single deduped Issue
+        self.records.clear()
+        with patch.object(c.release, "merged_pr", return_value=None):
+            self.controller.check_async_ios_main()
+            self.controller.check_async_ios_main()
+        self.assertEqual(len(self.records), 1)
+        self.assertIn("交付协调失败", self.records[0]["title"])
+
+    def test_v6a_ios_api_fault_does_not_block_same_round_android_merge(self):
+        incomplete = dict(head_sha=self.base, head_branch="main", event="push", path=c.IOS_WORKFLOW_PATH,
+                          status="completed", conclusion="success", run_attempt=1, head_repository=dict(full_name=REPO))
+        self.ios_main_jobs_by_attempt = {(399, 1): [None]}
+        for bad_response in (
+            None, RuntimeError("HTTP 502"), IncompleteRead(b"partial"),
+            {"workflow_runs": [None]}, {"workflow_runs": [incomplete]},
+            {"workflow_runs": [dict(incomplete, id=399)]},
+        ):
+            with self.subTest(bad_response=bad_response):
+                self.merged.clear()
+                self.pr = None
+                self.controller.run()
+
+                def flaky(path, method="GET", data=None):
+                    if path.startswith("actions/workflows/ci-ios.yml/runs?event=push"):
+                        if isinstance(bad_response, Exception):
+                            raise bad_response
+                        return bad_response
+                    return self.request(path, method, data)
+
+                with patch.object(self.controller, "call", side_effect=flaky), \
+                        patch.object(c.release, "merged_pr", return_value=None), patch("builtins.print") as log:
+                    self.controller.run()
+                self.assertEqual(self.merged, [self.sha])
+                self.assertIn("::warning::", log.call_args.args[0])
+                self.assertEqual(self.records, [])
+
+    def test_v6a_unavailable_comment_authors_and_invalid_alert_targets(self):
+        failure = dict(id=400, head_sha=self.base, head_branch="main", event="push", path=c.IOS_WORKFLOW_PATH,
+                       status="completed", conclusion="failure", run_attempt=1, head_repository=dict(full_name=REPO))
+        for target in ({"number": 8}, {"url": "missing-number"}, {"number": 0}, {"number": "8"}):
+            with self.subTest(target=target):
+                self.merged.clear()
+                self.records.clear()
+                self.ios_main_runs = []
+                self.pr = None
+                self.controller.run()
+                self.ios_main_runs = [failure]
+                self.records.extend([{"user": None, "body": "deleted account"}, {}])
+                with patch.object(c.release, "merged_pr", return_value=target), patch("builtins.print") as log:
+                    self.controller.run()
+                    self.controller.check_async_ios_main()
+                self.assertEqual(self.merged, [self.sha])
+                if target == {"number": 8}:
+                    self.assertEqual(len(self.records), 3)
+                    self.assertIn("主干异步 iOS CI 失败", self.records[-1]["body"])
+                else:
+                    self.assertEqual(len(self.records), 2)
+                    self.assertIn("::warning::", log.call_args.args[0])

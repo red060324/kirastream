@@ -308,7 +308,13 @@ Base: {self.git("rev-parse", "HEAD").strip()}
         report.write_text(report.read_text().replace("BLOCKED","PASS"))
         self.cli("archive",APPLY="1",EXPECT=fp)
         self.assertNotIn("play.other",self.cap.read_text())
-        self.assertIn("play.new",self.cap.read_text())
+        self.assertNotIn("play.new", self.cap.read_text())
+        self.assertIn("### play.new", (self.cap.parent / "rules/new.md").read_text())
+        self.cli(name="")
+        self.git("add", "specs")
+        self.git("commit", "-m", "full archive")
+        self.cli("verify", SPEC_BASE=self.git("rev-parse", "main").strip(),
+                 SPEC_HEAD=self.git("rev-parse", "HEAD").strip())
 
     def test_hook_pressure(self):
         self.fixture()
