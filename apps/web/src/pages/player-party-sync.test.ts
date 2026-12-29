@@ -2,7 +2,7 @@ import React from 'react';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClientProvider } from '@tanstack/react-query';
 import type { ErrorData } from 'hls.js';
@@ -369,6 +369,37 @@ describe('V-10.b / V-11.a / V-11.b / V-12.a: WatchPage player, HLS teardown, dan
 });
 
 describe('V-13.a / V-14.a / V-14.b / V-15.a: WatchParty end-to-end video wiring, XSS, Autoplay, restricted rooms & teardown', () => {
+  it('keeps the new route when the user navigates during the leave handshake', async () => {
+    const apiClient = new WebApiClient();
+    vi.spyOn(apiClient, 'getWatchPartyRoom').mockResolvedValue({
+      roomCode: 'LIVE04',
+      hostName: '房主',
+      title: '退房测试',
+      episodeId: 1,
+      streamUrl: 'https://cdn.example/episode.mp4',
+      positionMs: 0,
+      isPlaying: false,
+      memberCount: 1,
+      members: ['房主'],
+    });
+    renderWithRouter(['/watch-party/LIVE04'], {
+      apiClient,
+      sessionStorage: makeMemoryStorage('session'),
+      WebSocketCtor: MockDomWebSocket as unknown as typeof WebSocket,
+    });
+    const leave = await screen.findByRole('button', { name: '退出房间' });
+    const ws = MockDomWebSocket.instances[0];
+    ws.emitOpen();
+    vi.useFakeTimers();
+    fireEvent.click(leave);
+    expect(ws.sent).toEqual([JSON.stringify({ type: 'leave' })]);
+    fireEvent.click(screen.getAllByRole('link', { name: '搜索' })[0]);
+    expect(screen.getByLabelText('搜索输入框')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    expect(screen.queryByLabelText('搜索输入框')).toBeTruthy();
+    expect(ws.closed).toBe(true);
+  });
+
   it('keeps the host stream on the visible player after the room lookup completes', async () => {
     const room: WatchPartyRoomView = {
       roomCode: 'HOST12',
@@ -535,9 +566,15 @@ describe('V-13.a / V-14.a / V-14.b / V-15.a: WatchParty end-to-end video wiring,
     });
     expect(hlsDestroySpy).toHaveBeenCalled();
 
-    // Explicit click Leave Room sends {"type":"leave"}
-    fireEvent.click(screen.getByRole('button', { name: '退出房间' }));
-    expect(ws1.sent).toContain(JSON.stringify({ type: 'leave' }));
+    // Stay in the room until the server acknowledges the one explicit leave.
+    const leave = screen.getByRole('button', { name: '退出房间' });
+    fireEvent.click(leave);
+    fireEvent.click(leave);
+    expect(ws1.sent.filter((s) => s === JSON.stringify({ type: 'leave' }))).toHaveLength(1);
+    expect(ws1.closed).toBe(false);
+    expect(screen.queryByRole('button', { name: '创建房间' })).toBeNull();
+    ws1.close();
+    await screen.findByRole('button', { name: '创建房间' });
     view1.unmount();
 
     // 2. Native restricted room (referer + userAgent): distinct native header notice, empty <video> emits 0 sync frames, local file aligns silently

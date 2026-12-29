@@ -188,6 +188,7 @@ function WatchPartyRoomScreen({ roomCode }: { roomCode: string }) {
   const [room, setRoom] = useState<WatchPartyRoomView | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [socketStatus, setSocketStatus] = useState<WatchPartySocketStatus>('connecting');
+  const [leaving, setLeaving] = useState(false);
   const [members, setMembers] = useState<string[]>([]);
   const [messages, setMessages] = useState<WatchPartyChatMessage[]>([]);
   const [chatInput, setChatInput] = useState('');
@@ -460,9 +461,11 @@ function WatchPartyRoomScreen({ roomCode }: { roomCode: string }) {
 
   const handleExplicitLeave = async () => {
     const sock = socketRef.current;
+    setLeaving(true);
     teardownMedia();
     if (sock) {
       await sock.leaveRoom();
+      if (socketRef.current !== sock) return;
     }
     navigate('/watch-party');
   };
@@ -524,6 +527,7 @@ function WatchPartyRoomScreen({ roomCode }: { roomCode: string }) {
           <button
             type="button"
             className="ks-btn ks-btn-danger"
+            disabled={leaving}
             onClick={() => void handleExplicitLeave()}
           >
             退出房间

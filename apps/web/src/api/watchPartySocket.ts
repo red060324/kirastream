@@ -72,6 +72,7 @@ export class WatchPartySocket {
   private disposed = false;
   private expired = false;
   private leaving = false;
+  private finishLeaveWait: (() => void) | null = null;
   private probing = false;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -116,50 +117,30 @@ export class WatchPartySocket {
    * WS not OPEN: calls POST /api/v1/watch-party/rooms/{code}/leave.
    */
   async leaveRoom(): Promise<void> {
-    if (this.leaving) return;
+    if (this.disposed || this.leaving) return;
     this.leaving = true;
-    this.disposed = true;
     this.clearTimersAndListeners();
 
     const socket = this.ws;
-    const isOpen = socket !== null && socket.readyState === this.WebSocketCtor.OPEN;
-
-    if (isOpen && socket) {
+    if (socket && socket.readyState === this.WebSocketCtor.OPEN) {
       await new Promise<void>((resolve) => {
-        let settled = false;
         const finish = () => {
-          if (settled) return;
-          settled = true;
+          this.finishLeaveWait = null;
           clearTimeout(timeoutId);
-          socket.onopen = null;
-          socket.onmessage = null;
-          socket.onerror = null;
-          socket.onclose = null;
-          this.ws = null;
           resolve();
         };
-        const timeoutId = setTimeout(() => {
-          try {
-            socket.close();
-          } catch {
-            // Ignore close errors
-          }
-          finish();
-        }, this.leaveCloseTimeoutMs);
-
+        const timeoutId = setTimeout(finish, this.leaveCloseTimeoutMs);
+        this.finishLeaveWait = finish;
+        socket.onmessage = null;
         socket.onclose = finish;
         try {
           const frame: WatchPartyInboundFrame = { type: 'leave' };
           socket.send(JSON.stringify(frame));
         } catch {
-          try {
-            socket.close();
-          } catch {
-            // Ignore close errors
-          }
           finish();
         }
       });
+      this.closeLocalSocketOnly();
     } else {
       this.closeLocalSocketOnly();
       try {
@@ -169,6 +150,8 @@ export class WatchPartySocket {
       }
     }
 
+    if (this.disposed) return;
+    this.disposed = true;
     this.callbacks.onStatusChange('closed');
   }
 
@@ -180,6 +163,8 @@ export class WatchPartySocket {
     if (this.disposed) return;
     this.disposed = true;
     this.clearTimersAndListeners();
+    // The screen can unmount while an explicit leave is waiting for the server.
+    this.finishLeaveWait?.();
     this.closeLocalSocketOnly();
   }
 
@@ -194,7 +179,7 @@ export class WatchPartySocket {
   }
 
   private sendFrame(frame: WatchPartyInboundFrame): boolean {
-    if (!this.ws || this.ws.readyState !== this.WebSocketCtor.OPEN) {
+    if (this.leaving || !this.ws || this.ws.readyState !== this.WebSocketCtor.OPEN) {
       return false;
     }
     try {

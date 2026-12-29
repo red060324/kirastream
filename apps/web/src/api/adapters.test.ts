@@ -243,6 +243,35 @@ describe('V-10.b / V-11.a / V-11.b / V-12.a: HlsPlaybackController Safari-first,
 });
 
 describe('V-14.b / V-15.a: WatchPartySocket 1006->HTTP 404 probe, sessionStorage isolation, grace-safe dispose & explicit leave', () => {
+  it.each(['online', 'offline'])('retires an in-flight %s leave on route disposal without a late callback', async (mode) => {
+    const onStatusChange = vi.fn();
+    const leaveWatchPartyRoom = vi.fn().mockResolvedValue({ roomCode: 'LIVE04', destroyed: true });
+    const socket = new WatchPartySocket({
+      apiBaseUrl: 'https://api.example.com',
+      apiClient: { getWatchPartyRoom: vi.fn(), leaveWatchPartyRoom },
+      roomCode: 'LIVE04',
+      nickname: 'Eve',
+      callbacks: { onFrame: vi.fn(), onStatusChange },
+      WebSocketCtor: MockWebSocket as unknown as typeof WebSocket,
+    });
+    socket.connect();
+    const ws = MockWebSocket.instances[0];
+    ws.emitOpen();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    if (mode === 'offline') ws.emitAbnormalClose1006();
+    const pending = socket.leaveRoom();
+    socket.disposeWithoutLeaving();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(ws.readyState).toBe(MockWebSocket.CLOSED);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await pending;
+
+    expect(ws.sent).toEqual(mode === 'online' ? [JSON.stringify({ type: 'leave' })] : []);
+    expect(leaveWatchPartyRoom).toHaveBeenCalledTimes(mode === 'online' ? 0 : 1);
+    expect(onStatusChange).not.toHaveBeenCalledWith('closed');
+    expect(MockWebSocket.instances).toHaveLength(1);
+  });
+
   it('isolates clientId per sessionStorage tab, stops reconnecting after WS 1006 + HTTP 404 probe, and handles explicit leave online/offline', async () => {
     vi.useFakeTimers();
 
@@ -326,7 +355,9 @@ describe('V-14.b / V-15.a: WatchPartySocket 1006->HTTP 404 probe, sessionStorage
     ws3.emitOpen();
     const leavePromise = sock3.leaveRoom();
     expect(ws3.sent).toEqual([JSON.stringify({ type: 'leave' })]);
-    await vi.advanceTimersByTimeAsync(300);
+    await vi.advanceTimersByTimeAsync(299);
+    expect(ws3.closed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
     await leavePromise;
     expect(ws3.closed).toBe(true);
     expect(leaveHttp2).not.toHaveBeenCalled();
