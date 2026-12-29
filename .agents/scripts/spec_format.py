@@ -15,7 +15,7 @@ PLACEHOLDER = re.compile(r"\b(?:TODO|TBD|FIXME|XXX)\b|待填写|待补充|<[^<>\
 
 
 def safe(path):
-    for part in (path, *path.parents):
+    for part in (*reversed(path.parents), path):
         if part.is_symlink():
             raise ValueError(f"{part} 符号链接，改用仓库内真实路径")
     return path
@@ -49,9 +49,22 @@ def visible(text):
         yield n, "".join(parts).strip()
 
 
+def appendix(lines):
+    """Only visible results below the heading count. Preserve their document line numbers."""
+    remaining = iter(lines)
+    for _, line in remaining:
+        if line == "## 实测结果":
+            break
+    return list(remaining)
+
+
 def metadata(path):
+    return metadata_text(content(path), path)
+
+
+def metadata_text(text, path):
     fields = {}
-    for n, line in visible(content(path)):
+    for n, line in visible(text):
         if n > 20:
             break
         key, sep, value = line.partition(":")
@@ -114,15 +127,26 @@ def research_digest(folder):
                 for chunk in iter(lambda: stream.read(65536), b""):
                     h.update(chunk)
             hashes[str(path.relative_to(folder))] = h.hexdigest()
+    return research_fingerprint(hashes)
+
+
+def research_fingerprint(hashes):
     return hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
 
 
+DESIGN = ("spec.md", "plan.md", "tasks.md", "test-plan.md")
+
+
 def digest(folder, investigation=None):
+    return digest_texts({name: content(folder / name) for name in DESIGN}, investigation)
+
+
+def digest_texts(documents, investigation=None):
     h = hashlib.sha256()
     if investigation:
         h.update(investigation.encode())
-    for name in ("spec.md","plan.md","tasks.md","test-plan.md"):
-        text = content(folder / name)
+    for name in DESIGN:
+        text = documents[name].replace("\r\n", "\n").replace("\r", "\n")
         if name == "spec.md":
             text = re.sub(r"(?im)^([- *]*status[* ]*:).*", r"\1", text)
         if name == "tasks.md":
@@ -134,9 +158,10 @@ def digest(folder, investigation=None):
 
 
 class Change:
-    def __init__(self, folder, branch, hook=False):
+    def __init__(self, folder, branch, hook=False, *, documents=None, investigation=None):
         self.folder = folder
-        self.meta = metadata(folder/"spec.md")
+        self.documents = documents
+        self.meta = metadata_text(self.text("spec.md"), folder/"spec.md")
         self.status = self.meta.get("status", "UNKNOWN")
         self.full = self.meta.get("tier") == "Full"
         self.done = self.status == "IMPLEMENTED"
@@ -144,16 +169,26 @@ class Change:
         self.rules, self.scenes, self.tests = {}, {}, {}
         self.scope_links = {}
         self.elevated = not self.full and self.meta.get("risk") == "elevated"
-        self.research = research_digest(folder) if self.full and not hook else None
-        self.digest = digest(folder, self.research)
+        self.research = None
+        if self.full and not hook:
+            self.research = research_digest(folder) if documents is None else investigation
+            if not self.research:
+                raise ValueError("归档缺少调研指纹")
+        self.digest = digest_texts({name: self.text(name) for name in DESIGN}, self.research)
         self.read(branch)
+
+    def text(self, name):
+        """An object-backed change never fills a missing document from the checkout."""
+        if self.documents is None:
+            return content(self.folder/name)
+        return self.documents.get(name, "").replace("\r\n", "\n").replace("\r", "\n")
 
     def issue(self, file, n, message, warn=False):
         (self.warnings if warn else self.errors).append(f"{file}:{n} {message}")
 
-    def table(self, file, header, pattern):
+    def table(self, file, header, pattern, lines=None):
         seen = set()
-        for n, row in rows(self.files[file], header, lambda i,m: self.issue(file,i,m)):
+        for n, row in rows(self.files[file] if lines is None else lines, header, lambda i,m: self.issue(file,i,m)):
             key = row[0]
             if key in seen or not re.fullmatch(pattern, key):
                 self.issue(file, n, f"{key} 编号重复或错误，请修正")
@@ -180,11 +215,12 @@ class Change:
             names.append("plan.md")
         if self.full or self.elevated:
             names.append("review.md")
-        report = "report.md" if self.full or (self.folder/"report.md").exists() else tests
+        has_report = (self.folder/"report.md").exists() if self.documents is None else "report.md" in self.documents
+        report = "report.md" if self.full or has_report else tests
         if self.done and report != tests:
             names.append(report)
         for name in names:
-            lines = self.files[name] = list(visible(content(self.folder/name)))
+            lines = self.files[name] = list(visible(self.text(name)))
             if not any(s and not s.startswith("#") for _,s in lines):
                 self.issue(name,1,"补齐正文或缺失文件")
             for n, line in lines:
@@ -237,7 +273,7 @@ class Change:
             if ac not in assigned or not any(s[0]==ac for s in self.scenes.values()):
                 self.issue(spec,self.rules[acs[ac]][3],f"{ac} 需场景及 PRE_MERGE 任务，核对 tasks.md")
         if not self.full:
-            appendix = content(self.folder/tests).partition("\n## 实测结果\n")[2]
+            appendix = self.text(tests).partition("\n## 实测结果\n")[2]
             if any(re.match(r"^\|\s*(?:测试 ID\s*\|\s*场景 ID|V-\d+(?:\.\w+)?\s*\|\s*S-\d+\s*\|)", row)
                    for _,row in visible(appendix)):
                 self.issue(tests,1,"实测附录不得追加测试设计，移入正文重审")
@@ -253,13 +289,13 @@ class Change:
             self.proof(report)
 
     def proof(self, report):
-        raw = content(self.folder/report)
+        lines = self.files[report]
         if report == "test-plan.md":
-            raw = raw.partition("\n## 实测结果\n")[2]
-        if not any(line == "Digest: " + self.digest for _, line in visible(raw)):
+            lines = appendix(lines)
+        if not any(line == "Digest: " + self.digest for _, line in lines):
             self.issue(report,1,"重新核验当前材料并更新 Digest")
         passed = set()
-        for n,vid,env,data,actual,link,status in self.table(report,RESULT,r"V-\d+(?:\.[a-z]+)?"):
+        for n,vid,env,data,actual,link,status in self.table(report, RESULT, r"V-\d+(?:\.[a-z]+)?", lines):
             if (vid not in self.tests or status != "PASS" or
                 re.search("旧版失败|未测|跳过|no test files|静态检查|SKIP|BLOCKED|N/A",env+actual+link,re.I)):
                 self.issue(report,n,f"{vid} 需有效必测编号与实测 PASS 证据")

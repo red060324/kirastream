@@ -1,0 +1,37 @@
+2026-12-28 +08，基线 c56ad2f85a1776fe51822da19a3cbc103d069536。在仓库根目录执行，每段从根目录重新开始。
+本地单测和合成实验只用临时仓或替身，日志中的线上字样来自模拟输入。未访问主机、未写入远端。
+
+$ python3 -B - <<'PY'
+import subprocess as sp,sys
+sys.path.insert(0,'.agents/scripts')
+from spec_flow import sections
+p=':specs/capabilities/playback/spec.md'
+def oid(r): return sp.check_output(['git','rev-parse',r+p],text=True).strip()
+def rules(r): return sections(sp.check_output(['git','show',r+p],text=True),'playback')[1]
+a,b,c='1217763','5fbfa85','f17a9ae'
+def delta(h):
+    x,y=rules(h),rules(b)
+    return {k for k in set(x)|set(y) if x.get(k)!=y.get(k)}
+print('changed',len(delta(a)),len(delta(c)),'same ID',len(delta(a)&delta(c)))
+for h in [b,c,'c56ad2f']:
+    v=sp.run(['git','merge-file','--object-id','--stdout',oid(a),oid(b),oid(h)],capture_output=True)
+    print(a,b,h,'return',v.returncode,'blocks',v.stdout.count(b'<<<<<<< '))
+PY
+changed 3 6 same ID 0
+1217763 5fbfa85 5fbfa85 return 0 blocks 0
+1217763 5fbfa85 f17a9ae return 1 blocks 1
+1217763 5fbfa85 c56ad2f return 1 blocks 1
+
+$ cd .agents/scripts && python3 -B -m unittest test_spec_flow.Changes.test_archive test_spec_flow.Changes.test_recovery
+..
+----------------------------------------------------------------------
+Ran 2 tests in 3.380s
+
+OK
+已恢复原文，请重新预览
+
+交换试合的左右两边，起点不变
+$ p=specs/capabilities/playback/spec.md
+$ git merge-file --object-id --stdout $(git rev-parse f17a9ae:$p 5fbfa85:$p 1217763:$p) >/dev/null
+$ echo "$?"
+1
