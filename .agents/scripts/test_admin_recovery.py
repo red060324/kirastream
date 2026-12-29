@@ -271,12 +271,21 @@ class AdminRecoveryTests(unittest.TestCase):
     def test_v1a_entry_regression_and_workflow_isolation(self):
         iso = ar.verify_workflow_isolation(REPO_ROOT)
         self.assertTrue(iso["ok"], iso)
-        self.assertFalse(iso["web_client_ready"])
+        self.assertTrue(iso["web_client_ready"])
         self.assertIn("release-web.yml", iso["workflows_checked"])
         self.assertIn("release-android.yml", iso["workflows_checked"])
         self.assertIn("deploy-backend.yml", iso["workflows_checked"])
-        with self.assertRaisesRegex(ValueError, "missing apps/web/package.json"):
-            pr.check_target_readiness("web", str(REPO_ROOT))
+        self.assertTrue(pr.check_target_readiness("web", str(REPO_ROOT)))
+
+        with tempfile.TemporaryDirectory(prefix="ks_admin_web_unready_") as tmp_dir:
+            unready_root = Path(tmp_dir)
+            shutil.copytree(REPO_ROOT / ".github" / "workflows", unready_root / ".github" / "workflows")
+            shutil.copytree(REPO_ROOT / "deploy", unready_root / "deploy")
+            unready_iso = ar.verify_workflow_isolation(unready_root)
+            self.assertTrue(unready_iso["ok"], unready_iso)
+            self.assertFalse(unready_iso["web_client_ready"])
+            with self.assertRaisesRegex(ValueError, "missing apps/web/package.json"):
+                pr.check_target_readiness("web", str(unready_root))
 
     def test_v2a_missing_target_ecs_build_only_and_web_masquerade(self):
         permit = _sample_permit()

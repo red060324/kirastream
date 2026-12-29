@@ -85,11 +85,21 @@ export interface OfficialSiteLink {
 
 export interface AnimeDetailResponse {
   anime: AnimeSummary;
+  aliases?: string[];
   summary: string;
   tags: string[];
   episodes: EpisodeItem[];
   officialSites: OfficialSiteLink[];
   demoStreamUrl: string;
+}
+
+export interface PopularResponse {
+  sort: string;
+  tag: string;
+  items: AnimeSummary[];
+  limit: number;
+  offset: number;
+  hasMore: boolean;
 }
 
 export interface SearchResponse {
@@ -115,6 +125,7 @@ export interface DanmakuItem {
   color: string;
   content: string;
   senderName: string;
+  source?: string;
   isSpoiler: boolean;
   createdAt: string;
 }
@@ -141,6 +152,27 @@ export interface DanmakuHeatmapResponse {
   buckets: number[];
 }
 
+export type SyncControlAction = 'play' | 'pause' | 'seek';
+
+export interface SyncControlPayload {
+  action: SyncControlAction;
+  positionMs: number;
+  sender: string;
+}
+
+export interface DanmakuWsInboundFrame {
+  type: 'send_danmaku' | 'sync_state';
+  payload?: SendDanmakuRequest;
+  sync?: SyncControlPayload;
+}
+
+export interface DanmakuWsOutboundFrame {
+  type: 'danmaku' | 'room_stats' | 'sync_state';
+  payload?: DanmakuItem;
+  onlineCount?: number;
+  sync?: SyncControlPayload;
+}
+
 export interface WatchProgressItem {
   profileId: string;
   episodeId: number;
@@ -164,6 +196,75 @@ export interface WatchHistoryResponse {
   items: WatchProgressItem[];
 }
 
+export interface ProgressConflictResponse {
+  code: string;
+  message: string;
+  latest: WatchProgressItem;
+}
+
+export type WatchPartyChatKind = 'user' | 'system';
+
+export interface WatchPartyChatMessage {
+  id: number;
+  kind: WatchPartyChatKind;
+  sender: string;
+  content: string;
+  createdAt: string;
+}
+
+export interface WatchPartyRoomView {
+  roomCode: string;
+  hostName: string;
+  episodeId: number;
+  title: string;
+  streamUrl: string;
+  referer?: string;
+  userAgent?: string;
+  positionMs: number;
+  isPlaying: boolean;
+  memberCount: number;
+  members: string[];
+}
+
+export interface CreateWatchPartyRequest {
+  hostName?: string;
+  episodeId: number;
+  title: string;
+  streamUrl: string;
+  referer?: string;
+  userAgent?: string;
+  positionMs?: number;
+  isPlaying?: boolean;
+}
+
+export interface CreateWatchPartyResponse {
+  roomCode: string;
+  deepLink: string;
+  shareUrl: string;
+  shareText: string;
+  room: WatchPartyRoomView;
+}
+
+export interface LeaveWatchPartyResponse {
+  roomCode: string;
+  destroyed: boolean;
+}
+
+export type WatchPartyInboundFrame =
+  | { type: 'chat'; content: string }
+  | { type: 'sync'; action: SyncControlAction; positionMs: number }
+  | { type: 'leave' };
+
+export interface WatchPartyOutboundFrame {
+  type: 'room_state' | 'chat' | 'sync' | 'presence';
+  room?: WatchPartyRoomView;
+  messages?: WatchPartyChatMessage[];
+  chat?: WatchPartyChatMessage;
+  sync?: SyncControlPayload;
+  onlineCount?: number;
+  members?: string[];
+}
+
 export interface FileFingerprintItem {
   fileHash16m: string;
   fileSize: number;
@@ -184,6 +285,11 @@ export interface AdminOverviewResponse {
 export interface FilterWordsResponse {
   words: string[];
   count: number;
+}
+
+export interface AiRecommendRequest {
+  query: string;
+  topK?: number;
 }
 
 export interface AiRecommendItem {
