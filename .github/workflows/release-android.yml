@@ -25,13 +25,9 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
   pull-requests: read
   actions: read
-
-concurrency:
-  group: kirastream-android-release
-  cancel-in-progress: false
 
 env:
   DELIVERY_MODE: ${{ vars.DELIVERY_MODE }}
@@ -39,10 +35,12 @@ env:
   DELIVERY_STOPPED: ${{ vars.DELIVERY_STOPPED }}
   DELIVERY_REPLACEMENT: ${{ vars.DELIVERY_REPLACEMENT }}
   DELIVERY_BOOTSTRAP: ${{ vars.DELIVERY_BOOTSTRAP }}
+  ECS_HOST_KEY: ${{ vars.ECS_HOST_KEY }}
+  API_URL: ${{ vars.KIRASTREAM_API_URL }}
 
 jobs:
   preflight:
-    if: github.ref == 'refs/heads/main' && vars.DELIVERY_MODE == 'merge'
+    if: github.repository == 'red060324/kirastream' && github.ref == 'refs/heads/main' && vars.DELIVERY_MODE == 'merge'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -65,9 +63,15 @@ jobs:
     if: needs.preflight.outputs.ship == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    concurrency:
+      group: kirastream-android-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: read
     env:
       PREVIEW_BINDING: ${{ inputs.preview }}
-      API_URL: ${{ vars.KIRASTREAM_API_URL }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -79,6 +83,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
         run: python3 -B .agents/scripts/release.py plan
+      - name: Require pinned ECS host before signing
+        if: steps.plan.outputs.ready == 'true'
+        run: '[[ "$ECS_HOST_KEY" =~ ^ssh-ed25519\ [A-Za-z0-9+/]+=*$ ]]'
       - name: Check release inputs
         if: steps.plan.outputs.ready == 'true'
         env:
@@ -98,23 +105,8 @@ jobs:
       - name: Require matching ECS deployment when backend changed
         if: steps.plan.outputs.ready == 'true'
         env:
-          BEFORE: ${{ github.event.before }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then BEFORE=HEAD^1; fi
-          git diff --no-renames --name-only "$BEFORE" "$GITHUB_SHA" > "$RUNNER_TEMP/changed"
-          if grep -Eq '^(services/api/|deploy/docker-compose\.ecs\.yml$|\.github/workflows/deploy-backend\.yml$)' "$RUNNER_TEMP/changed"; then
-            for i in {1..90}; do
-              result=$(gh run list --workflow deploy-backend.yml --event push --commit "$GITHUB_SHA" --limit 1 --json conclusion --jq '.[0].conclusion // ""')
-              case "$result" in
-                success) exit 0 ;;
-                "") sleep 10 ;;
-                *) echo "Backend deployment: $result"; exit 1 ;;
-              esac
-            done
-            exit 1
-          fi
+        run: python3 -B .agents/scripts/delivery_guard.py dependencies
       - uses: actions/setup-java@v4
         if: steps.plan.outputs.ready == 'true'
         with:
@@ -152,6 +144,7 @@ jobs:
           gradle :app:testDebugUnitTest :app:assembleRelease --no-daemon \
             "-PKIRASTREAM_API_URL=$API_URL" "-PKIRASTREAM_VERSION_NAME=$VERSION" "-PKIRASTREAM_VERSION_CODE=$CODE"
       - name: Verify signed build, create tag and publish assets
+        id: published
         if: steps.plan.outputs.ready == 'true' && steps.plan.outputs.resume != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -164,21 +157,56 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
         run: python3 -B .agents/scripts/release.py verify
-      - name: Sync OTA and roll back on failed health check
+      - name: Prepare OTA and check local API
+        id: ota
         if: steps.plan.outputs.ready == 'true'
-        uses: appleboy/ssh-action@v1.2.0
         env:
-          APP_VERSION: ${{ steps.verified.outputs.version }}
-          NOTES64: ${{ steps.verified.outputs.notes }}
-          SCRIPT64: ${{ steps.verified.outputs.script }}
-        with:
-          host: ${{ secrets.ECS_HOST }}
-          username: root
-          key: ${{ secrets.ECS_SSH_KEY }}
-          envs: APP_VERSION,NOTES64,SCRIPT64
-          script: |
-            set -euo pipefail
-            printf %s "$SCRIPT64" | base64 -d | python3 -
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          RESUME: ${{ steps.plan.outputs.resume }}
+        run: python3 -B .agents/scripts/ota_remote.py prepare
       - name: Check live API and update URL
         if: steps.plan.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
         run: python3 -B .agents/scripts/release.py health
+      - name: Confirm OTA after public and local checks
+        id: confirmed
+        if: steps.plan.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          OTA_RECEIPT: ${{ steps.ota.outputs.receipt }}
+        run: python3 -B .agents/scripts/ota_remote.py confirm
+      - name: Report unconfirmed OTA
+        if: failure() && steps.confirmed.outcome != 'success'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          RESUME: ${{ steps.plan.outputs.resume }}
+          PUBLISHED: ${{ steps.published.outcome }}
+          ATTEMPTED: ${{ steps.published.outputs.publication_attempted }}
+          VERIFIED: ${{ steps.verified.outcome }}
+          PREPARED: ${{ steps.ota.outcome }}
+        run: |
+          if [[ "$VERIFIED" == success ]]; then
+            if [[ "$PREPARED" == success ]]; then
+              stage="公开制品已核验，外部验证或确认未完成。请核对宿主当前代和确认回执"
+            else
+              stage="公开制品已核验，OTA 准备结果未确认。请核对宿主当前代及待确认记录"
+            fi
+          elif [[ "$RESUME" == true || "$PUBLISHED" == success ]]; then
+            stage="制品已公开，公开附件尚未核实。请核对标签、附件与原签署"
+          elif [[ "$ATTEMPTED" == true ]]; then
+            stage="公开结果未知。请先回查标签、草稿和公开附件"
+          else
+            exit 0
+          fi
+          echo "Android $VERSION · $stage。请从原任务恢复，勿重发或重新打标签。" >> "$GITHUB_STEP_SUMMARY"
+      - name: Clean up signed local candidates
+        if: always()
+        run: rm -f apps/android/app/build/outputs/apk/release/app-release.apk KiraStream-android-v*.apk KiraStream-android-v*.apk.sha256 release.json
