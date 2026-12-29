@@ -1,0 +1,70 @@
+KiraStream Admin 权限治理草稿核对记录
+日期 2026-12-29
+版本 c7248c97960059c37fc4ece93d4c650faf5310e7
+性质 仅列仓库可复核的观察和本地检查。无运行环境参数、原始请求、原始日志或访问资料。
+
+A. 来源和保全
+
+早期设计基于 0817e0a8，旧版方案摘要前缀 4f6dbe75。该摘要仅用于区分历史版本。已逐项复核旧稿的来源、三项决定、验证条目和审阅问题。公开稿对材料作了重新编写，不能用旧摘要校验新文件。接手无需原件或对话。
+本地在整合前逐文件保存独立副本，按 SHA-256 比对 7 项。当前分支快进到指定基线后再次比对 7 项一致。原文件另行保留在提交范围之外。公开稿继续使用原文件名和变更编号。
+
+文件                              原件字节数   公开稿承接内容
+research.md                       32910       事实、依据、风险与证据新位置
+evidence/admin-baseline-audit.txt 22308       版本差异、实验边界和取舍摘要
+spec.md                           18655       范围、三项设计、七项材料验收
+plan.md                           32051       契约、资源、存储核对及安全退路
+tasks.md                           1801       文档任务、待核实事项、接手步骤
+test-plan.md                      38515       按原编号核对断言和后续演练
+review.md                         25022       既往问题摘要及本版独立复核
+
+B. 主干变化
+
+旧基线到当前基线是单向推进，共 198 个提交。可用 git diff --name-status 0817e0a8 c7248c9796 加仓库相对路径复查。Admin 新增图标和入口引用，src、共享类型和 OpenAPI 在两个提交间无差异。四类治理相关的主要 HTTP 处理文件未变。服务装配、图片缓存、版本读取、客户端进度冲突处理、部署及交付检查有变化。旧行号或旧的运行记录不能代替当前验证。
+#87 提供离线进度与并行检查。分别运行 make project-status OFFLINE=1 和 make parallel-check OFFLINE=1，能识别本变更为草稿。结果只描述本地可见记录，不代表远端状态。
+#88 引入按文件维护新能力的规则。make spec-rules DOMAIN=workflow 在当前基线列出 32 项，未发现本稿使用的七个新增标识。按 ID 核对 workflow.capability-preview 与 workflow.ota-live-read 可定位独立文件，playback.sync-conflict-recovery 与 diagnostics.api-request 仍在原域入口。新旧位置须一起读取。
+#89 更新版本元数据读取及恢复要求。健康信息、版本信息和治理权限分别判断。版本与图片行为仅作为相邻能力回归对照。
+
+C. Admin 文件核对
+
+git ls-files apps/admin 在当前基线列出 14 个文件，逐一阅读。源码和测试使用当前目录的文件版本。
+入口及资产    index.html、public/favicon.svg、src/main.tsx、src/styles/admin.css
+功能与测试    src/App.tsx、src/api/adminApi.ts、src/utils/admin.ts、src/utils/admin.test.ts
+构建与声明    Dockerfile、README.md、package.json、src/env.d.ts、tsconfig.json、vite.config.ts
+
+入口装配查询客户端，主页面有概览、词库、历史及索引四类查询和四类操作。桌面浏览器所见的真实状态未在本次测试。工具测试只覆盖词条归一化、边界和播放时间格式。README 的规划清单不能单独证明运行能力。
+
+D. 已确认取舍的公开摘要
+
+历史设计对照后保留以下三个方向。一次设计确认分别映射到 U-7、U-8、U-9，授权止于设计。旧编号 1 至 6 不再使用。
+7  最小访问范围。按一名指定维护者、经核实的受限入口和服务端授权设计。未证实条件时不开放。若要多人协作或独立追责，另议身份模型。
+8  停止跨档案历史读取和后台展示。保留具体档案与默认档案的消费端行为，不增加替代汇总入口。
+9  隔离指纹新增与覆盖，保留已有数据和读取。先查明兼容影响，调查完成不触发恢复写入。
+实际人员、部署状态、访问方式和使用者清单不能从设计取舍得出。其他建议没有随同批准。
+
+E. 当前版本实测
+
+使用本地依赖与已安装工具，不连接生产系统。Go 1.22.12，Node 26.0.0，npm 11.12.1。
+make test-quick 和 make pre-merge 均退出 0。覆盖合规扫描、Go 静态检查、带竞态检测的 Go 测试、工作区类型检查与现有前端单测。无测试的包不计行为覆盖。首次附加的离线校验设置使工具链校验未启动，恢复工具链正常校验后通过。链接器有非阻塞 LC_DYSYMTAB 警告。
+单独运行 npm run typecheck --workspace @kirastream/admin 和 npm run test --workspace @kirastream/admin，均成功，1 个测试文件，2 个用例。另由 Vite 在禁用环境文件、关闭写盘的模式下构建，内存结果含入口脚本、样式和 HTML。没有打包发布或运行容器。
+只读解析 OpenAPI 3.0.3，得到 10 个路径。分别解析本地、目标和参考编排的服务清单，数量依次为 2、3、3。仅参考编排列出 Admin。编排清单不能证明现场状态。
+在当前基线对 specs/ 之外全仓检索 /api/v1/media/fingerprints、MEDIA_HASH_FILE_16M 与 MediaFingerprintCalculator，仅命中后端路由与单测（sync_handler.go、sync_admin_test.go）、KMP 本地指纹计算器及单测（MediaFingerprintCalculator*.kt）与共享 IPC 常量声明（packages/shared-types/src/index.ts），未发现仓内客户端 HTTP 指纹写入调用；该结果仅覆盖本仓，不能证明不存在仓外调用方。
+在 services/api 对 transport、repository 两个包按名称选取下列 12 个已有 Go 测试，开启竞态检测并关闭测试结果缓存。全部通过，未出现跳过的所选顶层测试。只用于复核基线，不能作为拟议行为已经实现的证明。
+
+TestAccessLogPrivacyAndShortCircuits
+TestAccessLogProgressConflict
+TestAccessLogWebSockets
+TestImageProxyHandler_AllowsBangumiPicAndRejectsUnsafePaths
+TestImageProxyHandler_DiskCacheHitAndConditional304
+TestImageProxyHandler_SingleflightCallerCancelIsolation
+TestAiHandler_RecommendAndReindex
+TestAppVersionContract
+TestHealthHandler
+TestSyncHandler_OptimisticLockCASAndFingerprints
+TestAdminHandler_LockFreeACFilterHotReloadUnderConcurrency
+TestSnapshots_RoundTripPersistence
+
+F. 反例与限制
+
+原有进度用例验证首次提交与旧版本冲突。一次创建成功不足以证明可继续更新。快照用例覆盖弹幕和首次进度重载，未证明指纹或最后确认版本跨重启保留。图片测试使用受控替身或本地样本，没有验证外部上游。
+旧资料中的示例请求、环境参数、内部复现实验和原始输出没有随本次迁移公开。涉及异步会话、索引启动和存储异常的结论按当前代码重新界定，复现条件列在验证计划中，未把旧实验计为本版实测。
+未运行真实浏览器、客户端设备、PG 或 Redis 集成、生产访问、故障切换、升级及恢复演练。不能以现有测试或草稿复核推断任何上线条件已满足。
