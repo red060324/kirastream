@@ -1,9 +1,10 @@
 """Main-only preflight before requesting a production environment."""
 import os
 import sys
+import time
+
 import delivery_queue as queue
 import delivery_origin as origin
-import time
 import delivery as d
 import release
 import ota
@@ -96,11 +97,13 @@ def wait_for_ecs(api, sha, attempts=90):
 def wait_for_preflight(api, sha, attempts=90):
     """ECS may build while CI runs. Never wait for the Android writer, which needs ECS."""
     for attempt in range(attempts):
-        run = queue.checked_run(api, queue.CI, sha)
-        if (all(run.passed(n) for n in (*d.JOBS, queue.PRE)) and
-                (run.success or run.known_failure(queue.ANDROID_WRITERS, queue.ANDROID_GATES, False))):
-            return
-        d.require(run.status != "completed", "主干检查或 Android 预检未通过")
+        run = actions.push_run(api, queue.CI, sha, api.pages, queue.Run)
+        if run is not None:
+            if (all(run.passed(n) for n in (*d.JOBS, queue.PRE)) and
+                    (run.success or run.known_failure(queue.ANDROID_WRITERS, queue.ANDROID_GATES, False))):
+                return
+            d.require(run.status in ("requested", "queued", "waiting", "in_progress", "pending")
+                      and run.result is None, "主干检查或 Android 预检未通过")
         if attempt + 1 < attempts:
             time.sleep(10)
     raise ValueError("仍在等待主干检查及发布预检")

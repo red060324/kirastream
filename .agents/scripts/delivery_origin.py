@@ -76,6 +76,16 @@ def verify(api, policy, lane, *, scheduling=False, allow_skip=False):
     workflow = q.ECS if lane == "ecs" else ("release-android.yml" if manual else q.CI)
     require(q.workflow_path(run["path"], sha) == ".github/workflows/" + workflow and sha not in policy.stopped
             and not policy.replacement.startswith(sha + ":"), "原交付已停止或工作流不符")
+    if manual:
+        identity = api.request("actions/workflows/" + workflow)
+        require(q.positive(run["workflow_id"]) and identity["id"] == run["workflow_id"] and
+                identity["path"] == ".github/workflows/" + workflow, "手工作业工作流不符")
+    elif scheduling:
+        # Even a preflight may open a protected build environment. An older run
+        # must not displace a newer one for the very same merge.
+        latest = q.checked_run(api, workflow, sha)
+        require(latest.number == n and latest.attempt == run["run_attempt"]
+                and latest.status == "in_progress" and latest.result is None, "不是当前调度尝试")
     main = api.request("commits/main")["sha"]
     if manual:
         release.guard(sha)

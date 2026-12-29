@@ -76,6 +76,7 @@ def submit(operation):
     require(operation == expected and request in dict(current.REQUESTS[stage]), "写入身份不符")
     key = os.environ["READY_KEY"]
     if key == "verified":
+        permit.check_binding(proof)
         require(stage in ("draft", "ecs-push"), "此写点不支持跳过")
         if stage == "ecs-push":
             require(proof["target"] == "sha256:" + os.environ["DELIVERY_CONTENT"], "镜像目标有误")

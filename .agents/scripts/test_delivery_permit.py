@@ -240,7 +240,7 @@ class ProductionTest(unittest.TestCase):
             self.write()
         self.rows[B].separate = True
         self.api.manual = [dict(id=449, event="workflow_dispatch", repository=dict(full_name=self.api.repo),
-                                path=".github/workflows/release-android.yml")]
+                                workflow_id=13, path=".github/workflows/release-android.yml")]
         with self.assertRaises(ValueError):
             self.write()
         self.api.manual.clear()
@@ -264,6 +264,39 @@ class ProductionTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 origin.verify(self.api, POLICY, "ecs")
 
+    def test_scheduling_binds_live_workflow_and_latest_same_sha_run(self):
+        self.grant("ecs-push")
+        self.assertEqual(origin.verify(self.api, POLICY, "ecs", scheduling=True)[1].sha, A)
+        with patch.dict(self.api.current, workflow_id=77), self.assertRaises(ValueError):
+            origin.verify(self.api, POLICY, "ecs", scheduling=True)
+        self.api.add(A, q.ECS, result=None)
+        with self.assertRaises(ValueError):
+            origin.verify(self.api, POLICY, "ecs", scheduling=True)
+
+    def test_verified_noop_cannot_carry_a_previous_attempt_into_deploy(self):
+        self.workspace()
+        self.grant("ecs-push")
+        with patch.dict(os.environ, READY_KEY="verified", GITHUB_RUN_ATTEMPT="2"), self.assertRaises(ValueError):
+            submit.submit("ecs-push")
+        self.assertNotIn("digest", self.outputs)
+        with patch.dict(os.environ, READY_KEY="verified"):
+            submit.submit("ecs-push")
+        self.assertEqual(self.outputs["digest"], IMAGE)
+
+    def test_core_waits_for_ci_visibility_but_never_retries_malformed_identity(self):
+        api = History()
+        def arrive(seconds):
+            self.assertEqual(seconds, 10)
+            api.add(A)
+        with patch.object(guard.time, "sleep", side_effect=arrive) as pause:
+            guard.wait_for_preflight(api, A, attempts=2)
+            pause.assert_called_once()
+            _, jobs = api.add(A, attempt=2)
+            jobs[0]["run_attempt"] = 1
+            with self.assertRaises(ValueError):
+                guard.wait_for_preflight(api, A, attempts=2)
+            pause.assert_called_once()
+
     def test_unrelated_skip_preflight_does_not_depend_on_failed_a_permit(self):
         self.grant("ota-prepare")
         self.control.update(conclusion="failure")
@@ -278,7 +311,7 @@ class ProductionTest(unittest.TestCase):
     def test_manual_preview_refuses_signed_tip_even_with_correct_sha(self):
         self.grant("ota-recover")
         self.api.current = dict(self.api.current, id=18, event="workflow_dispatch",
-                                path=".github/workflows/release-android.yml")
+                                workflow_id=13, path=".github/workflows/release-android.yml")
         os.environ.update(GITHUB_RUN_ID="18", GITHUB_EVENT_NAME="workflow_dispatch")
         with patch.object(release, "guard"), patch("android_preview.preflight"), self.assertRaises(ValueError):
             origin.verify(self.api, POLICY, "android", scheduling=True)
@@ -470,7 +503,7 @@ class ProductionTest(unittest.TestCase):
         self.grant("public")
         self.checkout = B
         self.api.current = dict(self.api.current, id=18, head_sha=B, event="workflow_dispatch",
-                                path=".github/workflows/release-android.yml@refs/heads/main")
+                                workflow_id=13, path=".github/workflows/release-android.yml@refs/heads/main")
         os.environ.update(GITHUB_RUN_ID="18", GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_SHA=B)
 
         def git(*args):
@@ -487,6 +520,8 @@ class ProductionTest(unittest.TestCase):
                 origin.verify(self.api, POLICY, "android", scheduling=True)
             self.api.add(A, android=True)
             self.assertEqual(origin.verify(self.api, POLICY, "android", scheduling=True), (B, None))
+            with patch.dict(self.api.current, workflow_id=11), self.assertRaises(ValueError):
+                origin.verify(self.api, POLICY, "android", scheduling=True)
             with patch.dict(self.api.current, path=".github/workflows/release-android.yml@other"), \
                     self.assertRaises(ValueError):
                 origin.verify(self.api, POLICY, "android", scheduling=True)

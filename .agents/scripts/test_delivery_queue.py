@@ -86,7 +86,8 @@ class History:
             return dict(sha=self.main)
         if path.startswith("actions/workflows/"):
             workflow = path.split("/")[-1]
-            return dict(id=11 if workflow == q.CI else 12, path=".github/workflows/" + workflow)
+            identity = {q.CI: 11, q.ECS: 12, "release-android.yml": 13}[workflow]
+            return dict(id=identity, path=".github/workflows/" + workflow)
         raise AssertionError(path)
 
     def pages(self, path, key=None):

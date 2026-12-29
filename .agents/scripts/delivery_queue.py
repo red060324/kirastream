@@ -170,24 +170,9 @@ def regular_delta(base, head, paths):
 
 
 def checked_run(api, workflow, sha):
-    rows = api.pages(f"actions/workflows/{workflow}/runs?event=push&head_sha={sha}", "workflow_runs")
-    require(rows and all(positive(r.get("id")) for r in rows), "没有完整的主干运行")
-    run = max(rows, key=lambda r: r["id"])
-    require(sum(r["id"] == run["id"] for r in rows) == 1 and
-            workflow_path(run["path"], sha) == ".github/workflows/" + workflow and run["event"] == "push" and
-            run["head_sha"] == sha and run["head_branch"] == "main" and
-            run["head_repository"]["full_name"] == api.repo == run["repository"]["full_name"] and
-            positive(run.get("run_attempt")) and positive(run.get("workflow_id")), "主干运行身份不完整")
-    identity = api.request("actions/workflows/" + workflow)
-    require(identity["id"] == run["workflow_id"] and identity["path"] == ".github/workflows/" + workflow,
-            "工作流身份变化")
-    jobs = api.pages(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs")
-    require(all(j.get("run_id") == run["id"] and j.get("run_attempt") == run["run_attempt"]
-                and j.get("head_sha") == sha and positive(j.get("id")) for j in jobs), "作业来源或尝试不符")
-    require(len(set(j["name"] for j in jobs)) == len(jobs) == len(set(j["id"] for j in jobs)),
-            "作业不唯一")
-    return Run(run["id"], run["run_attempt"], run["status"], run["conclusion"],
-               {j["name"]: j for j in jobs}, api.repo)
+    run = actions.push_run(api, workflow, sha, api.pages, Run)
+    require(run is not None, "没有完整的主干运行")
+    return run
 
 
 class Run(actions.Run):
