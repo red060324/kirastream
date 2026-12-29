@@ -62,3 +62,7 @@ make branch-clean BRANCH=feat/example
 ```
 
 将 SDK 目录改为已安装的构建工具版本。手工清理先预览并核对本次 PR 对应的分支及完整提交号，再用 `make branch-clean BRANCH=feat/example TIP=<完整SHA> APPLY=1` 清理本地引用。仅在本次临时工作树确认无任何改动和忽略文件时追加 `WORKTREE=1`。再次运行 `make branch-check` 验证。GitHub 只自动处理已合入 PR 的远端分支，其他远端分支或无法核实的本地分支保留，另行核对。不要用强制清理代替审核。
+
+## 四、仅恢复现有 Admin 服务
+
+[Admin 恢复与隔离演练](admin-recovery.md)说明如何核对独立许可、历史镜像和现行 API，定向替换或复原后台并从浏览器和受限端分别验读。第一节的整栈构建只适用于新部署。Admin 恢复期间禁止执行该命令，禁止重建 API、Caddy、存储或 Web。

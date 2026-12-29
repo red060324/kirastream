@@ -103,6 +103,7 @@ test-lifecycle: test-delivery ## 在临时仓库回归分支清理、发版、�
 	@python3 -B .agents/scripts/test_ci_split.py
 	@python3 -B -m unittest discover -s .agents/scripts -p 'test_ota*.py'
 	@python3 -B .agents/scripts/test_local_branch_cleanup.py
+	@python3 -B .agents/scripts/test_admin_recovery.py
 
 .PHONY: test-delivery
 test-delivery: ## 在临时 Git 仓库及模拟 API 上验证无人值守交付
