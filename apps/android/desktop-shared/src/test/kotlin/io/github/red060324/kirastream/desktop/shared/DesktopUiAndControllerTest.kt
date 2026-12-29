@@ -1,7 +1,9 @@
 package io.github.red060324.kirastream.desktop.shared
 
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -239,7 +241,7 @@ class DesktopUiAndControllerTest {
     }
 
     @Test
-    fun `V-3a and V-3b full 4-Tab MVP UI closure zero scope creep and API hot reload`() {
+    fun `V-1b four tabs now include source configuration and playlists but exclude Phase 2B`() {
         val root = Files.createTempDirectory("kira-ui-test-")
         val apiHits = CopyOnWriteArrayList<String>()
         val audio = FakeAudioPlayer()
@@ -252,17 +254,21 @@ class DesktopUiAndControllerTest {
             }
             composeRule.waitForIdle()
 
-            // Verify 4 top-level tabs exist and NO deferred Phase 2 UI labels leak anywhere
+            // Only Phase 2B remains deferred. Source setup and creation now have dedicated routes.
             composeRule.onNodeWithTag("nav_tab_anime").assertIsDisplayed()
             composeRule.onNodeWithTag("nav_tab_music").assertIsDisplayed()
             composeRule.onNodeWithTag("nav_tab_library").assertIsDisplayed()
             composeRule.onNodeWithTag("nav_tab_settings").assertIsDisplayed()
-            assertEquals(0, composeRule.onAllNodesWithText("推荐仓库").fetchSemanticsNodes().size)
-            assertEquals(0, composeRule.onAllNodesWithText("一键测活").fetchSemanticsNodes().size)
-            assertEquals(0, composeRule.onAllNodesWithText("弹幕开关").fetchSemanticsNodes().size)
-            assertEquals(0, composeRule.onAllNodesWithText("新建歌单").fetchSemanticsNodes().size)
+            fun assertPhase2BAbsent() {
+                for (label in listOf("弹幕", "WKWebView", "番剧离线", "离线番剧", "WatchParty", "托盘")) {
+                    assertEquals(label, 0, composeRule.onAllNodesWithText(label, substring = true).fetchSemanticsNodes().size)
+                }
+            }
+            assertPhase2BAbsent()
 
-            // Anime tab: calendar -> detail -> import & remove non-WebView rule
+            // Select fixture Monday explicitly. The default follows the machine's local weekday.
+            composeRule.onNodeWithTag("anime_day_${java.time.LocalDate.now().dayOfWeek.value}").assertIsSelected()
+            composeRule.onNodeWithTag("anime_day_1").performClick()
             composeRule.waitUntil(3_000) {
                 composeRule.onAllNodesWithText("葬送的芙莉莲").fetchSemanticsNodes().isNotEmpty()
             }
@@ -285,12 +291,17 @@ class DesktopUiAndControllerTest {
             // Music tab: import/activate single script, verify mini bar + download trigger + remove script
             composeRule.onNodeWithTag("nav_tab_music").performClick()
             composeRule.waitForIdle()
-            composeRule.onNodeWithTag("music_script_input").performTextReplacement("// valid_lx script")
-            composeRule.onNodeWithTag("music_script_import_button").performClick()
+            composeRule.onNodeWithTag("music_open_sources").performClick()
+            composeRule.onNodeWithText("推荐仓库").assertExists()
+            composeRule.onNodeWithTag("import_TEXT_PASTE").performScrollTo().performClick()
+            composeRule.onNodeWithTag("music_script_input").performScrollTo().performTextReplacement("// valid_lx script")
+            composeRule.onNodeWithTag("music_script_import_button").performScrollTo().performClick()
             composeRule.waitUntil(3_000) {
                 composeRule.onAllNodesWithText("已导入并激活：Local Test Script").fetchSemanticsNodes().isNotEmpty()
             }
 
+            assertPhase2BAbsent()
+            composeRule.onNodeWithTag("page_back").performClick()
             // Play a 2-track queue and verify mini bar prev/next + bottom bar download button
             val tracks = listOf(
                 AudioTrack(AudioTrackKey(SourceProviderId.LX_SCRIPT, "wy", "555"), "勇者", "YOASOBI"),
@@ -298,29 +309,45 @@ class DesktopUiAndControllerTest {
             )
             container.musicController.playFromQueue(tracks, 0)
             composeRule.waitUntil(3_000) { audio.loadedUrls.isNotEmpty() }
-            composeRule.onNodeWithTag("mini_bar_prev").assertIsNotEnabled()
+            // The shared sequential policy wraps at either end in Phase 2A.
+            composeRule.onNodeWithTag("mini_bar_prev").assertIsEnabled().performClick()
+            composeRule.waitUntil(3_000) { audio.loadedUrls.size == 2 && container.musicController.uiState.value.currentIndex == 1 }
             composeRule.onNodeWithTag("mini_bar_next").performClick()
-            composeRule.waitUntil(3_000) { audio.loadedUrls.size >= 2 }
+            composeRule.waitUntil(3_000) { audio.loadedUrls.size == 3 && container.musicController.uiState.value.currentIndex == 0 }
+            composeRule.onNodeWithTag("mini_bar_next").performClick()
+            composeRule.waitUntil(3_000) { audio.loadedUrls.size == 4 && container.musicController.uiState.value.currentIndex == 1 }
             composeRule.onNodeWithTag("mini_bar_download").performClick()
 
             // Library tab: verify offline download item visible & supports delete/retry controls
             composeRule.onNodeWithTag("nav_tab_library").performClick()
+            composeRule.onNodeWithText("新建歌单").assertIsDisplayed()
+            composeRule.onNodeWithTag("library_offline").performClick()
+            val item = container.musicOfflineManager.buildDownloadItem(tracks[1], container.musicPreferences.getPreferredQuality())
             composeRule.waitUntil(3_000) {
-                composeRule.onAllNodesWithText("晴る").fetchSemanticsNodes().isNotEmpty()
+                composeRule.onAllNodesWithTag("offline_item_${item.id}").fetchSemanticsNodes().isNotEmpty()
             }
+            composeRule.onNodeWithTag("offline_delete_${item.id}").assertIsDisplayed()
+            assertPhase2BAbsent()
 
             // Settings tab: verify business-agnostic anime null offline degradation message & valid API hot reload
             composeRule.onNodeWithTag("nav_tab_settings").performClick()
             composeRule.waitForIdle()
-            composeRule.onNodeWithTag("settings_storage_no_offline_anime").assertIsDisplayed()
+            composeRule.onNodeWithTag("settings_storage_no_offline_anime").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("settings_manage_offline_anime").assertDoesNotExist()
+            composeRule.onNodeWithTag("settings_manage_offline_music").performScrollTo().assertIsDisplayed()
+            assertPhase2BAbsent()
+            val database = container.database
+            val musicHttp = container.musicCatalogHttpClient
+            val offlineHttp = container.musicCookieFreeClient
+            val controller = container.musicController
             assertEquals(null, container.ports.webViewSniffer)
             assertEquals(null, container.ports.tray)
             assertEquals(null, container.ports.singleInstance)
             assertFalse(container.storageManager.hasOfflineEngine(io.github.red060324.kirastream.domain.model.AnimeDomainId))
             assertTrue(container.storageManager.hasOfflineEngine(MusicDomainId))
 
-            composeRule.onNodeWithTag("settings_api_input").performTextReplacement("http://127.0.0.1:9090/")
-            composeRule.onNodeWithTag("settings_api_save_button").performClick()
+            composeRule.onNodeWithTag("settings_api_input").performScrollTo().performTextReplacement("http://127.0.0.1:9090/")
+            composeRule.onNodeWithTag("settings_api_save_button").performScrollTo().performClick()
             composeRule.waitUntil(3_000) {
                 composeRule.onAllNodesWithText("已保存并热重载 API 地址：http://127.0.0.1:9090/").fetchSemanticsNodes().isNotEmpty()
             }
@@ -330,6 +357,11 @@ class DesktopUiAndControllerTest {
                 container.catalogRepository.getCalendar(forceRefresh = true)
             }
             assertTrue("New API request must hit 9090", apiHits.any { it.contains(":9090/") })
+            composeRule.onNodeWithTag("settings_api_reset").performScrollTo().performClick()
+            composeRule.waitUntil(3_000) { container.settingsStore.getApiBaseUrl() == container.ports.defaultApiBaseUrl }
+            assertTrue(database === container.database && controller === container.musicController)
+            assertTrue(musicHttp === container.musicCatalogHttpClient && offlineHttp === container.musicCookieFreeClient)
+            assertEquals(DesktopPlaybackState.PLAYING, audio.state.value.state)
         } finally {
             container.shutdown()
             root.toFile().deleteRecursively()
@@ -349,6 +381,7 @@ class DesktopUiAndControllerTest {
             }
             composeRule.waitForIdle()
 
+            composeRule.onNodeWithTag("anime_sources_open").performClick()
             // 1. Malformed anime JSON rule shows error without corrupting existing rules
             composeRule.onNodeWithTag("anime_rule_json_input").performScrollTo().performTextReplacement("{broken json")
             composeRule.onNodeWithTag("anime_rule_import_button").performScrollTo().performClick()
@@ -388,8 +421,11 @@ class DesktopUiAndControllerTest {
             }
             assertEquals(0, composeRule.onAllNodesWithText("QQ音乐 加载失败", substring = true).fetchSemanticsNodes().size)
 
-            composeRule.onNodeWithTag("music_script_input").performTextReplacement("bad_script")
-            composeRule.onNodeWithTag("music_script_import_button").performClick()
+            composeRule.onNodeWithTag("music_open_sources").performClick()
+            composeRule.onNodeWithText("推荐仓库").assertExists()
+            composeRule.onNodeWithTag("import_TEXT_PASTE").performScrollTo().performClick()
+            composeRule.onNodeWithTag("music_script_input").performScrollTo().performTextReplacement("bad_script")
+            composeRule.onNodeWithTag("music_script_import_button").performScrollTo().performClick()
             composeRule.waitUntil(3_000) {
                 composeRule.onAllNodesWithText("脚本无效", substring = true).fetchSemanticsNodes().isNotEmpty()
             }
@@ -398,9 +434,11 @@ class DesktopUiAndControllerTest {
             composeRule.onNodeWithTag("nav_tab_settings").performClick()
             composeRule.waitForIdle()
             val prevBase = container.settingsStore.getApiBaseUrl()
-            composeRule.onNodeWithTag("settings_api_input").performTextReplacement("ftp://invalid")
-            composeRule.onNodeWithTag("settings_api_save_button").performClick()
-            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("settings_api_input").performScrollTo().performTextReplacement("ftp://invalid")
+            composeRule.onNodeWithTag("settings_api_save_button").performScrollTo().performClick()
+            composeRule.waitUntil(3_000) {
+                composeRule.onAllNodesWithText("请输入合法", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
             assertEquals(prevBase, container.settingsStore.getApiBaseUrl())
         } finally {
             container.shutdown()
