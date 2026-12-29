@@ -1,0 +1,38 @@
+2026-12-28，macOS arm64，项目根目录。只读隔离实验，不连接仓库、主机或真实渠道。
+
+python3 -B - <<'PY'
+import json, sys, subprocess
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0,'.agents/scripts')
+import platform_release as p
+print('base',subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip())
+for platform,mode in p.PROTECTED_MODES.items():
+    path=Path('.github/workflows/release-'+platform+'.yml').read_text()
+    try: ready=p.check_target_readiness(platform,'.')
+    except ValueError as e: ready=str(e)
+    try: p.protected_placeholder_fail(platform,mode)
+    except RuntimeError: print(platform,mode,'files=',ready,'protected=stop','placeholder=',path.count('protected-placeholder'))
+with patch.object(p,'run_cmd',return_value=subprocess.CompletedProcess([],0,stdout=json.dumps({'sha':'b'*40}),stderr='')) as fake:
+    print('different_checkout',p.check_main_head('refs/heads/main','b'*40,'example/other'),'call',fake.call_args.args[-1])
+for path in ['.github/workflows/deploy-backend.yml','.agents/scripts/ota.py','deploy/docker-compose.ecs.yml','deploy/docker-compose.prod.yml']:
+    body=Path(path).read_text()
+    print(path,'ota_lock=', 'kirastream-ota.lock' in body, 'admin_service=', '  admin:' in body, 'web_build=',Path('apps/web/package.json').is_file())
+PY
+(cd .agents/scripts && python3 -B -m unittest test_platform_release)
+
+base c56ad2f85a1776fe51822da19a3cbc103d069536
+ios testflight files= True protected=stop placeholder= 1
+macos notarized-dmg files= True protected=stop placeholder= 1
+windows signed files= True protected=stop placeholder= 1
+web deploy files= Web client is still a placeholder on main (missing apps/web/package.json) protected=stop placeholder= 1
+different_checkout bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb call repos/example/other/commits/main
+.github/workflows/deploy-backend.yml ota_lock= False admin_service= False web_build= False
+.agents/scripts/ota.py ota_lock= True admin_service= False web_build= False
+deploy/docker-compose.ecs.yml ota_lock= False admin_service= False web_build= False
+deploy/docker-compose.prod.yml ota_lock= False admin_service= True web_build= False
+..........
+----------------------------------------------------------------------
+Ran 10 tests in 0.226s
+
+OK
