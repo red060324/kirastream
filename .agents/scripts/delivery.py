@@ -16,6 +16,8 @@ import release
 JOBS = ("Validate release policy and workflow tools", "PRE_MERGE Gate (Compliance + Go + TypeScript)",
         "Android Native Gate (JVM Unit Tests + Debug/Release APK)")
 IOS_JOB = "iOS Native Gate (KMP XCFramework + Simulator Tests + SwiftUI)"
+WINDOWS_JOB = "Windows x64 Gate (Tests + WebView2 Helper + Smoke Check + MSI Upgrade)"
+MACOS_JOB = "macOS arm64 Gate (Tests + Swift/JNI Bridge + Unsigned DMG)"
 PREFIX = "Kira-Delivery: "
 ECS = ("deploy/docker-compose.ecs.yml", ".github/workflows/deploy-backend.yml")
 START, END = "<!-- delivery:v1 -->", "<!-- /delivery -->"

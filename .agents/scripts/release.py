@@ -283,6 +283,9 @@ def signed_candidate(data, sdk, url, source):
     apk.write_bytes(source.read_bytes())
     check_apk(apk, data, sdk, url)
     digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+    expected = os.getenv("DELIVERY_CONTENT")
+    if expected and digest != expected:
+        raise ValueError("staged APK changed")
     checksum = Path(str(apk) + ".sha256")
     checksum.write_text(f"{digest}  {apk.name}\n")
     data.update(sha256=digest, tag=tag)
@@ -385,12 +388,14 @@ def send_operation(stage, request, tag, payload):
         upload_asset(rid, file)
 
 
-def write_draft(data, files):
+def write_draft(data, files, *, part=None):
     """Each independently retryable external request gets a separate authorization."""
     from delivery_guard import before_write
     tag = android_tag(data["version"])
     actions = dict(zip(("apk", "checksum", "metadata"), files))
-    for op in ("create", *actions):
+    if part is not None and part not in ("create", *actions):
+        raise ValueError("unexpected release operation")
+    for op in (("create", *actions) if part is None else (part,)):
         draft = draft_state(data)
         if draft is None and op != "create":
             raise ValueError("draft not confirmed")
@@ -398,6 +403,8 @@ def write_draft(data, files):
         if draft is not None:
             remaining = assets(draft, files)
             if op == "create" or str(actions[op]) not in remaining:
+                if part is not None:
+                    output("ready_key", "verified")
                 continue
         if before_write("draft", tag, request=op, payload=payload):
             send_operation("draft", op, tag, payload)
@@ -437,6 +444,10 @@ def public(data, sdk, url):
 
 
 def publish(data, sdk, url):
+    # Only the original strict path may build and publish in one job.
+    import delivery_queue
+    if delivery_queue.Policy.read().enforced:
+        raise ValueError("individual release permits required")
     guard(data["sha"])
     if latest() != data["previous"]:
         raise ValueError("release baseline changed")
@@ -568,11 +579,12 @@ if __name__ == "__main__":
         verify_ota(data, url)
         sys.exit()
     data = ota.parse(PLAN.read_bytes())
-    writing = cmd == "publish"
+    writing = cmd in ("publish", "draft", "public")
     if (writing or cmd in ("verify", "health")) and os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
         import android_preview
         approved, resume = android_preview.resolve()
-        if approved != data or resume == writing:
+        actual = data if cmd != "draft" else {k: v for k, v in data.items() if k not in ("sha256", "tag")}
+        if approved != actual or resume == writing:
             raise ValueError("手工发布输入变化")
     elif (writing or cmd in ("verify", "health")) and os.getenv("GITHUB_ACTIONS") == "true":
         from delivery_guard import guard as preflight
@@ -588,8 +600,22 @@ if __name__ == "__main__":
             delivery.preview(record, REPO, os.environ["DELIVERY_SIGNERS"], data["sha"])
     if cmd == "publish":
         publish(data, sdk, url)
+    elif cmd == "draft":
+        files = signed_candidate(data, sdk, url, Path(os.environ["RUNNER_TEMP"], "release.apk"))
+        write_draft(data, files, part=sys.argv[2])
+    elif cmd == "public":
+        # Rebuild the exact manifest the original signing job uploaded. Never
+        # infer the expected bytes from a potentially replaced private draft.
+        import delivery_queue
+        if not delivery_queue.Policy.read().enforced or not re.fullmatch("[a-f0-9]{64}", os.environ["DELIVERY_CONTENT"]):
+            raise ValueError("missing original APK digest")
+        data.update(sha256=os.environ["DELIVERY_CONTENT"], tag=android_tag(data["version"]))
+        PLAN.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        public(data, sdk, url)
     elif cmd == "verify":
-        guard(data["sha"])
+        import delivery_queue
+        if not delivery_queue.Policy.read().enforced or os.getenv("GITHUB_EVENT_NAME") != "push":
+            guard(data["sha"])
         verify(data, sdk, url)
         verify_public_record(data)
         output("version", data["version"])

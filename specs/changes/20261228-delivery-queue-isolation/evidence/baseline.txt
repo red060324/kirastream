@@ -1,0 +1,30 @@
+2026-12-28 +08，基线 c56ad2f85a1776fe51822da19a3cbc103d069536。在仓库根目录执行，每段从根目录重新开始。
+本地单测和合成实验只用临时仓或替身，日志中的线上字样来自模拟输入。未访问主机、未写入远端。
+
+$ python3 -B - <<'PY'
+import os, sys
+from unittest.mock import patch
+sys.path.insert(0,'.agents/scripts')
+import release
+for tip in ('a','b'):
+    with patch.dict(os.environ,GITHUB_REF='refs/heads/main'), patch.object(release,'api',return_value={'sha':tip*40}), patch.object(release,'run',return_value='a'*40):
+        try:
+            release.guard('a'*40)
+            print('tip',tip,'guard OK')
+        except ValueError as e: print('tip',tip,'guard stops:',e)
+PY
+tip a guard OK
+tip b guard stops: release requires current main
+
+$ cd .agents/scripts && python3 -B -m unittest test_delivery.Coordination.test_pending_release_then_stale_preview test_delivery.Coordination.test_replacement test_delivery.Coordination.test_mixed_deploy_missing_then_failed_after_publication test_delivery.Coordination.test_failed_new_attempt_blocks_previous_success test_delivery.Coordination.test_required_jobs_block_merge_until_all_valid test_delivery.Coordination.test_v6a_settled_isolated_and_async_main_ios_alert_topological test_delivery.Coordination.test_version_changes_at_final_preview
+.......
+----------------------------------------------------------------------
+Ran 7 tests in 0.018s
+
+OK
+
+GitHub 只读采样，环境只取名字，保护只取必需检查，另记本次查询的 main。
+$ gh api repos/red060324/kirastream/environments --jq '[.environments[].name]|sort' && gh api repos/red060324/kirastream/branches/main/protection --jq '.required_status_checks | {strict, contexts}' && gh api repos/red060324/kirastream/commits/main --jq .sha
+["android-production","delivery-control","ecs-production"]
+{"contexts":["Validate release policy and workflow tools","PRE_MERGE Gate (Compliance + Go + TypeScript)","Android Native Gate (JVM Unit Tests + Debug/Release APK)","KiraStream delivery authorization"],"strict":true}
+c56ad2f85a1776fe51822da19a3cbc103d069536

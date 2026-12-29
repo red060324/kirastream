@@ -1,7 +1,7 @@
 name: Reconcile delivery
 on:
   workflow_run:
-    workflows: [Delivery signal, KiraStream CI, KiraStream iOS CI, Deploy Backend to ECS]
+    workflows: [Delivery signal, KiraStream CI, KiraStream iOS CI, KiraStream Windows CI, KiraStream macOS CI, Deploy Backend to ECS]
     types: [completed]
   schedule:
     - cron: '13,43 * * * *'
@@ -10,7 +10,7 @@ permissions:
   contents: read
 jobs:
   coordinate:
-    # Both CI workflows can report "Main <sha>" as workflow_run.name.
+    # CI workflows can share "Main <sha>" as workflow_run.name. Use paths.
     if: >-
       github.repository == 'red060324/kirastream' && github.ref == 'refs/heads/main' &&
       (vars.DELIVERY_MODE == 'observe' || vars.DELIVERY_MODE == 'merge') &&
@@ -18,7 +18,9 @@ jobs:
         (github.event.workflow_run.head_repository.full_name == github.repository &&
          (github.event.workflow_run.event == 'pull_request' ||
           (github.event.workflow_run.event == 'push' &&
-           (github.event.workflow_run.path != '.github/workflows/ci-ios.yml' ||
+           ((github.event.workflow_run.path != '.github/workflows/ci-ios.yml' &&
+             github.event.workflow_run.path != '.github/workflows/ci-windows.yml' &&
+             github.event.workflow_run.path != '.github/workflows/ci-macos.yml') ||
             github.event.workflow_run.conclusion != 'success')))))
     concurrency:
       group: trusted-delivery
@@ -45,8 +47,16 @@ jobs:
       - name: Reconcile from trusted main
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          DELIVERY_ACTIONS_READ_TOKEN: ${{ github.token }}
           DELIVERY_BOT: ${{ steps.app.outputs.app-slug }}
           DELIVERY_APP_ID: ${{ vars.DELIVERY_APP_ID }}
+          DELIVERY_QUEUE_OBSERVE_ANCHOR: ${{ vars.DELIVERY_QUEUE_OBSERVE_ANCHOR }}
+          ECS_HOST_KEY: ${{ vars.ECS_HOST_KEY }}
+          API_URL: ${{ vars.KIRASTREAM_API_URL }}
+          DELIVERY_QUEUE_MODE: ${{ vars.DELIVERY_QUEUE_MODE }}
+          DELIVERY_QUEUE_ANCHOR: ${{ vars.DELIVERY_QUEUE_ANCHOR }}
+          DELIVERY_MANUAL_ECS: ${{ vars.DELIVERY_MANUAL_ECS }}
+          DELIVERY_APP_KEY: ${{ (vars.DELIVERY_QUEUE_MODE == 'isolate' || vars.DELIVERY_QUEUE_MODE == 'drain' || vars.DELIVERY_QUEUE_ANCHOR != '') && secrets.DELIVERY_APP_KEY || '' }}
           DELIVERY_SIGNERS: ${{ vars.DELIVERY_SIGNERS }}
           DELIVERY_BOOTSTRAP: ${{ vars.DELIVERY_BOOTSTRAP }}
           DELIVERY_MAINTAINER: ${{ vars.DELIVERY_MAINTAINER }}

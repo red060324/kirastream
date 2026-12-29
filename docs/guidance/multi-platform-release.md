@@ -19,26 +19,16 @@
 
 ### 各端 CI 怎样决定是否运行
 
-| 工作流 | 触发条件和检查内容 | 对交付的影响 |
+本次代码的默认阶段为 `shadow`。`.agents/scripts/ci_changes.py` 输出各端理由，原来的公共全量与 Windows 检查继续执行。独立 macOS 工作流加入观测。新门禁与按需免跑分别需要受信主干变更，详见[各端影响矩阵、补验与回退](ci-impact.md)。
+
+| 工作流 | 触发与检查 | 对交付的影响 |
 |---|---|---|
-| `.github/workflows/ci.yml` | 所有面向 `main` 的 PR 和主干推送都在 Ubuntu 校验发布策略、运行完整的 `make pre-merge`（合规、Go、共享类型与管理后台）和 KMP 边界扫描。仅 Android 或共享构建相关变更执行全部 9 项 Gradle 任务。 | 保留 3 项必需检查。跳过 Gradle 时，边界扫描仍须成功。末尾的 Android `publish` 依赖 `[release-plan, pre-merge-gate, android-gate]`，仍显式传递 6 项具名密钥。 |
-| `.github/workflows/ci-ios.yml` | iOS 源码、共享桥接、Apple 和 Native 源集、共享 Gradle 配置或 iOS 检查规则变更时，在 `macos-15` 上编译、测试并验证 XCFramework。同一 PR 的新提交会取消旧运行。主干推送和手动运行独立排队。 | 受管 PR 命中 iOS 路径时，控制器要求与当前 PR、提交和基线相符的自动检查通过。主干 iOS 失败单独通知维护者，`settled()` 和 Android 发布不等待该结果。 |
-| `ci-windows.yml` | 独立在 `windows-latest` 运行。面向 `main` 的 PR、主干推送和手动运行均可触发。当前没有路径过滤，按 `github.ref` 取消旧运行。 | Windows 检查可能和其他端并行出现，不在 Android 发布依赖中。 |
+| `.github/workflows/ci.yml` | 面向 `main` 的 7 类 PR 事件及主干推送。发布策略、工具回归、合规、原生二进制与 KMP 边界常驻。Android 命中时执行 9 项 Gradle 任务。主干始终执行 `make pre-merge`。 | 保留 3 项必需作业和独立交付授权。Android `publish` 只依赖 `[release-plan, pre-merge-gate, android-gate]`，传递 6 项具名密钥。 |
+| `.github/workflows/ci-ios.yml` | iOS 应用、桥接、Apple 与 Native 源集、共享 Gradle 配置、OpenAPI 等在 `macos-15` 上测试与校验 XCFramework。核心 `commonMain` 与 `commonTest` 仍在主干异步验证。 | 受管 PR 命中时必须有当前自动运行。主干失败单独通知，Android 发布不等待。 |
+| `ci-windows.yml` | Ubuntu 上核对完整差异，Windows x64 上执行 KMP 和桌面测试、WebView2、冒烟、MSI 升级与清理。 | 独立检查。受信控制器切到 `verify` 后才要求相应受管 PR 的证据。 |
+| `ci-macos.yml` | Ubuntu 上核对完整差异，macOS arm64 上验证 KMP、桌面测试、Swift/JNI、未正式签名的 DMG 和许可。 | 与 Windows 分开核验，两端都不进入 Android 发布依赖。 |
 
-`.agents/scripts/ci_changes.py` 负责移动端路径分类。PR 按共同祖先至分支提交的差异判定，主干按推送前后的差异判定。iOS 工作流只响应 PR 的 `opened`、`synchronize`、`reopened` 和 `ready_for_review`。修改标签或正文仍会触发主 CI。手动 iOS 运行仅供预检。
-
-| 仅改动下列路径 | Android Gradle | PR 的 iOS 检查 | 主干的 iOS 检查 |
-|---|---|---|---|
-| `apps/android/app/src/**` | 运行 | 跳过 | 跳过 |
-| `apps/android/core-*/src/commonMain/**` 或 `commonTest/**` | 运行 | 跳过 | 异步运行 |
-| `apps/ios/**` 或 `apps/android/shared-ios/src/**` | 跳过 | 运行 | 异步运行 |
-| `apps/android/gradle/**`、`core-*/build.gradle.kts` 或路径分类器本身 | 运行 | 运行 | 异步运行 |
-| 桌面模块的 `build.gradle.kts` | 运行 | 跳过 | 异步运行 |
-| `docs/**`、`specs/**`、服务端、管理后台或桌面壳源码 | 跳过 | 跳过 | 跳过 |
-
-路径命中优先于文档扩展名。例如 `apps/ios/README.md` 仍触发 iOS，`apps/android/app/README.md` 仍触发 Android。Android 发布规则识别为客户端的文件也会执行 Android 构建。差异为空、读取失败或有未登记路径时，主 CI 保守地运行完整 Android 检查。受管 PR 有未登记路径时，先以单独获准的控制文件变更在主干登记，再同步业务分支。
-
-若命中 iOS 且查不到对应运行，仓库对超过 300 个变更文件的 PR 提示拆分，其余等待。已有运行始终校验结果。[GitHub 的路径过滤规则](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#git-diff-comparisons)当前比较前 3,000 个文件，推送超过 1,000 次提交或计算差异超时可能触发全量运行。仓库的 300 文件阈值只决定缺少运行时如何处理。
+三个独立工作流仅监听代码类 PR 事件、主干推送和手工触发。每端按 PR 编号取消旧运行，其他事件按运行 ID 各自排队。标签和正文编辑只触发主 CI。若受管 PR 缺少应有自动运行，超过 300 个文件时明确停止，已有运行始终核验结果。此处的 300 与 [GitHub 路径过滤的 3,000 个文件窗口](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#git-diff-comparisons)分别处理。手动运行不能替代 PR 证据。
 
 各端分别维护 SemVer 版本和发布队列。iOS、macOS、Windows、Web 的发布通过各自的 `workflow_dispatch` 发起。后端部署和 Android 发布按[推送交付手册](push-delivery.md)分别核对授权。
 

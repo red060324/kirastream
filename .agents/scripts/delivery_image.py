@@ -6,9 +6,10 @@ from pathlib import Path
 import subprocess
 import sys
 
+import delivery_current as current
 import delivery_guard
-from delivery import require
 import ota_actions as actions
+from delivery import require
 import release
 
 REPOSITORY = "crpi-80dvxw9gjxwditzc.cn-hangzhou.personal.cr.aliyuncs.com/red-1/kirastream-api"
@@ -39,7 +40,19 @@ def candidate():
 
 
 PIN = "ECS candidate sha256:"
-WRITER = "Push on strict current main only"
+WRITERS = {"build-image": "Push on strict current main only",
+           "push-image": "Recheck stage and push exact digest"}
+
+
+def denied_before_push(entries, job, step):
+    """A failed control step cannot satisfy the detached writer's mandatory finish barrier."""
+    writer, observer, _ = current.names({"stage": "ecs-push", "event": "push"}, "apply")
+    guard = entries.get(observer)
+    if (job["name"] != writer or job["conclusion"] != "failure" or step["conclusion"] != "failure"
+            or not guard or guard["conclusion"] != "failure"):
+        return False
+    check = current.named(guard["steps"], "Authorize apply")
+    return bool(check and check["status"] == "completed" and check["conclusion"] == "failure")
 
 
 def attempt_digest(api, run, attempt):
@@ -55,23 +68,26 @@ def attempt_digest(api, run, attempt):
             and len({j["id"] for j in jobs}) == len(jobs) == len({j["name"] for j in jobs}),
             "先前镜像尝试的记录不完整")
     entries = {j["name"]: j for j in jobs}
-    job = entries.get("build-image")
-    if job is None:
-        require(attempt > 1, "首轮写入作业记录不完整")
-        return None
-    if job["conclusion"] == "skipped" and not job.get("steps"):
-        return None
-    writes = [s for s in job["steps"] if s["name"] == WRITER]
-    require(len(writes) == 1 and writes[0]["status"] == "completed", "镜像写入尝试不明")
-    if writes[0]["conclusion"] == "skipped":
-        return None
-    pins = [s for s in job["steps"] if s["name"].startswith(PIN)]
-    require(len(pins) == 1 and pins[0]["status"] == "completed" and pins[0]["conclusion"] == "success"
-            and actions.positive(pins[0]["number"]) and actions.positive(writes[0]["number"])
-            and pins[0]["number"] < writes[0]["number"], "镜像写入前缺少原始摘要")
-    content = pins[0]["name"][len(PIN):]
-    require(actions.DIGEST.fullmatch("sha256:" + content), "先前镜像标记有误")
-    return content
+    require(attempt > 1 or WRITERS.keys() <= entries.keys(), "首轮写入作业记录不完整")
+    pinned = []
+    for name, target in WRITERS.items():
+        job = entries.get(name)
+        if not job or (job["conclusion"] == "skipped" and not job.get("steps")):
+            continue
+        writes = [s for s in job["steps"] if s["name"] == target]
+        require(len(writes) == 1 and writes[0]["status"] == "completed", "镜像写入尝试不明")
+        if writes[0]["conclusion"] == "skipped" or denied_before_push(entries, job, writes[0]):
+            continue
+        pins = [s for s in job["steps"] if s["name"].startswith(PIN)]
+        require(len(pins) == 1 and pins[0]["status"] == "completed" and pins[0]["conclusion"] == "success"
+                and actions.positive(pins[0]["number"]) and actions.positive(writes[0]["number"])
+                and pins[0]["number"] < writes[0]["number"],
+                "镜像写入前缺少原始摘要")
+        content = pins[0]["name"][len(PIN):]
+        require(actions.DIGEST.fullmatch("sha256:" + content), "先前镜像标记有误")
+        pinned.append(content)
+    require(len(pinned) <= 1, "同一次尝试存在多个推送作业")
+    return pinned[0] if pinned else None
 
 
 def prior_content():
@@ -120,6 +136,8 @@ def publish():
     require(not previous or tag in tags["Tags"], "无法确认原镜像，禁止重复推送")
     if tag in tags["Tags"]:
         verify_remote(repo, dest, content)
+        if os.environ.get("DELIVERY_GRANT"):
+            release.output("ready_key", "verified")
     elif delivery_guard.before_write("ecs-push", digest, payload={"content": content}):
         push_prepared(content, source)
 

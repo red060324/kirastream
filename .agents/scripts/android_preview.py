@@ -9,7 +9,10 @@ import subprocess
 import zipfile
 
 import android_notes
+import ci_evidence
 import delivery as d
+import delivery_origin
+import delivery_queue as queue
 import release as r
 
 NAME = "android-preview"
@@ -77,10 +80,9 @@ def approved():
     run_id, artifact_id, digest = binding.split(":")
     run = r.api("actions/runs/" + run_id)
     artifact = r.api("actions/artifacts/" + artifact_id)
-    d.require(run["id"] == int(run_id) and run["repository"]["full_name"] == r.REPO
-              and run["path"] == ".github/workflows/android-preview.yml"
-              and run["head_branch"] == "main" and run["event"] == "workflow_dispatch"
-              and run["conclusion"] == "success" and run["run_attempt"] == 1
+    d.require(run["id"] == int(run_id) and ci_evidence.valid_run(
+                  run, r.REPO, "android-preview.yml", "workflow_dispatch", "main", run["head_sha"])
+              and ci_evidence.success(run) and run["run_attempt"] == 1
               and artifact["id"] == int(artifact_id) and artifact["workflow_run"]["id"] == run["id"]
               and artifact["name"] == NAME and not artifact["expired"], "预览来源错误或已过期")
     blob = download(artifact_id)
@@ -101,10 +103,8 @@ def preflight():
               and not env.get("DELIVERY_REPLACEMENT", "").startswith(sha + ":"), "手工发布未获许可")
     r.guard(sha)
     d.require(r.api("branches/main")["protected"], "主干保护未开启")
-    runs = r.api(f"actions/workflows/ci.yml/runs?event=push&head_sha={sha}&per_page=1")["workflow_runs"]
-    d.require(runs and runs[0]["head_branch"] == "main" and runs[0]["conclusion"] == "success",
-              "需要当前主干 CI 通过")
-    d.require(d.check_jobs(r.api(f"actions/runs/{runs[0]['id']}/jobs")["jobs"], sha), "主干检查未通过")
+    run = queue.checked_run(delivery_origin.client(), queue.CI, sha)
+    d.require(run.success and all(run.passed(name) for name in d.JOBS), "需要当前主干 CI 通过")
 
 
 def resolve():

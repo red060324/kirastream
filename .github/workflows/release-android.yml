@@ -11,6 +11,11 @@ on:
     secrets:
       ANDROID_PREVIEW_APPROVAL:
         required: false
+      # Passed by name to protected nested jobs. Only their environments can supply values.
+      DELIVERY_APP_KEY:
+        required: false
+      DELIVERY_STAGE_KEY:
+        required: false
       ANDROID_KEYSTORE_BASE64:
         required: true
       ANDROID_STORE_PASSWORD:
@@ -35,6 +40,11 @@ env:
   DELIVERY_STOPPED: ${{ vars.DELIVERY_STOPPED }}
   DELIVERY_REPLACEMENT: ${{ vars.DELIVERY_REPLACEMENT }}
   DELIVERY_BOOTSTRAP: ${{ vars.DELIVERY_BOOTSTRAP }}
+  DELIVERY_MANUAL_ECS: ${{ vars.DELIVERY_MANUAL_ECS }}
+  DELIVERY_QUEUE_OBSERVE_ANCHOR: ${{ vars.DELIVERY_QUEUE_OBSERVE_ANCHOR }}
+  DELIVERY_QUEUE_MODE: ${{ vars.DELIVERY_QUEUE_MODE }}
+  DELIVERY_QUEUE_ANCHOR: ${{ vars.DELIVERY_QUEUE_ANCHOR }}
+  DELIVERY_APP_ID: ${{ vars.DELIVERY_APP_ID }}
   ECS_HOST_KEY: ${{ vars.ECS_HOST_KEY }}
   API_URL: ${{ vars.KIRASTREAM_API_URL }}
 
@@ -47,6 +57,7 @@ jobs:
       pull-requests: read
       actions: read
     outputs:
+      isolated: ${{ steps.gate.outputs.isolated }}
       ship: ${{ steps.gate.outputs.ship }}
     steps:
       - uses: actions/checkout@v4
@@ -70,6 +81,15 @@ jobs:
       contents: write
       pull-requests: read
       actions: read
+    outputs:
+      target: ${{ steps.plan.outputs.target }}
+      resume: ${{ steps.plan.outputs.resume }}
+      content: ${{ steps.plan.outputs.content || steps.seal.outputs.plain }}
+      confirmed: ${{ steps.confirmed.outputs.verified_tag }}
+      verified: ${{ steps.verified.outputs.sha256 }}
+      artifact: ${{ steps.transfer.outputs.artifact-id }}
+      plain: ${{ steps.seal.outputs.plain }}
+      sealed: ${{ steps.seal.outputs.sealed }}
     env:
       PREVIEW_BINDING: ${{ inputs.preview }}
     steps:
@@ -143,23 +163,42 @@ jobs:
           test -s "$KIRASTREAM_KEYSTORE_PATH"
           gradle :app:testDebugUnitTest :app:assembleRelease --no-daemon \
             "-PKIRASTREAM_API_URL=$API_URL" "-PKIRASTREAM_VERSION_NAME=$VERSION" "-PKIRASTREAM_VERSION_CODE=$CODE"
+      - name: Stage signed APK for final recheck
+        if: needs.preflight.outputs.isolated == 'true' && steps.plan.outputs.ready == 'true' && steps.plan.outputs.resume != 'true'
+        run: install -m 600 apps/android/app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/release.apk"
+      - name: Seal protected candidate
+        id: seal
+        if: needs.preflight.outputs.isolated == 'true' && steps.plan.outputs.ready == 'true' && steps.plan.outputs.resume != 'true'
+        env:
+          DELIVERY_STAGE_PUBLIC_KEY: ${{ vars.DELIVERY_STAGE_PUBLIC_KEY }}
+        run: node .agents/scripts/delivery_stage.mjs seal android
+      - name: Transfer encrypted candidate only
+        id: transfer
+        if: needs.preflight.outputs.isolated == 'true' && steps.plan.outputs.ready == 'true' && steps.plan.outputs.resume != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/android.sealed
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
       - name: Verify signed build, create tag and publish assets
         id: published
-        if: steps.plan.outputs.ready == 'true' && steps.plan.outputs.resume != 'true'
+        if: needs.preflight.outputs.isolated == 'false' && steps.plan.outputs.ready == 'true' && steps.plan.outputs.resume != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
         run: python3 -B .agents/scripts/release.py publish
       - name: Verify public assets before OTA
         id: verified
-        if: steps.plan.outputs.ready == 'true'
+        if: needs.preflight.outputs.isolated == 'false' && steps.plan.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
         run: python3 -B .agents/scripts/release.py verify
       - name: Prepare OTA and check local API
         id: ota
-        if: steps.plan.outputs.ready == 'true'
+        if: needs.preflight.outputs.isolated == 'false' && steps.plan.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
@@ -168,14 +207,14 @@ jobs:
           RESUME: ${{ steps.plan.outputs.resume }}
         run: python3 -B .agents/scripts/ota_remote.py prepare
       - name: Check live API and update URL
-        if: steps.plan.outputs.ready == 'true'
+        if: needs.preflight.outputs.isolated == 'false' && steps.plan.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
         run: python3 -B .agents/scripts/release.py health
       - name: Confirm OTA after public and local checks
         id: confirmed
-        if: steps.plan.outputs.ready == 'true'
+        if: needs.preflight.outputs.isolated == 'false' && steps.plan.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
@@ -209,4 +248,191 @@ jobs:
           echo "Android $VERSION · $stage。请从原任务恢复，勿重发或重新打标签。" >> "$GITHUB_STEP_SUMMARY"
       - name: Clean up signed local candidates
         if: always()
-        run: rm -f apps/android/app/build/outputs/apk/release/app-release.apk KiraStream-android-v*.apk KiraStream-android-v*.apk.sha256 release.json
+        run: rm -f "$RUNNER_TEMP/release.apk" "$RUNNER_TEMP/android.sealed" apps/android/app/build/outputs/apk/release/app-release.apk KiraStream-android-v*.apk KiraStream-android-v*.apk.sha256 release.json
+
+  permit-draft:
+    needs: [preflight, release]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' && needs.release.result == 'success' &&
+      needs.preflight.outputs.isolated == 'true' && needs.release.outputs.content != '' &&
+      needs.release.outputs.resume != 'true' && needs.release.outputs.artifact != ''
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/delivery-permit.yml
+    secrets:
+      DELIVERY_APP_KEY: ${{ secrets.DELIVERY_APP_KEY }}
+    with:
+      stage: draft
+      target: ${{ needs.release.outputs.target }}
+      content: ${{ needs.release.outputs.content }}
+      preview: ${{ inputs.preview }}
+
+  draft:
+    needs: [release, permit-draft]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' && needs.release.result == 'success' &&
+      needs.permit-draft.result == 'success' && needs.permit-draft.outputs.grant != ''
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/delivery-android-write.yml
+    secrets:
+      ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+      DELIVERY_STAGE_KEY: ${{ secrets.DELIVERY_STAGE_KEY }}
+    with:
+      stage: draft
+      target: ${{ needs.release.outputs.target }}
+      content: ${{ needs.release.outputs.content }}
+      grant: ${{ needs.permit-draft.outputs.grant }}
+      preview: ${{ inputs.preview }}
+      artifact: ${{ needs.release.outputs.artifact }}
+      plain: ${{ needs.release.outputs.plain }}
+      sealed: ${{ needs.release.outputs.sealed }}
+
+  permit-public:
+    needs: [preflight, release, draft]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' && needs.release.result == 'success' &&
+      needs.preflight.outputs.isolated == 'true' && needs.release.outputs.content != '' &&
+      needs.draft.result == 'success' && needs.release.outputs.resume != 'true'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/delivery-permit.yml
+    secrets:
+      DELIVERY_APP_KEY: ${{ secrets.DELIVERY_APP_KEY }}
+    with:
+      stage: public
+      target: ${{ needs.release.outputs.target }}
+      content: ${{ needs.release.outputs.content }}
+      preview: ${{ inputs.preview }}
+
+  public:
+    needs: [release, permit-public]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' && needs.release.result == 'success' &&
+      needs.permit-public.result == 'success' && needs.permit-public.outputs.grant != ''
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/delivery-android-write.yml
+    secrets:
+      ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+    with:
+      stage: public
+      target: ${{ needs.release.outputs.target }}
+      content: ${{ needs.release.outputs.content }}
+      grant: ${{ needs.permit-public.outputs.grant }}
+      preview: ${{ inputs.preview }}
+
+  permit-prepare:
+    needs: [preflight, release, public]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' && needs.release.result == 'success' &&
+      needs.preflight.outputs.isolated == 'true' && needs.release.outputs.content != '' &&
+      ((needs.release.outputs.resume == 'true' && needs.public.result == 'skipped') ||
+       (needs.release.outputs.resume != 'true' && needs.public.result == 'success'))
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/delivery-permit.yml
+    secrets:
+      DELIVERY_APP_KEY: ${{ secrets.DELIVERY_APP_KEY }}
+    with:
+      stage: ${{ needs.release.outputs.resume == 'true' && 'ota-recover' || 'ota-prepare' }}
+      target: ${{ needs.release.outputs.target }}
+      content: ${{ needs.release.outputs.content }}
+      preview: ${{ inputs.preview }}
+
+  prepare:
+    needs: [release, permit-prepare]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' && needs.release.result == 'success' &&
+      needs.permit-prepare.result == 'success' && needs.permit-prepare.outputs.grant != ''
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/delivery-android-write.yml
+    secrets:
+      ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+      ECS_HOST: ${{ secrets.ECS_HOST }}
+      ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+    with:
+      stage: prepare
+      target: ${{ needs.release.outputs.target }}
+      content: ${{ needs.release.outputs.content }}
+      grant: ${{ needs.permit-prepare.outputs.grant }}
+      preview: ${{ inputs.preview }}
+      resume: ${{ needs.release.outputs.resume }}
+
+  permit-confirm:
+    needs: [preflight, release, prepare]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' && needs.release.result == 'success' &&
+      needs.preflight.outputs.isolated == 'true' && needs.release.outputs.content != '' &&
+      needs.prepare.result == 'success' && needs.prepare.outputs.receipt != ''
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/delivery-permit.yml
+    secrets:
+      DELIVERY_APP_KEY: ${{ secrets.DELIVERY_APP_KEY }}
+    with:
+      stage: ota-confirm
+      target: ${{ needs.release.outputs.target }}
+      content: ${{ needs.release.outputs.content }}
+      preview: ${{ inputs.preview }}
+
+  confirm:
+    needs: [release, permit-confirm, prepare]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' && needs.release.result == 'success' &&
+      needs.permit-confirm.result == 'success' && needs.permit-confirm.outputs.grant != ''
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/delivery-android-write.yml
+    secrets:
+      ANDROID_PREVIEW_APPROVAL: ${{ secrets.ANDROID_PREVIEW_APPROVAL }}
+      ECS_HOST: ${{ secrets.ECS_HOST }}
+      ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+    with:
+      stage: confirm
+      target: ${{ needs.release.outputs.target }}
+      content: ${{ needs.release.outputs.content }}
+      grant: ${{ needs.permit-confirm.outputs.grant }}
+      preview: ${{ inputs.preview }}
+      receipt: ${{ needs.prepare.outputs.receipt }}
+
+  receipt:
+    name: Android verified ${{ needs.release.outputs.target }} ${{ needs.release.outputs.verified || needs.release.outputs.content }}
+    needs: [preflight, release, permit-draft, draft, permit-public, public, permit-prepare, prepare, permit-confirm, confirm]
+    if: >-
+      always() && !cancelled() && !failure() && needs.preflight.outputs.ship == 'true'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Verify Android receipt
+        env:
+          MODE: ${{ needs.preflight.outputs.isolated }}
+          TARGET: ${{ needs.release.outputs.target }}
+          STRICT: ${{ needs.release.outputs.confirmed }}
+          STAGED: ${{ needs.confirm.outputs.tag }}
+          RESULT: ${{ needs.confirm.result }}
+          VERIFIED: ${{ needs.release.outputs.verified || needs.release.outputs.content }}
+        run: |
+          [[ "$TARGET" =~ ^android-v[0-9]+\.[0-9]+\.[0-9]+$ && "$VERIFIED" =~ ^[a-f0-9]{64}$ ]]
+          if [[ "$MODE" == true ]]; then
+            [[ "$RESULT" == success && "$STAGED" == "$TARGET" ]]
+          else
+            [[ "$MODE" == false && "$STRICT" == "$TARGET" ]]
+          fi

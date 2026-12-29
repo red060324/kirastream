@@ -24,6 +24,10 @@ jobs:
     timeout-minutes: 10
     outputs:
       android: ${{ steps.detect.outputs.android }}
+      go: ${{ steps.detect.outputs.go }}
+      ts: ${{ steps.detect.outputs.ts }}
+      filter: ${{ steps.detect.outputs.filter }}
+      blocked: ${{ steps.detect.outputs.blocked }}
       unknown: ${{ steps.detect.outputs.unknown }}
       changed_count: ${{ steps.detect.outputs.changed_count }}
     steps:
@@ -32,6 +36,17 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # The event checkout retains fork/merge parents. Select trusted policy
+      # before executing any repository code, including the archive verifier.
+      - name: Select trusted impact policy
+        shell: bash
+        env:
+          POLICY_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          [[ "$POLICY_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git checkout -q --detach "$POLICY_SHA" --
+          test "$(git rev-parse HEAD)" = "$POLICY_SHA"
+
       - name: Classify changed paths
         id: detect
         env:
@@ -42,6 +57,21 @@ jobs:
           PUSH_SHA: ${{ github.sha }}
         run: python3 -B .agents/scripts/ci_changes.py ci
 
+      - name: Record push ${{ github.event.before }}..${{ github.sha }}
+        if: github.event_name == 'push'
+        run: echo "Push comparison recorded for independent native reconciliation."
+
+      - name: Verify capability and archive objects with trusted base
+        if: github.event_name == 'pull_request' && steps.detect.outputs.spec_check == 'true'
+        env:
+          SPEC_BASE: ${{ github.event.pull_request.base.sha }}
+          SPEC_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B .agents/scripts/spec_flow.py verify
+
+      - name: Report bootstrap without trusted archive verifier
+        if: github.event_name == 'pull_request' && steps.detect.outputs.spec_check == ''
+        run: echo "::warning::Trusted main has not enabled archive object verification yet."
+
   release-plan:
     name: Validate release policy and workflow tools
     runs-on: ubuntu-latest
@@ -50,7 +80,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - run: make test-agent-check test-lifecycle
+      - name: Test workflow tools
+        run: make test-agent-check test-lifecycle
       - name: Preview Android version
         if: github.event_name == 'pull_request'
         env:
@@ -62,23 +93,36 @@ jobs:
 
   pre-merge-gate:
     name: PRE_MERGE Gate (Compliance + Go + TypeScript)
+    needs: [changes]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify zero tracked native binaries in Git
+        run: python3 -B .agents/scripts/ci_changes.py binaries
+
+      - name: Run compliance scan
+        if: github.event_name == 'pull_request' && needs.changes.outputs.filter == 'true'
+        run: make compliance-scan
 
       - name: Set up Go
+        if: github.event_name != 'pull_request' || needs.changes.outputs.filter != 'true' || needs.changes.outputs.go != 'false'
         uses: actions/setup-go@v5
         with:
           go-version: "1.22"
           cache-dependency-path: services/api/go.sum
 
       - name: Set up Node.js
+        if: github.event_name != 'pull_request' || needs.changes.outputs.filter != 'true' || needs.changes.outputs.ts != 'false'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
       - name: Install JS workspace dependencies
+        if: github.event_name != 'pull_request' || needs.changes.outputs.filter != 'true' || needs.changes.outputs.ts != 'false'
         run: |
           if [ -f package-lock.json ]; then
             npm ci
@@ -86,8 +130,21 @@ jobs:
             npm install --no-audit --no-fund
           fi
 
+      - name: Verify Go with vet and race tests
+        if: github.event_name == 'pull_request' && needs.changes.outputs.filter == 'true' && needs.changes.outputs.go != 'false'
+        run: make vet-go test-go
+
+      - name: Verify TypeScript workspaces
+        if: github.event_name == 'pull_request' && needs.changes.outputs.filter == 'true' && needs.changes.outputs.ts != 'false'
+        run: make typecheck test-ts
+
       - name: Run PRE_MERGE Verification Gate
+        if: github.event_name != 'pull_request' || needs.changes.outputs.filter != 'true'
         run: make pre-merge
+
+      - name: Reject unverifiable impact
+        if: needs.changes.outputs.blocked == 'true'
+        run: exit 1
 
   android-gate:
     name: Android Native Gate (JVM Unit Tests + Debug/Release APK)
@@ -115,10 +172,18 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
+      - name: Require clean Android test output
+        if: needs.changes.outputs.android != 'false'
+        run: python3 -B .agents/scripts/ci_results.py android --fresh
+
       - name: Run Android & Shared Core Unit Tests and Build Debug/Release APKs
         if: needs.changes.outputs.android != 'false'
         working-directory: apps/android
         run: gradle :core-common:desktopTest :core-common:testDebugUnitTest :core-anime:desktopTest :core-anime:testDebugUnitTest :core-music:desktopTest :core-music:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon
+
+      - name: Verify Android and shared core test reports
+        if: needs.changes.outputs.android != 'false'
+        run: python3 -B .agents/scripts/ci_results.py android
 
       - name: Skip Android Gradle build when unaffected
         if: needs.changes.outputs.android == 'false'

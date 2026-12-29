@@ -70,10 +70,17 @@ def records(api, path, key):
 
 
 def checked_run(api, sha):
-    workflow = ECS
-    rows = records(api, f"actions/workflows/{workflow}/runs?event=push&head_sha={sha}", "workflow_runs")
+    return push_run(api, ECS, sha, lambda path, key: records(api, path, key), Run)
+
+
+def push_run(api, workflow, sha, pages, record_type):
+    """Share the same workflow and attempt checks across the strict and queued routes."""
+    require(SHA.fullmatch(sha), "缺少主干提交")
+    rows = pages(f"actions/workflows/{workflow}/runs?event=push&head_sha={sha}", "workflow_runs")
+    require(isinstance(rows, list), "缺少主干运行列表")
     if not rows:
         return None
+    require(all(positive(r.get("id")) for r in rows), "没有完整的主干运行")
     run = max(rows, key=lambda r: r["id"])
     require(sum(r["id"] == run["id"] for r in rows) == 1 and
             workflow_path(run["path"], sha) == ".github/workflows/" + workflow and run["event"] == "push" and
@@ -81,15 +88,16 @@ def checked_run(api, sha):
             run["head_repository"]["full_name"] == api.repo == run["repository"]["full_name"] and
             positive(run.get("run_attempt")) and positive(run.get("workflow_id")), "主干运行身份不完整")
     identity = api.request("actions/workflows/" + workflow)
-    require(identity["id"] == run["workflow_id"] and identity["path"] == ".github/workflows/" + workflow,
-            "工作流身份变化")
-    jobs = records(api, f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs")
-    require(all(j.get("run_id") == run["id"] and j.get("run_attempt") == run["run_attempt"]
+    require(positive(identity["id"]) and identity["id"] == run["workflow_id"]
+            and identity["path"] == ".github/workflows/" + workflow, "工作流身份变化")
+    jobs = pages(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs")
+    require(all(positive(j.get("run_id")) and positive(j.get("run_attempt"))
+                and j["run_id"] == run["id"] and j.get("run_attempt") == run["run_attempt"]
                 and j.get("head_sha") == sha and positive(j.get("id")) for j in jobs), "作业来源或尝试不符")
     require(len(set(j["name"] for j in jobs)) == len(jobs) == len(set(j["id"] for j in jobs)),
             "作业不唯一")
-    return Run(run["id"], run["run_attempt"], run["status"], run["conclusion"],
-               {j["name"]: j for j in jobs}, api.repo)
+    return record_type(run["id"], run["run_attempt"], run["status"], run["conclusion"],
+                       {j["name"]: j for j in jobs}, api.repo)
 
 
 @dataclass(frozen=True)

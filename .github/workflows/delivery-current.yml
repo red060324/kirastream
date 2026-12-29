@@ -1,0 +1,84 @@
+name: Confirm current write eligibility
+on:
+  workflow_call:
+    inputs:
+      grant:
+        required: true
+        type: string
+      preview:
+        type: string
+        required: false
+      draft:
+        default: false
+        type: boolean
+    secrets:
+      DELIVERY_APP_KEY:
+        required: true
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+env:
+  PREVIEW_BINDING: ${{ inputs.preview }}
+  DELIVERY_MODE: ${{ vars.DELIVERY_MODE }}
+  DELIVERY_SIGNERS: ${{ vars.DELIVERY_SIGNERS }}
+  DELIVERY_STOPPED: ${{ vars.DELIVERY_STOPPED }}
+  DELIVERY_REPLACEMENT: ${{ vars.DELIVERY_REPLACEMENT }}
+  DELIVERY_BOOTSTRAP: ${{ vars.DELIVERY_BOOTSTRAP }}
+  DELIVERY_MANUAL_ECS: ${{ vars.DELIVERY_MANUAL_ECS }}
+  DELIVERY_QUEUE_OBSERVE_ANCHOR: ${{ vars.DELIVERY_QUEUE_OBSERVE_ANCHOR }}
+  DELIVERY_QUEUE_MODE: ${{ vars.DELIVERY_QUEUE_MODE }}
+  DELIVERY_QUEUE_ANCHOR: ${{ vars.DELIVERY_QUEUE_ANCHOR }}
+  DELIVERY_APP_ID: ${{ vars.DELIVERY_APP_ID }}
+  ECS_HOST_KEY: ${{ vars.ECS_HOST_KEY }}
+  API_URL: ${{ vars.KIRASTREAM_API_URL }}
+jobs:
+  observe:
+    if: >-
+      github.repository == 'red060324/kirastream' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      vars.DELIVERY_MODE == 'merge' && vars.DELIVERY_QUEUE_ANCHOR != '' && inputs.grant != ''
+    runs-on: ubuntu-latest
+    environment: delivery-control
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Authorize create
+        if: inputs.draft
+        env:
+          DELIVERY_APP_KEY: ${{ secrets.DELIVERY_APP_KEY }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .agents/scripts/delivery_current.py create
+      - name: Authorize apk
+        if: inputs.draft
+        env:
+          DELIVERY_APP_KEY: ${{ secrets.DELIVERY_APP_KEY }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .agents/scripts/delivery_current.py apk
+      - name: Authorize checksum
+        if: inputs.draft
+        env:
+          DELIVERY_APP_KEY: ${{ secrets.DELIVERY_APP_KEY }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .agents/scripts/delivery_current.py checksum
+      - name: Authorize metadata
+        if: inputs.draft
+        env:
+          DELIVERY_APP_KEY: ${{ secrets.DELIVERY_APP_KEY }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .agents/scripts/delivery_current.py metadata
+      - name: Authorize apply
+        if: inputs.draft == false
+        env:
+          DELIVERY_APP_KEY: ${{ secrets.DELIVERY_APP_KEY }}
+          DELIVERY_GRANT: ${{ inputs.grant }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .agents/scripts/delivery_current.py apply

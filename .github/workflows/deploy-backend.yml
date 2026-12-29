@@ -10,10 +10,6 @@ on:
       - ".github/workflows/deploy-backend.yml"
   workflow_dispatch:
 
-concurrency:
-  group: deploy-backend-ecs
-  cancel-in-progress: false
-
 permissions:
   actions: read
   contents: read
@@ -26,6 +22,10 @@ env:
   DELIVERY_REPLACEMENT: ${{ vars.DELIVERY_REPLACEMENT }}
   DELIVERY_BOOTSTRAP: ${{ vars.DELIVERY_BOOTSTRAP }}
   DELIVERY_MANUAL_ECS: ${{ vars.DELIVERY_MANUAL_ECS }}
+  DELIVERY_QUEUE_OBSERVE_ANCHOR: ${{ vars.DELIVERY_QUEUE_OBSERVE_ANCHOR }}
+  DELIVERY_QUEUE_MODE: ${{ vars.DELIVERY_QUEUE_MODE }}
+  DELIVERY_QUEUE_ANCHOR: ${{ vars.DELIVERY_QUEUE_ANCHOR }}
+  DELIVERY_APP_ID: ${{ vars.DELIVERY_APP_ID }}
   ECS_HOST_KEY: ${{ vars.ECS_HOST_KEY }}
   API_URL: ${{ vars.KIRASTREAM_API_URL }}
   ACR_PUBLIC_REGISTRY: crpi-80dvxw9gjxwditzc.cn-hangzhou.personal.cr.aliyuncs.com
@@ -41,6 +41,8 @@ jobs:
       contents: read
       actions: read
       pull-requests: read
+    outputs:
+      isolated: ${{ steps.gate.outputs.isolated }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,13 +56,19 @@ jobs:
 
   build-image:
     needs: preflight
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && needs.preflight.outputs.isolated != ''
     environment: ecs-production
+    concurrency:
+      group: deploy-backend-ecs
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 35
     outputs:
       digest: ${{ steps.push.outputs.digest }}
       content: ${{ steps.candidate.outputs.content }}
+      artifact: ${{ steps.transfer.outputs.artifact-id }}
+      plain: ${{ steps.seal.outputs.plain }}
+      sealed: ${{ steps.seal.outputs.sealed }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -110,18 +118,41 @@ jobs:
       - name: Inspect immutable manifest and image labels
         id: candidate
         run: python3 -B .agents/scripts/delivery_image.py inspect
+      - name: Seal protected candidate
+        id: seal
+        if: needs.preflight.outputs.isolated == 'true'
+        env:
+          DELIVERY_STAGE_PUBLIC_KEY: ${{ vars.DELIVERY_STAGE_PUBLIC_KEY }}
+        run: node .agents/scripts/delivery_stage.mjs seal ecs
+      - name: Transfer encrypted candidate only
+        id: transfer
+        if: needs.preflight.outputs.isolated == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ecs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ecs.sealed
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+      - name: Require matching core checks before detached production
+        if: needs.preflight.outputs.isolated == 'true' && github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .agents/scripts/delivery_guard.py core
       - name: Login to Alibaba Cloud ACR (Hangzhou)
-        if: github.run_attempt == '1'
+        if: needs.preflight.outputs.isolated == 'false' && github.run_attempt == '1'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.ACR_PUBLIC_REGISTRY }}
           username: ${{ secrets.ACR_USERNAME }}
           password: ${{ secrets.ACR_PASSWORD }}
       - name: ECS candidate sha256:${{ steps.candidate.outputs.content }}
+        if: needs.preflight.outputs.isolated == 'false'
         env:
           CONTENT: ${{ steps.candidate.outputs.content }}
         run: '[[ "$CONTENT" =~ ^[a-f0-9]{64}$ ]]'
       - name: Push on strict current main only
+        if: needs.preflight.outputs.isolated == 'false'
         id: push
         env:
           GH_TOKEN: ${{ github.token }}
@@ -129,13 +160,101 @@ jobs:
         run: python3 -B .agents/scripts/delivery_image.py push
       - name: Clean up candidate
         if: always()
-        run: rm -f "$RUNNER_TEMP/image.tar"
+        run: rm -f "$RUNNER_TEMP"/delivery-ready-* "$RUNNER_TEMP/image.tar" "$RUNNER_TEMP/ecs.sealed"
+
+  permit-image:
+    needs: [preflight, build-image]
+    if: needs.preflight.outputs.isolated == 'true' && needs.build-image.outputs.artifact != ''
+    uses: ./.github/workflows/delivery-permit.yml
+    secrets:
+      DELIVERY_APP_KEY: ${{ secrets.DELIVERY_APP_KEY }}
+    with:
+      stage: ecs-push
+      target: sha256:${{ needs.build-image.outputs.content }}
+      content: ${{ needs.build-image.outputs.content }}
+
+  push-image:
+    needs: [build-image, permit-image]
+    if: github.ref == 'refs/heads/main' && needs.permit-image.outputs.grant != ''
+    environment: ecs-production
+    concurrency:
+      group: deploy-backend-ecs
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download exact protected transfer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.build-image.outputs.artifact }}
+          SEALED_SHA: ${{ needs.build-image.outputs.sealed }}
+        run: python3 -B .agents/scripts/delivery_transfer.py ecs
+      - name: Recheck encrypted transfer and original SHA-256
+        env:
+          DELIVERY_STAGE_KEY: ${{ secrets.DELIVERY_STAGE_KEY }}
+          SEALED_SHA: ${{ needs.build-image.outputs.sealed }}
+          PLAIN_SHA: ${{ needs.build-image.outputs.plain }}
+        run: node .agents/scripts/delivery_stage.mjs open ecs
+      - name: Login to Alibaba Cloud ACR (Hangzhou)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.ACR_PUBLIC_REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+      - name: ECS candidate sha256:${{ needs.build-image.outputs.content }}
+        env:
+          CONTENT: ${{ needs.build-image.outputs.content }}
+        run: '[[ "$CONTENT" =~ ^[a-f0-9]{64}$ ]]'
+      - name: Ready for Recheck stage and push exact digest
+        id: ready-ecs-push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_GRANT: ${{ needs.permit-image.outputs.grant }}
+          DELIVERY_CONTENT: ${{ needs.build-image.outputs.content }}
+        run: python3 -B .agents/scripts/delivery_image.py push
+      - name: Recheck stage and push exact digest
+        id: push
+        env:
+          READY_KEY: ${{ steps.ready-ecs-push.outputs.ready_key }}
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_GRANT: ${{ needs.permit-image.outputs.grant }}
+          DELIVERY_CONTENT: ${{ needs.build-image.outputs.content }}
+        run: python3 -B .agents/scripts/delivery_submit.py ecs-push
+      - name: Clean up candidate
+        if: always()
+        run: rm -f "$RUNNER_TEMP"/delivery-ready-* "$RUNNER_TEMP/image.tar" "$RUNNER_TEMP/ecs.sealed"
+
+  permit-deploy:
+    needs: [preflight, build-image, push-image]
+    if: needs.preflight.outputs.isolated == 'true' && needs.push-image.outputs.digest != ''
+    uses: ./.github/workflows/delivery-permit.yml
+    secrets:
+      DELIVERY_APP_KEY: ${{ secrets.DELIVERY_APP_KEY }}
+    with:
+      stage: ecs-deploy
+      target: ${{ needs.push-image.outputs.digest }}
+      content: ${{ needs.build-image.outputs.content }}
 
   build-and-deploy:
     name: Build Go API Image & Deploy to Hangzhou ECS
-    needs: [preflight, build-image]
-    if: github.ref == 'refs/heads/main' && needs.build-image.outputs.digest != ''
+    needs: [preflight, build-image, push-image, permit-deploy]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' &&
+      needs.preflight.result == 'success' && needs.build-image.result == 'success' &&
+      ((needs.preflight.outputs.isolated == 'false' && needs.build-image.outputs.digest != '') ||
+       (needs.preflight.outputs.isolated == 'true' && needs.push-image.result == 'success' &&
+        needs.permit-deploy.result == 'success' && needs.permit-deploy.outputs.grant != ''))
     environment: ecs-production
+    concurrency:
+      group: deploy-backend-ecs
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 35
     outputs:
@@ -147,18 +266,67 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Ready for Deploy and verify API image
+        id: ready-ecs-deploy
+        if: needs.preflight.outputs.isolated == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_GRANT: ${{ needs.permit-deploy.outputs.grant }}
+          DELIVERY_CONTENT: ${{ needs.build-image.outputs.content }}
+          ECS_HOST: ${{ secrets.ECS_HOST }}
+          ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          KIRASTREAM_IMAGE: ${{ env.ACR_VPC_REGISTRY }}/${{ env.ACR_REPO }}@${{ needs.push-image.outputs.digest || needs.build-image.outputs.digest }}
+        run: python3 -B .agents/scripts/ota_remote.py deploy
       - name: Deploy and verify API image
         id: deployed
         env:
+          READY_KEY: ${{ steps.ready-ecs-deploy.outputs.ready_key }}
           GH_TOKEN: ${{ github.token }}
+          DELIVERY_GRANT: ${{ needs.permit-deploy.outputs.grant }}
+          DELIVERY_CONTENT: ${{ needs.build-image.outputs.content }}
           ECS_HOST: ${{ secrets.ECS_HOST }}
           ECS_SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
-          KIRASTREAM_IMAGE: ${{ env.ACR_VPC_REGISTRY }}/${{ env.ACR_REPO }}@${{ needs.build-image.outputs.digest }}
-        run: python3 -B .agents/scripts/ota_remote.py deploy
+          KIRASTREAM_IMAGE: ${{ env.ACR_VPC_REGISTRY }}/${{ env.ACR_REPO }}@${{ needs.push-image.outputs.digest || needs.build-image.outputs.digest }}
+          ISOLATED: ${{ needs.preflight.outputs.isolated }}
+        run: |
+          case "$ISOLATED" in
+            true) python3 -B .agents/scripts/delivery_submit.py ecs-deploy ;;
+            false) python3 -B .agents/scripts/ota_remote.py deploy ;;
+            *) exit 1 ;;
+          esac
+      - name: Clean up deployment request
+        if: always()
+        run: rm -f "$RUNNER_TEMP"/delivery-ready-*
+
+  recheck-image:
+    needs: permit-image
+    if: needs.permit-image.outputs.grant != ''
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/delivery-current.yml
+    secrets:
+      DELIVERY_APP_KEY: ${{ secrets.DELIVERY_APP_KEY }}
+    with:
+      grant: ${{ needs.permit-image.outputs.grant }}
+
+  recheck-deploy:
+    needs: permit-deploy
+    if: needs.permit-deploy.outputs.grant != ''
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/delivery-current.yml
+    secrets:
+      DELIVERY_APP_KEY: ${{ secrets.DELIVERY_APP_KEY }}
+    with:
+      grant: ${{ needs.permit-deploy.outputs.grant }}
 
   receipt:
     name: API verified ${{ needs.build-and-deploy.outputs.digest }} ${{ needs.build-and-deploy.outputs.image_id }}
-    needs: [preflight, build-image, build-and-deploy]
+    needs: [preflight, build-image, permit-image, recheck-image, push-image, permit-deploy, recheck-deploy, build-and-deploy]
     if: always() && !cancelled() && !failure() && needs.preflight.result == 'success'
     runs-on: ubuntu-latest
     permissions: {}
