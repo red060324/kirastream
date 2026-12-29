@@ -91,12 +91,17 @@ jobs:
 
       - name: Build Compose Desktop macOS DMG
         env:
+          KIRASTREAM_API_URL: ${{ vars.KIRASTREAM_API_URL }}
           VERSION: ${{ needs.preflight.outputs.version }}
           TAG: ${{ needs.preflight.outputs.tag }}
         run: |
           set -euo pipefail
           pushd apps/android >/dev/null
-          gradle -Pkirastream.desktopOnly=true :desktop-macos:packageDmg "-PKIRASTREAM_VERSION_NAME=$VERSION" --no-daemon
+          gradle_args=(-Pkirastream.desktopOnly=true :desktop-macos:packageDmg "-PKIRASTREAM_VERSION_NAME=$VERSION" --no-daemon)
+          if [[ -n "${KIRASTREAM_API_URL:-}" ]]; then
+            gradle_args+=("-PKIRASTREAM_API_URL=$KIRASTREAM_API_URL")
+          fi
+          gradle "${gradle_args[@]}"
           popd >/dev/null
           DMG_FILES=()
           while IFS= read -r line; do

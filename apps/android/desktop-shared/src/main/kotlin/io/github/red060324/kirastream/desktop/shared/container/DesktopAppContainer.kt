@@ -2,6 +2,8 @@ package io.github.red060324.kirastream.desktop.shared.container
 
 import coil3.ImageLoader
 import coil3.memory.MemoryCache
+import io.github.red060324.kirastream.core.createPlatformHttpClient
+import io.github.red060324.kirastream.core.domain.model.StreamCacheQuotaPresets
 import io.github.red060324.kirastream.core.domain.port.InMemoryMediaFocusCoordinator
 import io.github.red060324.kirastream.core.domain.port.MediaFocusCoordinator
 import io.github.red060324.kirastream.data.local.CatalogTtlCache
@@ -28,6 +30,8 @@ import io.github.red060324.kirastream.desktop.shared.storage.DesktopDomainStorag
 import io.github.red060324.kirastream.desktop.shared.storage.DesktopDomainStorageManager
 import io.github.red060324.kirastream.desktop.shared.storage.DesktopKeyValueStore
 import io.github.red060324.kirastream.desktop.shared.storage.DesktopLocalDatabase
+import io.github.red060324.kirastream.desktop.shared.storage.DesktopLyricsDiskCache
+import io.github.red060324.kirastream.desktop.shared.storage.DesktopMusicQueueStore
 import io.github.red060324.kirastream.desktop.shared.storage.DesktopStoragePaths
 import io.github.red060324.kirastream.desktop.shared.storage.DomainStreamCache
 import io.github.red060324.kirastream.domain.model.AnimeDomainId
@@ -41,22 +45,31 @@ import io.github.red060324.kirastream.music.catalog.TxCatalogPlatform
 import io.github.red060324.kirastream.music.catalog.WyCatalogPlatform
 import io.github.red060324.kirastream.music.domain.MusicDomainId
 import io.github.red060324.kirastream.music.domain.MusicStorageRegistration
+import io.github.red060324.kirastream.music.lyrics.LrclibClient
+import io.github.red060324.kirastream.music.lyrics.MusicLyricsRepository
 import io.github.red060324.kirastream.music.offline.MusicOfflineManager
 import io.github.red060324.kirastream.music.offline.createPlatformMusicOfflineFilePort
 import io.github.red060324.kirastream.music.port.JsSandboxPort
 import io.github.red060324.kirastream.music.port.MusicPreferences
+import io.github.red060324.kirastream.music.provider.DefaultAudioResolutionPipeline
 import io.github.red060324.kirastream.music.provider.LxScriptProvider
+import io.github.red060324.kirastream.music.provider.OneClickRecommendedSourceUseCase
+import io.github.red060324.kirastream.music.provider.bilibili.BilibiliAudioProvider
 import io.github.red060324.kirastream.music.provider.MusicHttpGuard
 import io.github.red060324.kirastream.music.provider.QuickJsSandboxAdapter
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okio.Path.Companion.toOkioPath
@@ -90,6 +103,7 @@ class DesktopAppContainer(
     videoPlayerOverride: DesktopVideoPlayerPort? = null,
     jsSandboxOverride: JsSandboxPort? = null,
     addressValidatorOverride: UpstreamAddressValidator? = null,
+    lxImportHttpClientFactory: () -> HttpClient = MusicHttpGuard::createCookieFreeClient,
 ) : AutoCloseable {
 
     private val shutdownOnce = AtomicBoolean(false)
@@ -116,12 +130,16 @@ class DesktopAppContainer(
         sqliteTmpDir = paths.sqliteNativeDir,
     )
 
-    val streamCache: DomainStreamCache = DomainStreamCache(
+    val streamCache = DomainStreamCache(
         paths = paths,
         defaultQuotaBytes = mapOf(
             AnimeDomainId to AnimeStorageRegistration.defaultStreamLimitBytes,
             MusicDomainId to MusicStorageRegistration.defaultStreamLimitBytes,
-        ),
+        ).mapValues { (domain, default) ->
+            val mb = 1024L * 1024L
+            val stored = keyValueStore.getInt(StreamCacheQuotaPresets.preferenceKey(domain), (default / mb).toInt())
+            StreamCacheQuotaPresets.clampToValidBytes(stored * mb)
+        },
     )
 
     val animeCatalogTtlCache: CatalogTtlCache = CatalogTtlCache(
@@ -129,6 +147,7 @@ class DesktopAppContainer(
     )
 
     val coilOkHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .addInterceptor(DesktopBangumiCoverFallbackInterceptor(settingsStore::getApiBaseUrl))
         .connectTimeout(10_000L, TimeUnit.MILLISECONDS)
         .readTimeout(15_000L, TimeUnit.MILLISECONDS)
         .build()
@@ -171,26 +190,54 @@ class DesktopAppContainer(
         appScope,
     )
 
-    private val musicHttpClient: HttpClient = musicHttpClientOverride ?: MusicHttpGuard.createCookieFreeClient()
-    private val ownsMusicHttpClient: Boolean = musicHttpClientOverride == null
+    internal val musicCatalogHttpClient = musicHttpClientOverride
+        ?: createPlatformHttpClient(connectTimeoutMs = 10_000L, socketTimeoutMs = 15_000L)
+    internal val musicCookieFreeClient = musicHttpClientOverride ?: MusicHttpGuard.createCookieFreeClient()
+    private val ownsMusicHttpClient = musicHttpClientOverride == null
+    val bilibiliAudioProvider = BilibiliAudioProvider(musicCookieFreeClient)
 
     val musicCatalogService: MusicCatalogService = MusicCatalogService(
         platforms = listOf(
-            WyCatalogPlatform(musicHttpClient),
-            TxCatalogPlatform(musicHttpClient),
-            KwCatalogPlatform(musicHttpClient),
-            KgCatalogPlatform(musicHttpClient),
-            MgCatalogPlatform(musicHttpClient),
+            WyCatalogPlatform(musicCatalogHttpClient),
+            TxCatalogPlatform(musicCatalogHttpClient),
+            KwCatalogPlatform(musicCatalogHttpClient),
+            KgCatalogPlatform(musicCatalogHttpClient),
+            MgCatalogPlatform(musicCatalogHttpClient),
         ),
+        extraSearchSources = listOf(bilibiliAudioProvider),
     )
 
-    val jsSandbox: JsSandboxPort = jsSandboxOverride ?: QuickJsSandboxAdapter()
+    val lyricsCache = DesktopLyricsDiskCache(paths.lyricsCacheDir(MusicDomainId))
+    val musicLyricsRepository = MusicLyricsRepository(
+        lrclibClient = LrclibClient(musicCatalogHttpClient),
+        platformLyricsLookup = musicCatalogService::fetchPlatformLyrics,
+        diskCache = lyricsCache,
+    )
+
+    private val sandbox = if (jsSandboxOverride == null) {
+        lazy<JsSandboxPort> { QuickJsSandboxAdapter() }
+    } else {
+        lazyOf(jsSandboxOverride)
+    }
+    internal val sandboxInitialized: Boolean get() = sandbox.isInitialized()
+    val jsSandbox: JsSandboxPort get() = sandbox.value
 
     val lxScriptProvider: LxScriptProvider = LxScriptProvider(
         scriptStore = database.lxScriptStore,
         sandboxProvider = { jsSandbox },
         preferences = musicPreferences,
+        importHttpClientProvider = lxImportHttpClientFactory,
     )
+
+    val audioResolutionPipeline = DefaultAudioResolutionPipeline(
+        database.lxScriptStore, lxScriptProvider, musicPreferences,
+        additionalProviders = listOf(bilibiliAudioProvider),
+    )
+    val oneClickRecommendedSourceUseCase = OneClickRecommendedSourceUseCase(
+        database.lxScriptStore, lxScriptProvider, musicPreferences,
+        onConfigChanged = audioResolutionPipeline::notifyConfigChanged,
+    )
+    val queueStore = DesktopMusicQueueStore(paths.appDataRoot.resolve("music_queue_v1.json"))
 
     val musicOfflineFilePort = createPlatformMusicOfflineFilePort(paths.offlineDir(MusicDomainId).toString())
 
@@ -198,7 +245,8 @@ class DesktopAppContainer(
         store = database.offlineDownloadStore,
         filePort = musicOfflineFilePort,
         sourceProvider = lxScriptProvider,
-        httpClient = musicHttpClient,
+        httpClient = musicCookieFreeClient,
+        resolutionPipeline = audioResolutionPipeline,
         scope = appScope,
     )
 
@@ -244,7 +292,10 @@ class DesktopAppContainer(
         focusCoordinator = focusCoordinator,
         mediaSession = ports.systemMediaSession,
         scope = appScope,
-        preferredQualityProvider = { musicPreferences.getPreferredQuality() },
+        preferredQualityProvider = musicPreferences::getPreferredQuality,
+        pipeline = audioResolutionPipeline,
+        catalog = musicCatalogService,
+        queueStore = queueStore,
     )
 
     val animeController: DesktopAnimePlaybackController = DesktopAnimePlaybackController(
@@ -279,6 +330,7 @@ class DesktopAppContainer(
         get() = _catalogRepository.value
 
     init {
+        appScope.launch(Dispatchers.IO) { musicOfflineManager.ensureReconciled() }
         ports.systemMediaSession?.setCommandHandler { cmd ->
             if (!shutdownOnce.get()) {
                 mediaCommandRouter.dispatch(cmd)
@@ -290,23 +342,46 @@ class DesktopAppContainer(
      * Atomically validates and persists [rawApiBaseUrl], closing ONLY the old Go cloud API `HttpClient`
      * and rebuilding [CatalogRepository]. Never touches music direct clients, DB, caches, or active playback.
      */
-    fun reloadContainer(rawApiBaseUrl: String): Result<String> = reloadLock.withLock {
+    fun reloadContainer(rawApiBaseUrl: String): Result<String> = switchApi(rawApiBaseUrl, reset = false)
+
+    fun resetApiBaseUrl(): Result<String> = switchApi(ports.defaultApiBaseUrl, reset = true)
+
+    private fun switchApi(rawApiBaseUrl: String, reset: Boolean): Result<String> = reloadLock.withLock {
         if (shutdownOnce.get()) {
             return Result.failure(IllegalStateException("应用正在退出"))
         }
         val normalized = SettingsValidator.normalizeBaseUrl(rawApiBaseUrl)
             ?: return Result.failure(IllegalArgumentException("请输入合法的 http:// 或 https:// 后端 API 地址"))
-        settingsStore.setApiBaseUrl(normalized)
+        val uri = runCatching { java.net.URI(normalized) }.getOrNull()
+        if (uri == null || uri.host.isNullOrBlank() || uri.userInfo != null || uri.query != null ||
+            uri.fragment != null || (uri.port != -1 && uri.port !in 1..65535)
+        ) return Result.failure(IllegalArgumentException("后端 API 地址无效"))
         val oldClient = cloudApiHttpClient
-        val nextClient = apiHttpClientFactory()
+        val nextClient = runCatching { apiHttpClientFactory() }.getOrElse { return Result.failure(it) }
+        val next = runCatching {
+            CatalogRepositoryImpl(
+                api = CatalogApi.create(normalized, nextClient),
+                ttlCache = animeCatalogTtlCache,
+            )
+        }.getOrElse {
+            nextClient.close()
+            return Result.failure(it)
+        }
+        if (reset) settingsStore.resetApiBaseUrl() else settingsStore.setApiBaseUrl(normalized)
         cloudApiHttpClient = nextClient
-        _catalogRepository.value = CatalogRepositoryImpl(
-            api = CatalogApi.create(normalized, nextClient),
-            ttlCache = animeCatalogTtlCache,
-        )
+        _catalogRepository.value = next
         runCatching { oldClient.close() }
         Result.success(normalized)
     }
+
+    // The DB emits the removal before the provider finishes choosing a new primary and
+    // evicting the old sandbox. Keep the local cleanup owned by the app, even if its row leaves.
+    internal suspend fun deleteMusicSource(id: String) = appScope.async {
+        withContext(NonCancellable) {
+            lxScriptProvider.deleteScript(id)
+            audioResolutionPipeline.notifyConfigChanged()
+        }
+    }.await()
 
     fun isShutdown(): Boolean = shutdownOnce.get()
 
@@ -317,6 +392,7 @@ class DesktopAppContainer(
         if (!shutdownOnce.compareAndSet(false, true)) return
 
         // 1. Stop accepting work, cancel active offline downloads & drain appScope with bounded wait
+        musicController.savePositionSnapshot()
         appJob.cancel()
         runBlocking {
             withTimeoutOrNull(1_000L) {
@@ -341,12 +417,14 @@ class DesktopAppContainer(
         runCatching { localMediaProxy.close() }
 
         // 5. Close QuickJS sandbox
-        runCatching { jsSandbox.close() }
+        if (sandboxInitialized) runCatching { jsSandbox.close() }
 
         // 6. Shutdown both domain Coil 3 ImageLoaders (releases Okio journal handles)
         runCatching { storageManager.shutdownImageLoaders() }
 
         // 7. WAL checkpoint (TRUNCATE) & close single SQLite database
+        runCatching { queueStore.flush() }
+        runCatching { keyValueStore.flush() }
         runCatching { database.close() }
 
         // 8. Close all remaining HttpClients and optional platform ports
@@ -354,7 +432,8 @@ class DesktopAppContainer(
             runCatching { cloudApiHttpClient.close() }
         }
         if (ownsMusicHttpClient) {
-            runCatching { musicHttpClient.close() }
+            runCatching { musicCatalogHttpClient.close() }
+            runCatching { musicCookieFreeClient.close() }
         }
         runCatching { ruleEngine.close() }
         runCatching { animeOfflineManager?.close() }
