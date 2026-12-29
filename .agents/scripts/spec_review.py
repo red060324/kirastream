@@ -1,11 +1,11 @@
 """Offline evidence and review checks. Never fetch external sources or run document text."""
 from pathlib import Path
 import re
-import subprocess
 from urllib.parse import urlsplit
 
+from spec_objects import blobs, git_bytes
 from spec_scope import sources
-from spec_format import PLACEHOLDER, content, metadata, research_digest, rows, safe, visible
+from spec_format import PLACEHOLDER, content, metadata_text, research_digest, rows, safe, visible
 
 EVIDENCE = "证据 ID|类型|位置|版本或环境|输入与操作|实际观察"
 CLAIMS = "结论 ID|确认程度|结论|证据 ID|反证或下一步|影响决策"
@@ -19,25 +19,31 @@ def needs_first(fields):
     return fields.get("risk") == "high" or fields.get("kind") in {"architecture", "performance"}
 
 
-def git_read(*args):
-    return subprocess.run(["git", "--no-optional-locks", *args],
-                          capture_output=True, timeout=5)
+def ancestor(root, base, head):
+    try:
+        git_bytes(root, "merge-base", "--is-ancestor", base, head)
+        return True
+    except ValueError:
+        return False
 
 
-def source_exists(base, location):
+def source_exists(root, base, location):
     match = re.fullmatch(r"([^:#\\]+)#L([1-9]\d*)(?:-L([1-9]\d*))?", location)
     if not match or not base:
         return False
     path, start, end = match.groups()
     if not local(path):
         return False
-    obj = f"{base}:{path}"
-    mode = git_read("ls-tree", base, "--", ":(literal)" + path).stdout
-    if not mode.startswith((b"100644 blob ", b"100755 blob ")):
+    # Literal pathspecs, no replacement objects, checkout, external filters or network.
+    row = git_bytes(root, "ls-tree", "-zl", "--full-tree", base, "--", path)
+    if not row.startswith((b"100644 blob ", b"100755 blob ")):
         return False
-    blob = git_read("cat-file", "blob", obj)
-    return (blob.returncode == 0 and b"\x00" not in blob.stdout
-            and int(start) <= int(end or start) <= len(blob.stdout.splitlines()))
+    info, name = row.split(b"\t", 1)
+    if name != path.encode() + b"\0":
+        return False
+    mode, _, obj, size = info.split()
+    data = blobs(root, {path: (obj, int(size), mode)})[path]
+    return b"\x00" not in data and int(start) <= int(end or start) <= len(data.splitlines())
 
 
 def local(path):
@@ -45,19 +51,21 @@ def local(path):
     return not p.is_absolute() and ".." not in p.parts and str(p) == path and "\\" not in path
 
 
-def valid_evidence(folder, base, kind, path, version):
+def valid_evidence(folder, base, kind, path, version, *, root, attachments):
     if kind == "源码":
         if version in ("Base", "本地基线"):
-            return source_exists(base, path)
+            return source_exists(root, base, path)
         if not base or not re.fullmatch("[a-f0-9]{7,40}", version):
             return False
         ref = version + "^{commit}"
-        if git_read("merge-base", "--is-ancestor", ref, base).returncode:
+        if not ancestor(root, ref, base):
             return False
-        return source_exists(ref, path)
+        return source_exists(root, ref, path)
     if kind in ("实验", "附件"):
         if not local(path) or not path.startswith("evidence/"):
             return False
+        if attachments is not None:
+            return bool(attachments.get(path))
         f = safe(folder / path)
         return f.is_file() and f.stat().st_size > 0
     if kind == "外部":
@@ -67,10 +75,11 @@ def valid_evidence(folder, base, kind, path, version):
     return False
 
 
-def research(folder, branch, errors, spec=None):
+def research(folder, branch, errors, spec=None, *, root=".", head="HEAD", change=None, attachments=None):
     path = folder / "research.md"
-    fields = metadata(path)
-    lines = list(visible(content(path)))
+    text = change.text("research.md") if change is not None else content(path)
+    fields = metadata_text(text, path)
+    lines = list(visible(text))
 
     def fail(n, msg):
         errors.append(f"research.md:{n} {msg}")
@@ -91,7 +100,7 @@ def research(folder, branch, errors, spec=None):
         fail(1, "核对调查分支 Branch")
     base = fields.get("base", "")
     if (not re.fullmatch("[a-f0-9]{40}", base)
-            or git_read("merge-base", "--is-ancestor", base, "HEAD").returncode
+            or not ancestor(root, base, head)
             or (spec is not None and base != spec.get("base"))):
         fail(1, "Base 必须在当前历史中且与方案一致")
         base = ""
@@ -101,7 +110,7 @@ def research(folder, branch, errors, spec=None):
         parsed.add(n)
         if not re.fullmatch(r"E-[1-9]\d*", eid) or eid in evidence:
             fail(n, f"{eid} 证据编号错误或重复")
-        if not valid_evidence(folder, base, kind, where, version):
+        if not valid_evidence(folder, base, kind, where, version, root=root, attachments=attachments):
             fail(n, f"{eid} 核对源码行、证据附件或外部引用位置")
         if kind == "外部" and version.lower() in ("main", "master", "latest", "未知"):
             fail(n, f"{eid} 补充具体版本或观察日期")
@@ -128,7 +137,7 @@ def research(folder, branch, errors, spec=None):
     return fields
 
 
-def reviews(folder, fields, errors, digest=None, scope=None):
+def reviews(folder, fields, errors, digest=None, scope=None, *, change=None):
     """Check only rounds that have been reached."""
     first_only = scope is None and digest is None
     required = {"调研"} if needs_first(fields) else set()
@@ -137,9 +146,11 @@ def reviews(folder, fields, errors, digest=None, scope=None):
     if digest is not None:
         required.add("方案")
     path = folder / "review.md"
-    lines = list(visible(content(path)))
-    meta = metadata(path)
-    expected = {"调研": research_digest(folder), "范围": scope, "方案": digest}
+    text = change.text("review.md") if change is not None else content(path)
+    lines = list(visible(text))
+    meta = metadata_text(text, path)
+    investigation = change.research if change is not None else research_digest(folder)
+    expected = {"调研": investigation, "范围": scope, "方案": digest}
     roles = {"调研": {"调研"}, "范围": {"范围"}, "方案": ROLES}
     seen = {stage: set() for stage in roles}
 

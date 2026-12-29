@@ -1,0 +1,41 @@
+2026-12-28，c56ad2f85。两份工具均读取同一组六份提案的实际文本。
+分别用基线版和本工作树的 spec_flow.Change 与 spec_flow.preview(item, False) 取得候选。
+断言所有编号无交集。遍历 6 选 2 的组合。每个共同写入路径必须拥有相同的基线。
+将左版、原文、右版转存到临时文件，执行 git merge-file --stdout 左版 原文 右版。
+退出码 0 表示无冲突，1 表示本次样本有一个冲突块。没有公共路径的组合冲突为零。
+只用预览的返回值，不写回能力文件，不改变任何审批状态或档案。
+
+旧版 plans 6 ids 22 {'ADDED': 17, 'MODIFIED': 5} prevalidation diagnostics 0
+capability-rule-files delivery-queue-isolation shared paths 1 conflicts 1
+capability-rule-files ota-live-metadata shared paths 1 conflicts 1
+capability-rule-files platform-ci-impact shared paths 1 conflicts 1
+capability-rule-files platform-production-recovery shared paths 1 conflicts 1
+capability-rule-files project-workspace-overview shared paths 1 conflicts 1
+delivery-queue-isolation ota-live-metadata shared paths 1 conflicts 1
+delivery-queue-isolation platform-ci-impact shared paths 1 conflicts 1
+delivery-queue-isolation platform-production-recovery shared paths 1 conflicts 1
+delivery-queue-isolation project-workspace-overview shared paths 1 conflicts 1
+ota-live-metadata platform-ci-impact shared paths 1 conflicts 1
+ota-live-metadata platform-production-recovery shared paths 1 conflicts 1
+ota-live-metadata project-workspace-overview shared paths 1 conflicts 1
+platform-ci-impact platform-production-recovery shared paths 1 conflicts 1
+platform-ci-impact project-workspace-overview shared paths 1 conflicts 1
+platform-production-recovery project-workspace-overview shared paths 1 conflicts 1
+旧版 conflicting pairs 15 / 15
+新版 plans 6 ids 22 {'ADDED': 17, 'MODIFIED': 5} prevalidation diagnostics 0
+capability-rule-files delivery-queue-isolation shared paths 0 conflicts 0
+capability-rule-files ota-live-metadata shared paths 0 conflicts 0
+capability-rule-files platform-ci-impact shared paths 0 conflicts 0
+capability-rule-files platform-production-recovery shared paths 0 conflicts 0
+capability-rule-files project-workspace-overview shared paths 0 conflicts 0
+delivery-queue-isolation ota-live-metadata shared paths 0 conflicts 0
+delivery-queue-isolation platform-ci-impact shared paths 0 conflicts 0
+delivery-queue-isolation platform-production-recovery shared paths 0 conflicts 0
+delivery-queue-isolation project-workspace-overview shared paths 0 conflicts 0
+ota-live-metadata platform-ci-impact shared paths 1 conflicts 0
+ota-live-metadata platform-production-recovery shared paths 1 conflicts 0
+ota-live-metadata project-workspace-overview shared paths 0 conflicts 0
+platform-ci-impact platform-production-recovery shared paths 1 conflicts 0
+platform-ci-impact project-workspace-overview shared paths 0 conflicts 0
+platform-production-recovery project-workspace-overview shared paths 0 conflicts 0
+新版 conflicting pairs 0 / 15

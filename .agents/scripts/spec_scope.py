@@ -3,7 +3,7 @@ import hashlib
 import json
 import re
 
-from spec_format import PLACEHOLDER, content, metadata, rows, visible
+from spec_format import PLACEHOLDER, content, metadata_text, rows, visible
 
 SOURCES = "来源 ID|性质|原话或约束|出处"
 ITEMS = "范围 ID|类型|行为|依据|删除后果|更小替代|用户确认"
@@ -45,19 +45,20 @@ def sources(lines, file, errors):
 
 
 class Scope:
-    def __init__(self, folder, errors, full=False, research=None):
+    def __init__(self, folder, errors, full=False, research=None, *, change=None):
         from spec_review import CLAIMS
         self.errors = errors
-        spec = list(visible(content(folder/"spec.md")))
+        text = change.text if change is not None else lambda name: content(folder / name)
+        spec = list(visible(text("spec.md")))
         origin = "research.md" if full else "spec.md"
-        raw = list(visible(content(folder/origin)))
+        raw = list(visible(text(origin)))
         self.origins = sources(raw, origin, errors)
         self.items = records(spec, ITEMS, "I", "spec.md", errors)
         self.claims = {row[0]: row[1] for _, row in rows(raw, CLAIMS, lambda n, msg: None)} if full else {}
-        meta = metadata(folder/"spec.md")
+        meta = metadata_text(text("spec.md"), folder/"spec.md")
         material = [meta.get(k) for k in ("spec id","base","branch","tier","risk")]
         if full or meta.get("risk") == "elevated":
-            material.append(metadata(folder/"review.md").get("独立基线"))
+            material.append(metadata_text(text("review.md"), folder/"review.md").get("独立基线"))
         material += [research, {k:v[1:] for k,v in self.origins.items()},
                      {k:v[1:] for k,v in self.items.items()}]
         self.digest = hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()

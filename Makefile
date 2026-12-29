@@ -57,10 +57,19 @@ test-project-status: ## 在临时仓及离线响应中验证工作区查询
 test-agent-check: ## 在独立 Git 仓库中验证通用检查和 Hook
 	@python3 -B .agents/scripts/test_agent_check.py
 	@python3 -B .agents/scripts/test_spec_flow.py
+	@python3 -B .agents/scripts/test_spec_rules.py
+	@python3 -B .agents/scripts/test_spec_archive.py
+	@python3 -B -m unittest discover -s .agents/scripts -p 'test_spec_verify*.py'
 	@python3 -B .agents/scripts/test_research.py
 	@python3 -B .agents/scripts/test_scope.py
 
-.PHONY: spec-check spec-diff spec-archive research-check spec-review-check
+.PHONY: spec-check spec-diff spec-archive spec-rules spec-rollback-preview research-check spec-review-check
+spec-rules: ## 定位能力规则和来源，可指定 DOMAIN 或 RULE
+	@python3 -B .agents/scripts/spec_flow.py rules
+
+spec-rollback-preview: ## 只读预览能力规则回退条件
+	@python3 -B .agents/scripts/spec_flow.py rollback
+
 research-check: ## 只读核对指定 CHANGE 的证据、引用和结论
 	@python3 -B "$(dir $(firstword $(MAKEFILE_LIST))).agents/scripts/spec_flow.py" research
 

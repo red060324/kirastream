@@ -8,6 +8,7 @@ import time
 
 
 from spec_format import CHANGE, Change, metadata, safe, content, visible
+from spec_lock import tree_lock
 from spec_scope import ITEMS, Scope
 from spec_review import needs_first
 
@@ -47,6 +48,11 @@ def inspect(cwd):
         return result.stdout.rstrip("\n")
 
     cwd = Path(git("rev-parse", "--show-toplevel"))
+    with tree_lock(cwd):
+        return inspect_locked(cwd, git, deadline)
+
+
+def inspect_locked(cwd, git, deadline):
     branch = git("symbolic-ref", "-q", "--short", "HEAD", optional=True)
     base = next((ref for ref in ("origin/main", "main")
                  if git("rev-parse", "--verify", "--quiet", ref, optional=True)), "")
@@ -204,5 +210,9 @@ if __name__ == "__main__":
             print(json.dumps(hook(json.load(sys.stdin)), ensure_ascii=False))
         else:
             print(inspect(Path.cwd())[0])
-    except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired):
-        print("{}" if as_hook else "无法检查 Git 或 Spec，请按 kirastream-spec-flow 人工核对。")
+    except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        if as_hook:
+            print("{}")
+        else:
+            print(f"无法检查 Git 或 Spec，请按 kirastream-spec-flow 人工核对。{exc}")
+            sys.exit(2)
