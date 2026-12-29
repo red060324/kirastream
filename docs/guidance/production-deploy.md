@@ -62,3 +62,56 @@ make branch-clean BRANCH=feat/example
 ```
 
 将 SDK 目录改为已安装的构建工具版本。手工清理先预览并核对本次 PR 对应的分支及完整提交号，再用 `make branch-clean BRANCH=feat/example TIP=<完整SHA> APPLY=1` 清理本地引用。仅在本次临时工作树确认无任何改动和忽略文件时追加 `WORKTREE=1`。再次运行 `make branch-check` 验证。GitHub 只自动处理已合入 PR 的远端分支，其他远端分支或无法核实的本地分支保留，另行核对。不要用强制清理代替审核。
+
+## 四、仅恢复现有 Admin 服务
+
+[Admin 恢复与隔离演练](admin-recovery.md)说明如何核对独立许可、历史镜像和现行 API，定向替换或复原后台并从浏览器和受限端分别验读。第一节的整栈构建只适用于新部署。Admin 恢复期间禁止执行该命令，禁止重建 API、Caddy、存储或 Web。
+
+## 五、按固定镜像摘要恢复单个 API 服务
+
+**只在断开生产的受控副本演练。** [API 恢复工具](../../.agents/scripts/api_recovery.py)不会签发授权，也不提供生产写入口。旧部署会先同步 Compose。#89 后，常规部署先核对原推送，必要时拉取，再持锁复查、安装。现有 [宿主入口](../../.agents/scripts/ota_host.py) 的 `restore-image` 绑定上一份快照，`install` 可替换 Compose，`up` 没有保证 `--pull never`。即使版本一致也不能借用它恢复任意历史摘要。已接管的主机若无经批准且满足下述全部条件的受限入口，**保持冻结，转前向修复**。禁止绕过入口、改用直接 SSH 或自建另一把锁。
+
+### 先核实许可、原件和兼容性
+
+1. 分开核验独立恢复许可、部署许可和业务入站控制权。记录操作号、来源任务、提交与尝试、时限、撤权和替代状态。绑定 Docker 引擎 ID、显式上下文、操作人、项目、唯一 API 容器、双方仓库清单摘要与平台本地镜像 ID。用 `docker --context "$CTX" image inspect "$TARGET"` 在本地核实平台、RepoDigests 和 Id。缺镜像、配置或授权就停止。禁止临时拉取、构建、整栈重建、迁移、清缓存或恢复数据卷。
+2. 受限保存原 Compose 文件集、项目 .env、服务环境文件和实际配置，记录属主、模式、摘要及其他服务、挂载、卷、网络。只允许变动 `KIRASTREAM_IMAGE`。配置指纹用 `compute_config_fingerprint` 输入干净进程的完整渲染与项目环境文件名到 `sha256_file` 的映射。原件与探测记录仅放受限目录，禁止把配置或诊断原文随报告发布。
+3. 使用隔离 PG、Redis 和副本数据先运行候选，再运行原版。比较启动 SQL、表、扩展、索引、种子与向量行。特别核实 `anime_embeddings.embed_model` 和 256 维本地向量。仅应用历史 0004 可能出现列不符且健康正常。检查 /data/danmakus.json 和 sync.json 的摘要、inode 与替换事件，另在降级副本检查 60 秒保存与退出。发现任何重写就拒绝。
+4. 按[宿主接管步骤](ota-live.md)核实实际模式。live 下两镜像须从同一对只读目录读取已确认代，逐字核对 state、active、双份快照及独立发行四字段，验证最低支持版本与版本下界。对照旧环境值及旧客户端解析结果。有 pending、缺挂载、回落旧环境或代号不符就停止。若隔离队列已启用，核对相关部署与 Android 任务，禁止拿无关合入放行。
+5. 冻结部署、OTA、人工及重试入口，排空已过预检、传输中、断线和未决的远端命令。旧 OTA 独锁不能覆盖部署。接管后写者须共用宿主的 `/var/lock/kirastream-ota.lock`，按原协议保持冻结到外部复核和 `finish` 身份复查均完成。演练仅使用已建立并由所有隔离写者遵守的对应锁。
+
+### 在隔离副本操作
+
+从仓库根执行。使用 Bash，预先指定仅含内部网络的隔离上下文 CTX、引擎 HOST_ID、项目 PROJECT、完整配置 COMPOSE、环境文件 ENV_FILE、受限证据目录 E、共享锁 LOCK、固定目标 TARGET 和受控探测入口 PROBE。多配置按实际顺序重复 `-f`。文件结构可对照[测试材料构造函数](../../.agents/scripts/test_api_recovery.py)，禁止复用示例作为证据。
+
+- permit.json 对应 `make_valid_permit`。另填真实的 `active`、`isolated_drill`、`shared_lock` 绝对路径、`operator_principal` 有效 UID 字符串、live 模式的完整 `confirmed_ota`。核对文件外的许可来源。JSON 本身不证明授权。
+- compat.json、mutex.json、drain.json 分别对应 `make_valid_compat_audit`、`make_valid_mutex_state`、`make_valid_drain_state`，均绑定同一 operation_id。隔离副本使用 direct_controlled_host 且保持 freeze_active。部署冻结与业务暂停分别记录。
+- live 模式下，compat.json 的 `ota.confirmed_ota` 与许可中的五字段身份一致。锁内从只读挂载读取规范的 state 和 active，再按代号核对快照原文摘要和发行字段。主本失效时仅接受同一确认代且完全匹配的恢复副本，另行排查副本损坏。核对两份降级文件的前后摘要、inode 与重写事件。文件确实全程不存在时记录 `verified_absent: true` 及两个空摘要，任何重写均停止。
+- 先记录原入站状态，再停新写入与新 WS，等 HTTP 和 WS 排空。逐条核对接收清单，接收 ID 与 PG 主键分别保存。用唯一标记及剧集、时间、模式、颜色、发送者、剧透标记和完整内容核对恰好一行。归档超时或关联不明禁止切换，不能补写。核对每个房间最后断线后的 Redis 冻结位置、暂停状态和剩余 TTL。记录带 UTC 时区的 `observed_at` 和 `emptySince`。切换、复原和重连各用正整数秒预算，合计须同时满足 Redis 剩余 TTL 和原五分钟窗口。每次写前重新取证，禁止续期或复活。
+- expected.json 采用 `make_healthy_verify_pair` 的预期结构，补齐 expected_image_ref。预置隔离 demo 进度和带 TTL 的唯一日历样本，断开上游。Admin 令牌只通过本次隔离进程环境传入。
+
+```bash
+set -euo pipefail
+tool=(python3 -B .agents/scripts/api_recovery.py)
+project=(--docker-context "$CTX" --project-name "$PROJECT" -f "$COMPOSE" --env-file "$ENV_FILE")
+check=("${project[@]}" --host-id "$HOST_ID" --permit-file "$E/permit.json"
+       --compat-file "$E/compat.json" --mutex-file "$E/mutex.json")
+write=("${check[@]}" --lock-file "$LOCK" --drain-file "$E/drain.json")
+"${tool[@]}" preflight "${check[@]}"
+"${tool[@]}" render-check "${project[@]}" --target-image "$TARGET"
+"${tool[@]}" drain-check --drain-file "$E/drain.json"
+# 逐项核实原件、锁和本次暂停归属后才执行
+"${tool[@]}" switch "${write[@]}" --backup-dir "$E/backups" > "$E/switch.json"
+```
+
+只执行 `up -d --no-build --pull never --no-deps api`。切换回执不代表验收完成。锁外探测期间仍冻结写者并保留在途记录。核对启动日志、PG 连接和进度 42000/v7、Redis 连接及首次日历命中、Admin 401/200、向量模式、内外健康、版本四字段和真实客户端。通过独立 Redis 命中证据后才传入下方标志。另从无临时覆盖的常规配置重建一次并复验，核对同一 PG 弹幕行、卷和其他容器。
+
+```bash
+"${tool[@]}" verify "${project[@]}" --expected-file "$E/expected.json" \
+  --base-url "$PROBE" --redis-hit-verified
+```
+
+### 中断、复原和恢复入站
+
+- 回执丢失时先只读核对实际配置、容器和远端结果。`query-op --state-file "$E/incident.json"` 仅分析已取得的现场记录。只写了配置且原实例未动时，持共享锁核对本次写入摘要、原件和许可，只还原配置。已生效只补确认，未知、迟到、接管或失权绝不重放。
+- 确认探测失败后，在仍冻结、无后继接管或新业务写入、许可允许、原镜像仍兼容的前提下，重新取证并更新排空材料。按 `evaluate_conditional_rollback` 准备 rollback.json，含本次 switched_container_id、switched_config_fingerprint、expected_current_env_sha256 与 expected_original_env_sha256。仅一次执行 `"${tool[@]}" rollback "${write[@]}" --state-file "$E/rollback.json" --backup-file "$BACKUP"`，BACKUP 取自原切换回执。重新执行全套验证。复原失败立即冻结，不循环尝试。
+- 重新持锁核实身份、配置、权限和暂停归属后，只恢复本次暂停且原本开放的入口。核对房间在原宽限期内恢复并可播放。只在隔离样本 PUT 43000、expectedVersion=7，GET 与 PG 同为 43000/v8。出现新写入立即作废原补偿许可。原停、失权、接管或结果不明均不解冻。关闭本次连接、进程与临时资源，保留受限原件及未决证据。

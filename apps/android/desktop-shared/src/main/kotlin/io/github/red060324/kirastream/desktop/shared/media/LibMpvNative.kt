@@ -37,6 +37,7 @@ interface LibMpvApi : Library {
     fun mpv_render_context_create(res: PointerByReference, mpv: Pointer, params: MpvRenderParam): Int
     fun mpv_render_context_set_update_callback(ctx: Pointer, callback: MpvRenderUpdateFn?, callbackCtx: Pointer?)
     fun mpv_render_context_update(ctx: Pointer): Long
+    fun mpv_render_context_get_info(ctx: Pointer, param: MpvRenderParam.ByValue): Int
     fun mpv_render_context_render(ctx: Pointer, params: MpvRenderParam): Int
     fun mpv_render_context_free(ctx: Pointer)
 }
@@ -60,6 +61,9 @@ open class MpvEvent : Structure() {
 
 @Structure.FieldOrder("type", "data")
 open class MpvRenderParam : Structure() {
+    // get_info takes one struct by value. The other render functions take an array pointer.
+    class ByValue : MpvRenderParam(), Structure.ByValue
+
     @JvmField var type: Int = 0
     @JvmField var data: Pointer? = null
 }
@@ -77,6 +81,8 @@ data class LibMpvLicenseAudit(
 object LibMpvLoader {
     const val MPV_EVENT_NONE = 0
     const val MPV_EVENT_SHUTDOWN = 1
+    const val MPV_EVENT_COMMAND_REPLY = 5
+    const val MPV_EVENT_START_FILE = 6
     const val MPV_EVENT_END_FILE = 7
     const val MPV_EVENT_FILE_LOADED = 8
     const val MPV_EVENT_PLAYBACK_RESTART = 21
@@ -89,6 +95,8 @@ object LibMpvLoader {
 
     const val MPV_RENDER_PARAM_INVALID = 0
     const val MPV_RENDER_PARAM_API_TYPE = 1
+    const val MPV_RENDER_PARAM_NEXT_FRAME_INFO = 11
+    const val MPV_RENDER_FRAME_INFO_PRESENT = 1L
     const val MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME = 12
     const val MPV_RENDER_PARAM_SW_SIZE = 17
     const val MPV_RENDER_PARAM_SW_FORMAT = 18

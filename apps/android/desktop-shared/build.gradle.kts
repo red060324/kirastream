@@ -9,6 +9,12 @@ kotlin {
     jvmToolchain(17)
 }
 
+// Ktor requests a newer patch. Keep this local to the resolved classpaths so
+// downstream shells can still resolve their own platform test dependencies.
+val desktopStdlib = "org.jetbrains.kotlin:kotlin-stdlib:${libs.versions.kotlin.get()}"
+configurations.matching { it.name in setOf("compileClasspath", "runtimeClasspath", "testCompileClasspath", "testRuntimeClasspath") }
+    .configureEach { resolutionStrategy.force(desktopStdlib) }
+
 dependencies {
     api(project(":core-common"))
     api(project(":core-anime"))

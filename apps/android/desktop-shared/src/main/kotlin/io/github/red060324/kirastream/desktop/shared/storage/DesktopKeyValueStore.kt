@@ -3,10 +3,8 @@ package io.github.red060324.kirastream.desktop.shared.storage
 import io.github.red060324.kirastream.core.KeyValueStore
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -16,7 +14,8 @@ import kotlin.concurrent.withLock
  */
 class DesktopKeyValueStore(
     private val file: Path,
-) : KeyValueStore {
+    writer: (Path, String) -> Unit = ::writeAtomicText,
+) : KeyValueStore, AutoCloseable {
     private val lock = ReentrantLock()
     private val json = Json {
         prettyPrint = true
@@ -24,6 +23,8 @@ class DesktopKeyValueStore(
         isLenient = true
     }
     private val entries: MutableMap<String, String> = linkedMapOf()
+
+    private val persistence = AtomicSnapshotWriter<Map<String, String>>(file, writer) { json.encodeToString(it) }
 
     init {
         loadFromDiskLocked()
@@ -80,15 +81,8 @@ class DesktopKeyValueStore(
         entries.putAll(decoded)
     }
 
-    private fun persistLocked() {
-        file.parent?.let { Files.createDirectories(it) }
-        val payload = json.encodeToString(entries.toMap())
-        val tmp = file.resolveSibling("${file.fileName}.tmp")
-        Files.writeString(tmp, payload)
-        try {
-            Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING)
-        }
-    }
+    private fun persistLocked() = persistence.submit(entries.toMap())
+
+    fun flush() = persistence.close()
+    override fun close() = flush()
 }
