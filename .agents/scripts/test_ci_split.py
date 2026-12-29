@@ -10,6 +10,7 @@ import unittest
 
 import android_notes
 import ci_changes
+import ci_graph
 import delivery as d
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -301,14 +302,18 @@ def validate_ci_yml(text):
     changes = jobs.get("changes") or {}
     if not changes.get("timeout-minutes"):
         raise ValueError("changes job missing timeout-minutes")
-    c_steps = required_steps(changes)
+    c_steps = required_steps(changes, allow_conditions=True)
     c_checkout = next((s for s in c_steps if str(s.get("uses", "")).startswith("actions/checkout")), None)
-    if not c_checkout or (c_checkout.get("with") or {}).get("fetch-depth") != "0" or (
+    if not c_checkout or "if" in c_checkout or (c_checkout.get("with") or {}).get("fetch-depth") != "0" or (
         c_checkout.get("with") or {}
     ).get("persist-credentials") != "false":
         raise ValueError("changes checkout must set fetch-depth: 0 and persist-credentials: false")
+    policy = c_steps[1]
+    if ("if" in policy or policy.get("env") != {"POLICY_SHA": "${{ github.event.pull_request.base.sha || github.sha }}"}
+            or 'git checkout -q --detach "$POLICY_SHA" --' not in policy.get("run", "").splitlines()):
+        raise ValueError("checkout must switch to the trusted base before running the policy")
     detect = next((s for s in c_steps if s.get("run") == "python3 -B .agents/scripts/ci_changes.py ci"), None)
-    if not detect or not detect.get("id"):
+    if not detect or "if" in detect or not detect.get("id"):
         raise ValueError("changes job missing detect step with id")
     if "${{ github.event." in str(detect.get("run") or ""):
         raise ValueError("changes step must pass github.event values via env:, not run:")
@@ -321,19 +326,52 @@ def validate_ci_yml(text):
     }:
         raise ValueError("changes step must bind the correct event and SHAs")
     step_id = detect["id"]
-    if (changes.get("outputs") or {}).get("android") != f"${{{{ steps.{step_id}.outputs.android }}}}":
-        raise ValueError("changes outputs.android must bind to detect step id")
+    for key in ("android", "go", "ts", "filter", "blocked"):
+        if (changes.get("outputs") or {}).get(key) != f"${{{{ steps.{step_id}.outputs.{key} }}}}":
+            raise ValueError("changes outputs must bind to detect step id")
+    verify = next((s for s in c_steps if s.get("run") == "python3 -B .agents/scripts/spec_flow.py verify"), {})
+    if (verify.get("if") != "github.event_name == 'pull_request' && steps.detect.outputs.spec_check == 'true'"
+            or verify.get("env") != {"SPEC_BASE": "${{ github.event.pull_request.base.sha }}",
+                                    "SPEC_HEAD": "${{ github.event.pull_request.head.sha }}"}):
+        raise ValueError("trusted archive verification must bind both Git objects")
+    if not any(s.get("name") == "Record push ${{ github.event.before }}..${{ github.sha }}"
+               and s.get("if") == "github.event_name == 'push'" for s in c_steps):
+        raise ValueError("missing exact push range")
 
     release_steps = required_steps(jobs["release-plan"], allow_conditions=True)
     if not any(s.get("run") == "make test-agent-check test-lifecycle" and "if" not in s for s in release_steps):
         raise ValueError("release-plan must run workflow tests")
 
-    # pre-merge-gate stays full make pre-merge
+    # Missing outputs always select full verification. Only an affirmative PR result can split it.
     pm = jobs["pre-merge-gate"]
-    if "if" in pm or "needs" in pm:
-        raise ValueError("pre-merge-gate must not be gated by changes")
-    if not any(s.get("run") == "make pre-merge" for s in required_steps(pm)):
-        raise ValueError("pre-merge-gate must run full make pre-merge")
+    if pm.get("needs") != ["changes"]:
+        raise ValueError("pre-merge-gate must consume verified outputs")
+    pm_steps = required_steps(pm, allow_conditions=True)
+    filtered = "github.event_name == 'pull_request' && needs.changes.outputs.filter == 'true'"
+    full = "github.event_name != 'pull_request' || needs.changes.outputs.filter != 'true'"
+    for command, condition in (
+        ("python3 -B .agents/scripts/ci_changes.py binaries", None),
+        ("make compliance-scan", filtered),
+        ("make vet-go test-go", filtered + " && needs.changes.outputs.go != 'false'"),
+        ("make typecheck test-ts", filtered + " && needs.changes.outputs.ts != 'false'"),
+        ("make pre-merge", full),
+        ("exit 1", "needs.changes.outputs.blocked == 'true'"),
+    ):
+        if [s.get("if") for s in pm_steps if s.get("run") == command] != [condition]:
+            raise ValueError("invalid PRE_MERGE action or condition: " + command)
+    for name, key in (("Set up Go", "go"), ("Set up Node.js", "ts"), ("Install JS workspace dependencies", "ts")):
+        if [s.get("if") for s in pm_steps if s.get("name") == name] != [
+                full + f" || needs.changes.outputs.{key} != 'false'"]:
+            raise ValueError("invalid tool setup: " + name)
+    publish = jobs["publish"]
+    secrets = ("ANDROID_KEYSTORE_BASE64", "ANDROID_STORE_PASSWORD", "ANDROID_KEY_ALIAS",
+               "ANDROID_KEY_PASSWORD", "ECS_HOST", "ECS_SSH_KEY")
+    if (publish.get("needs") != ["release-plan", "pre-merge-gate", "android-gate"]
+            or publish.get("if") != "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+            or publish.get("uses") != "./.github/workflows/release-android.yml"
+            or publish.get("secrets") != {key: "${{ secrets." + key + " }}" for key in secrets}
+            or text.count("secrets.") != len(secrets)):
+        raise ValueError("publish inputs or dependencies changed")
 
     # android-gate fail-closed step gating
     ag = jobs["android-gate"]
@@ -368,6 +406,10 @@ def validate_ci_yml(text):
     ]
     if gradle_step.get("working-directory") != "apps/android" or gradle_step["run"].split() != expected_args:
         raise ValueError("android-gate must execute the full Gradle command")
+    for suffix in (" --fresh", ""):
+        command = "python3 -B .agents/scripts/ci_results.py android" + suffix
+        if [s.get("if") for s in a_steps if s.get("run") == command] != [expected_if]:
+            raise ValueError("mobile test reports must prove execution")
     skip_step = next((s for s in a_steps if s.get("if") == "needs.changes.outputs.android == 'false'"), None)
     if not skip_step:
         raise ValueError("android-gate missing explicit skip summary step guarded by == 'false'")
@@ -431,6 +473,12 @@ def eval_gha_expr(expr, ctx):
 
 
 class CiChangesAndWorkflowTest(unittest.TestCase):
+    def test_staged_activation_and_registered_workflows(self):
+        self.assertIn(ci_changes.ROLLOUT, ("shadow", "verify", "filter"))
+        if ci_changes.ROLLOUT != "shadow":
+            self.assertTrue(ci_changes._valid_sha(ci_changes.AUDIT_BASE))
+        self.assertCountEqual(ci_changes.CI_WORKFLOWS, [p.name for p in WORKFLOWS.glob("ci*.yml")])
+
     def test_v1a_classify_full_path_matrix_and_empty_fail_closed(self):
         # Every IOS_PR_PATHS entry has a concrete representative that triggers ios_pr & ios_push
         ios_pr_samples = [
@@ -453,8 +501,17 @@ class CiChangesAndWorkflowTest(unittest.TestCase):
             "apps/android/gradle/libs.versions.toml",
             "apps/android/buildSrc/src/main/kotlin/Build.kt",
             ".github/workflows/ci-ios.yml",
+            ".github/workflows/release-ios.yml",
+            ".agents/scripts/platform_release.py",
             ".agents/scripts/ci_changes.py",
             ".agents/skills/kirastream-kmp-architecture/scripts/check_kmp_boundaries.sh",
+            "docs/api/openapi.yaml",
+            "packages/brand/sync_brand_icons.py",
+            ".agents/scripts/ci_graph.py",
+            ".agents/scripts/ci_results.py",
+            ".agents/scripts/android_notes.py",
+            ".agents/skills/kirastream-test-guard/scripts/compliance_scan.sh",
+            "Makefile",
         ]
         self.assertEqual(len(ios_pr_samples), len(ci_changes.IOS_PR_PATHS))
         for pat, sample in zip(ci_changes.IOS_PR_PATHS, ios_pr_samples):
@@ -654,6 +711,11 @@ class CiChangesAndWorkflowTest(unittest.TestCase):
             git("config", "user.email", "tester@example.org")
             (repo / "docs").mkdir()
             (repo / "apps/android/app/src/main").mkdir(parents=True)
+            for name in ci_graph.BUILD_INPUTS:
+                source = REPO_ROOT / "apps/android" / name
+                local = repo / "apps/android" / name
+                local.parent.mkdir(parents=True, exist_ok=True)
+                local.write_bytes(source.read_bytes())
             (repo / "docs/a.md").write_text("init\n", encoding="utf-8")
             (repo / "apps/android/app/src/main/A.kt").write_text("class A\n", encoding="utf-8")
             git("add", ".")
@@ -781,6 +843,16 @@ class CiChangesAndWorkflowTest(unittest.TestCase):
             "wrong_pr_input": raw.replace("github.event.pull_request.head.sha }}", "github.event.pull_request.base.sha }}"),
             "ignore_build_failure": raw.replace("        run: gradle ", "        continue-on-error: true\n        run: gradle "),
             "skip_gradle": raw.replace("        run: gradle ", "        run: echo gradle "),
+            "drop_apk": raw.replace(":app:assembleRelease ", ""),
+            "remove_api_input": raw.replace("      ECS_HOST: ${{ secrets.ECS_HOST }}\n", ""),
+            "inherit": raw.replace("    secrets:\n", "    secrets: inherit\n"),
+            "omit_binary_scan": raw.replace("ci_changes.py binaries", "ci_changes.py ci"),
+            "invert_pr_go": raw.replace("needs.changes.outputs.go != 'false'", "needs.changes.outputs.go == 'false'"),
+            "drop_ts": raw.replace("make typecheck test-ts", "make typecheck"),
+            "switch_pr_tool": raw.replace("github.event.pull_request.base.sha || github.sha", "github.sha"),
+            "omit_archive_verify": raw.replace("spec_flow.py verify", "spec_flow.py check"),
+            "missing_release_name": raw.replace(d.JOBS[0], "other"),
+            "drop_analytics": raw.replace("Record push", "Push"),
             "limit_main_ci_paths": raw.replace("  push:\n", "  push:\n    paths: [docs/**]\n"),
         }
         for label, broken in mutations.items():
@@ -798,7 +870,8 @@ class CiChangesAndWorkflowTest(unittest.TestCase):
         self.assertEqual(triggers["workflow_run"]["types"], ["completed"])
         self.assertEqual(
             triggers["workflow_run"]["workflows"],
-            ["Delivery signal", "KiraStream CI", "KiraStream iOS CI", "Deploy Backend to ECS"],
+            ["Delivery signal", "KiraStream CI", "KiraStream iOS CI", "KiraStream Windows CI",
+             "KiraStream macOS CI", "Deploy Backend to ECS"],
         )
         coord = (tree.get("jobs") or {}).get("coordinate") or {}
         self.assertEqual(
@@ -843,6 +916,15 @@ class CiChangesAndWorkflowTest(unittest.TestCase):
             ("mode_off_rejected", {"vars.DELIVERY_MODE": "off"}, False),
             ("non_main_rejected", {"github.ref": "refs/heads/feat/x"}, False),
         ]
+        for platform in ("windows", "macos"):
+            for kind, status, allowed in (("pull_request", "success", True), ("pull_request", "failure", True),
+                                          ("push", "success", False), ("push", "failure", True),
+                                          ("workflow_dispatch", "success", False)):
+                cases.append((platform + "_" + kind + "_" + status, {
+                    "github.event.workflow_run.path": ".github/workflows/ci-" + platform + ".yml",
+                    "github.event.workflow_run.event": kind,
+                    "github.event.workflow_run.conclusion": status,
+                }, allowed))
         for label, overrides, expected in cases:
             with self.subTest(case=label):
                 ctx = dict(base_ctx, **overrides)
@@ -874,12 +956,19 @@ class CiChangesAndWorkflowTest(unittest.TestCase):
         local_ver = (REPO_ROOT / "docs/guidance/local-verification.md").read_text(encoding="utf-8")
         self.assertIn(".github/workflows/ci-ios.yml", local_ver)
         self.assertIn(".agents/scripts/ci_changes.py", local_ver)
+        for document in (guide, local_ver):
+            self.assertIn("ci-impact.md", document)
+        impact = (REPO_ROOT / "docs/guidance/ci-impact.md").read_text()
+        for item in ("shadow", "verify", "filter", "repair_sha", "desktop-shared", "jvmCommonTest",
+                     "docs/api/openapi.yaml", "3,000", "300", "AUDIT_BASE", "ci-windows.yml", "ci-macos.yml"):
+            self.assertIn(item, impact)
 
         ios_readme = (REPO_ROOT / "apps/ios/README.md").read_text(encoding="utf-8")
         self.assertIn(".github/workflows/ci-ios.yml", ios_readme)
 
         makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
-        self.assertIn("test_ci_split.py", makefile)
+        self.assertIn("unittest discover -s .agents/scripts -p 'test_ci*.py'", makefile)
+        self.assertIn("pre-merge: compliance-scan vet-go test-go typecheck test-ts", makefile)
 
         # Verify delivery_controller.settled() never references ci-ios.yml
         ctrl_src = (REPO_ROOT / ".agents/scripts/delivery_controller.py").read_text(encoding="utf-8")

@@ -28,8 +28,17 @@ on:
       - "apps/android/gradle/**"
       - "apps/android/buildSrc/**"
       - ".github/workflows/ci-ios.yml"
+      - ".github/workflows/release-ios.yml"
+      - ".agents/scripts/platform_release.py"
       - ".agents/scripts/ci_changes.py"
       - ".agents/skills/kirastream-kmp-architecture/**"
+      - "docs/api/openapi.yaml"
+      - "packages/brand/**"
+      - ".agents/scripts/ci_graph.py"
+      - ".agents/scripts/ci_results.py"
+      - ".agents/scripts/android_notes.py"
+      - ".agents/skills/kirastream-test-guard/**"
+      - "Makefile"
       - "apps/android/core-*/src/commonMain/**"
       - "apps/android/core-*/src/commonTest/**"
       - "apps/android/*/build.gradle.kts"
@@ -56,9 +65,23 @@ on:
       - "apps/android/gradle/**"
       - "apps/android/buildSrc/**"
       - ".github/workflows/ci-ios.yml"
+      - ".github/workflows/release-ios.yml"
+      - ".agents/scripts/platform_release.py"
       - ".agents/scripts/ci_changes.py"
       - ".agents/skills/kirastream-kmp-architecture/**"
+      - "docs/api/openapi.yaml"
+      - "packages/brand/**"
+      - ".agents/scripts/ci_graph.py"
+      - ".agents/scripts/ci_results.py"
+      - ".agents/scripts/android_notes.py"
+      - ".agents/skills/kirastream-test-guard/**"
+      - "Makefile"
   workflow_dispatch:
+    inputs:
+      repair_sha:
+        description: "Optional missing main commit to verify from trusted main (full SHA)"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -77,6 +100,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check original main commit ${{ inputs.repair_sha }}
+        env:
+          REPAIR_SHA: ${{ inputs.repair_sha }}
+        run: python3 -B .agents/scripts/ci_changes.py repair
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -108,6 +137,9 @@ jobs:
       - name: Check KMP Architecture Boundaries
         run: bash .agents/skills/kirastream-kmp-architecture/scripts/check_kmp_boundaries.sh
 
+      - name: Require clean iOS test output
+        run: python3 -B .agents/scripts/ci_results.py ios --fresh
+
       - name: Run KMP iOS Simulator Tests and Assemble Static XCFramework
         working-directory: apps/android
         run: |
@@ -122,6 +154,9 @@ jobs:
           test -d "$XCF/ios-arm64-simulator/KiraStreamKit.framework"
           echo "KMP iOS test + XCFramework duration: $(( $(date +%s) - START_TS ))s"
 
+      - name: Verify iOS simulator core test reports
+        run: python3 -B .agents/scripts/ci_results.py ios
+
       - name: Run Pure-Swift KiraIOSCore Unit Tests
         working-directory: apps/ios/Packages/KiraIOSCore
         run: |
@@ -135,7 +170,7 @@ jobs:
           START_TS=$(date +%s)
           command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
           xcodegen generate
-          SIM_UDID=$(python3 - <<'PY'
+          SIM_CONFIG=$(python3 - <<'PY'
           import json, subprocess, re
           raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"])
           data = json.loads(raw)
@@ -148,14 +183,22 @@ jobs:
               if ver[0] < 17:
                   continue
               for d in devices:
-                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                      candidates.append((ver, d["name"], d["udid"]))
+                  if d.get("isAvailable") and "iPhone" in d.get("name", "") and d.get("deviceTypeIdentifier"):
+                      candidates.append((ver, d["name"], d["deviceTypeIdentifier"], runtime))
           candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
           if not candidates:
               raise SystemExit("No available iOS 17+ iPhone Simulator found")
-          print(candidates[0][2])
+          print(*candidates[0][2:])
           PY
           )
+          read -r SIM_TYPE SIM_RUNTIME <<< "$SIM_CONFIG"
+          SIM_UDID=$(xcrun simctl create "KiraCI-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$SIM_TYPE" "$SIM_RUNTIME")
+          cleanup() {
+            xcrun simctl shutdown "$SIM_UDID" 2>/dev/null || true
+            xcrun simctl delete "$SIM_UDID"
+          }
+          trap cleanup EXIT
+          trap 'exit 1' INT TERM
           echo "Using iOS Simulator UDID: $SIM_UDID"
           xcodebuild test \
             -project KiraStreamIOS.xcodeproj \

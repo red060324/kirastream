@@ -1,0 +1,115 @@
+name: KiraStream macOS CI
+
+run-name: >-
+  ${{ github.event_name == 'pull_request' &&
+      format('PR {0} {1} {2}', github.event.pull_request.number, github.event.pull_request.head.sha, github.event.pull_request.base.sha) ||
+      (github.event_name == 'push' && format('Main {0}', github.sha) || format('Manual {0} {1}', github.ref_name, github.sha)) }}
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      repair_sha:
+        description: "Optional missing main commit to verify from trusted main (full SHA)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-macos-pr-{0}', github.event.pull_request.number) || format('ci-macos-{0}-{1}', github.event_name, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Detect affected desktop gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      native: ${{ steps.detect.outputs.macos }}
+    steps:
+      - name: Checkout full history for deterministic diff
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The event checkout retains fork/merge parents. Select trusted policy
+      # before executing any repository code, including the archive verifier.
+      - name: Select trusted impact policy
+        shell: bash
+        env:
+          POLICY_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          [[ "$POLICY_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git checkout -q --detach "$POLICY_SHA" --
+          test "$(git rev-parse HEAD)" = "$POLICY_SHA"
+
+      - name: Classify changed paths
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: python3 -B .agents/scripts/ci_changes.py ci
+
+  macos-desktop-gate:
+    needs: [changes]
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.native != 'false'
+    name: macOS arm64 Gate (Tests + Swift/JNI Bridge + Unsigned DMG)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check original main commit ${{ inputs.repair_sha }}
+        env:
+          REPAIR_SHA: ${{ inputs.repair_sha }}
+        run: python3 -B .agents/scripts/ci_changes.py repair
+
+      - name: Check KMP Architecture Boundaries
+        run: bash .agents/skills/kirastream-kmp-architecture/scripts/check_kmp_boundaries.sh
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Require clean macOS arm64 test output
+        run: |
+          test "$(uname -m)" = arm64
+          python3 -B .agents/scripts/ci_results.py macos --fresh
+
+      - name: Run KMP Core and macOS desktop tests with Swift/JNI
+        working-directory: apps/android
+        run: |
+          gradle -Pkirastream.desktopOnly=true \
+            :core-common:desktopTest :core-anime:desktopTest :core-music:desktopTest \
+            :desktop-shared:test :desktop-macos:buildMacosSwiftBridge :desktop-macos:test \
+            --no-daemon --no-build-cache
+
+      - name: Verify macOS test reports
+        run: python3 -B .agents/scripts/ci_results.py macos
+
+      - name: Build unsigned arm64 DMG
+        working-directory: apps/android
+        run: gradle -Pkirastream.desktopOnly=true :desktop-macos:packageDmg --no-daemon
+
+      - name: Verify mounted arm64 DMG, dynamic libraries and licenses
+        run: python3 -B .agents/scripts/ci_macos.py

@@ -6,7 +6,9 @@ import re
 import subprocess
 from urllib.parse import quote
 
+import ci_audit
 import ci_changes
+import ci_evidence
 import delivery as d
 from delivery import require
 from delivery_api import Api
@@ -19,6 +21,10 @@ NON_RETRYABLE_PREFIXES = (
     "存在未登记路径",
     "PR 变更超过 300 文件",
     "PR 删除了 .github/workflows/ci-ios.yml",
+    "PR 缺少原生工作流",
+    "CI 控制变更",
+    "归档或能力复核",
+    "无法核实 CI 影响",
 )
 
 
@@ -103,6 +109,14 @@ def pr_ready(api, pr, changed=None):
         shown = "、".join(_sanitize_path(p) for p in info["unknown_paths"][:5])
         return f"存在未登记路径（须先单独合入 --control PR 登记至主干 ci_changes.py 后再同步本分支）：{shown}"
     sha = pr["head"]["sha"]
+    if ci_changes.touches_archive(changed):
+        try:
+            from spec_verify import verify_objects
+            verify_objects(pr["base"]["sha"], sha)
+        except (ImportError, ValueError, OSError, subprocess.SubprocessError):
+            return "归档或能力复核失败，请刷新受信工具并按本次主干重新预览"
+    if ci_changes.ROLLOUT != "shadow":
+        return ci_evidence.pr_ready(api, pr, changed, _tree_has_file)
     run = latest_run(api, "ci.yml", sha, "pull_request")
     if not run or run["head_branch"] != pr["head"]["ref"]:
         return "等待 PR 检查"
@@ -343,6 +357,12 @@ class Controller:
         return True
 
     def check_async_ios_main(self):
+        if ci_changes.ROLLOUT != "shadow":
+            try:
+                ci_audit.bounded_reconcile(self)
+            except Exception as exc:
+                print("::warning::native audit limited:", type(exc).__name__)
+            return
         try:
             res = self.call(f"actions/workflows/{IOS_WORKFLOW}/runs?event=push&branch=main&per_page=20")
             if not isinstance(res, dict) or not isinstance(res.get("workflow_runs"), list):

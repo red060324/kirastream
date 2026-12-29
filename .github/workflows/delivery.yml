@@ -1,7 +1,7 @@
 name: Reconcile delivery
 on:
   workflow_run:
-    workflows: [Delivery signal, KiraStream CI, KiraStream iOS CI, Deploy Backend to ECS]
+    workflows: [Delivery signal, KiraStream CI, KiraStream iOS CI, KiraStream Windows CI, KiraStream macOS CI, Deploy Backend to ECS]
     types: [completed]
   schedule:
     - cron: '13,43 * * * *'
@@ -10,7 +10,7 @@ permissions:
   contents: read
 jobs:
   coordinate:
-    # Both CI workflows can report "Main <sha>" as workflow_run.name.
+    # CI workflows can share "Main <sha>" as workflow_run.name. Use paths.
     if: >-
       github.repository == 'red060324/kirastream' && github.ref == 'refs/heads/main' &&
       (vars.DELIVERY_MODE == 'observe' || vars.DELIVERY_MODE == 'merge') &&
@@ -18,7 +18,9 @@ jobs:
         (github.event.workflow_run.head_repository.full_name == github.repository &&
          (github.event.workflow_run.event == 'pull_request' ||
           (github.event.workflow_run.event == 'push' &&
-           (github.event.workflow_run.path != '.github/workflows/ci-ios.yml' ||
+           ((github.event.workflow_run.path != '.github/workflows/ci-ios.yml' &&
+             github.event.workflow_run.path != '.github/workflows/ci-windows.yml' &&
+             github.event.workflow_run.path != '.github/workflows/ci-macos.yml') ||
             github.event.workflow_run.conclusion != 'success')))))
     concurrency:
       group: trusted-delivery

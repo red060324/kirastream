@@ -60,28 +60,35 @@ class Api:
     def pages(self, path: str, key: str = None) -> list:
         parsed = urllib.parse.urlsplit(path)
         base_q = [(k, v) for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True) if k not in ("per_page", "page")]
-        items, total_count = [], None
+        items, total_count, observed = [], None, set()
         for page in range(1, 51):
             query = urllib.parse.urlencode(base_q + [("per_page", "100"), ("page", str(page))])
             page_path = urllib.parse.urlunsplit(("", "", parsed.path, query, ""))
             res = self.request(page_path, method="GET")
-            if res is None:
-                batch = []
-            elif key is not None:
+            if key is not None:
                 if not isinstance(res, dict) or not isinstance(res.get(key), list):
                     raise RuntimeError("Unexpected paginated object structure")
-                if isinstance(res.get("total_count"), int):
-                    total_count = res["total_count"]
+                count = res.get("total_count")
+                if type(count) is not int or count < 0 or (total_count is not None and total_count != count):
+                    raise RuntimeError("Missing or unstable pagination count")
+                total_count = count
                 batch = res[key]
+                for row in batch:
+                    identity = row.get("id") if isinstance(row, dict) else None
+                    if type(identity) is not int or identity < 1 or identity in observed:
+                        raise RuntimeError("Missing or repeated paginated record")
+                    observed.add(identity)
             else:
                 if not isinstance(res, list):
                     raise RuntimeError("Unexpected paginated list structure")
                 batch = res
+            if len(batch) > 100:
+                raise RuntimeError("Unexpected response page size")
             items.extend(batch)
-            if len(batch) < 100:
+            if len(batch) < 100 or len(items) == total_count:
                 break
         else:
             raise RuntimeError("Pagination limit of 50 pages exceeded")
-        if total_count is not None and total_count > len(items):
+        if total_count is not None and total_count != len(items):
             raise RuntimeError("Truncated paginated response")
         return items

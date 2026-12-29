@@ -1,21 +1,67 @@
 name: KiraStream Windows CI
 
+run-name: >-
+  ${{ github.event_name == 'pull_request' &&
+      format('PR {0} {1} {2}', github.event.pull_request.number, github.event.pull_request.head.sha, github.event.pull_request.base.sha) ||
+      (github.event_name == 'push' && format('Main {0}', github.sha) || format('Manual {0} {1}', github.ref_name, github.sha)) }}
+
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+    inputs:
+      repair_sha:
+        description: "Optional missing main commit to verify from trusted main (full SHA)"
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: kirastream-windows-ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.event_name == 'pull_request' && format('ci-windows-pr-{0}', github.event.pull_request.number) || format('ci-windows-{0}-{1}', github.event_name, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect affected desktop gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      native: ${{ steps.detect.outputs.windows }}
+    steps:
+      - name: Checkout full history for deterministic diff
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The event checkout retains fork/merge parents. Select trusted policy
+      # before executing any repository code, including the archive verifier.
+      - name: Select trusted impact policy
+        shell: bash
+        env:
+          POLICY_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          [[ "$POLICY_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git checkout -q --detach "$POLICY_SHA" --
+          test "$(git rev-parse HEAD)" = "$POLICY_SHA"
+
+      - name: Classify changed paths
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: python3 -B .agents/scripts/ci_changes.py ci
+
   windows-desktop-gate:
+    needs: [changes]
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.native != 'false'
     name: Windows x64 Gate (Tests + WebView2 Helper + Smoke Check + MSI Upgrade)
     runs-on: windows-latest
     timeout-minutes: 45
@@ -24,16 +70,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
 
-      - name: Verify zero tracked native binaries in Git
-        shell: pwsh
-        run: |
-          $bad = git ls-files | Where-Object { $_ -match '\.(dll|exe|msi|lib)$' }
-          if ($bad) {
-            Write-Error "Forbidden tracked Windows native binaries found:`n$($bad -join "`n")"
-            exit 1
-          }
-          Write-Host "Zero tracked Windows native binaries verified."
+      - name: Check original main commit ${{ inputs.repair_sha }}
+        env:
+          REPAIR_SHA: ${{ inputs.repair_sha }}
+        run: python -B .agents/scripts/ci_changes.py repair
 
       - name: Check KMP Architecture Boundaries
         shell: bash
@@ -61,6 +103,12 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $wixBin
           Write-Host "Added WiX v3 bin to GITHUB_PATH: $wixBin"
 
+      - name: Require clean Windows x64 test output
+        shell: pwsh
+        run: |
+          if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") { throw "Windows x64 runner required" }
+          python -B .agents/scripts/ci_results.py windows --fresh
+
       - name: Run KMP Core + Desktop Shared + Windows Unit Tests (including real libquickjs.dll)
         working-directory: apps/android
         shell: pwsh
@@ -72,6 +120,9 @@ jobs:
             :desktop-shared:test `
             :desktop-windows:test `
             --no-daemon
+
+      - name: Verify Windows test reports
+        run: python -B .agents/scripts/ci_results.py windows
 
       - name: Prepare LGPL libmpv-2.dll and compile MSVC /MT kira-webview2-sniffer.exe
         working-directory: apps/android
@@ -129,6 +180,9 @@ jobs:
             --rerun-tasks `
             --no-daemon
 
+      - name: Verify real WebView2 and process cleanup test reports
+        run: python -B .agents/scripts/ci_results.py webview2
+
       - name: Build v1.0.0 Distributable, Portable ZIP, and MSI + Run Trimmed --smoke-check
         working-directory: apps/android
         shell: pwsh
@@ -175,6 +229,12 @@ jobs:
             "-PKIRASTREAM_VERSION_NAME=1.0.1" `
             --no-daemon
           Copy-Item "desktop-windows/build/compose/binaries/main/msi/KiraStream-1.0.1.msi" "$env:RUNNER_TEMP/KiraStream-1.0.1.msi" -Force
+
+          # Clean up only the installation and data created by this run.
+          if ((Test-Path "$env:LOCALAPPDATA\KiraStreamApp") -or (Test-Path "$env:LOCALAPPDATA\KiraStream\data")) {
+            throw "Expected an isolated per-user installation"
+          }
+          New-Item -ItemType File -Path "$env:RUNNER_TEMP\kira-ci-install" | Out-Null
 
           # 1. Silent install v1.0.0 (per-user)
           $p1 = Start-Process "msiexec.exe" -ArgumentList "/i", "$env:RUNNER_TEMP\KiraStream-1.0.0.msi", "/qn", "/norestart" -Wait -PassThru
@@ -260,3 +320,35 @@ jobs:
             }
           }
           Write-Host "Silent MSI upgrade v1.0.0 -> v1.0.1, HKCU registry uniqueness, and user data preservation verified."
+
+      - name: Remove CI processes, per-user MSI install and temporary files
+        if: always()
+        shell: pwsh
+        run: |
+          $owned = Test-Path -LiteralPath "$env:RUNNER_TEMP\kira-ci-install"
+          $workspace = "$env:GITHUB_WORKSPACE\apps\android\desktop-windows\build\"
+          $apps = Get-CimInstance Win32_Process -Filter "Name='KiraStream.exe' OR Name='kira-webview2-sniffer.exe'"
+          foreach ($app in $apps) {
+            if ($app.ExecutablePath -and ($app.ExecutablePath.StartsWith($workspace, [StringComparison]::OrdinalIgnoreCase) -or
+                ($owned -and $app.ExecutablePath -eq "$env:LOCALAPPDATA\KiraStreamApp\KiraStream.exe"))) {
+              taskkill.exe /PID $app.ProcessId /T /F
+              if ($LASTEXITCODE -ne 0 -and (Get-Process -Id $app.ProcessId -ErrorAction SilentlyContinue)) {
+                throw "Failed to clean up a CI process tree"
+              }
+            }
+          }
+          if ($owned) {
+            foreach ($version in "1.0.1", "1.0.0") {
+              $path = Join-Path $env:RUNNER_TEMP "KiraStream-$version.msi"
+              if (Test-Path $path) {
+                $result = Start-Process "msiexec.exe" -ArgumentList "/x", $path, "/qn", "/norestart" -Wait -PassThru
+                if ($result.ExitCode -notin 0, 1605, 1614, 3010) { throw "MSI cleanup failed" }
+              }
+            }
+            Remove-Item -LiteralPath "$env:LOCALAPPDATA\KiraStream\data" -Force -Recurse -ErrorAction SilentlyContinue
+          }
+          foreach ($file in "kira-ci-install", "KiraStream-1.0.0.msi", "KiraStream-1.0.1.msi",
+                   "smoke-v1.0.0.txt", "smoke-v1.0.1.txt", "MicrosoftEdgeWebview2Setup.exe") {
+            Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP $file) -Force -ErrorAction SilentlyContinue
+          }
+          exit 0
